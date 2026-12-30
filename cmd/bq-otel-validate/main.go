@@ -245,7 +245,7 @@ func (d *exporterDefaults) optInDefaults(
 	quarantine bool,
 	explicitChecks bool,
 	selected []validate.Category,
-) (autoCreatePerms []string, err error) {
+) (autoCreatePerms, signalKMSKeys, quarantineKMSKeys []string, err error) {
 	wantOffload := !explicitChecks || slices.Contains(selected, validate.CategoryOffload)
 	wantCMEK := !explicitChecks || slices.Contains(selected, validate.CategoryCMEK)
 	wantAutoCreate := !explicitChecks || slices.Contains(selected, validate.CategoryAutoCreate)
@@ -254,39 +254,52 @@ func (d *exporterDefaults) optInDefaults(
 		if !explicitChecks {
 			enabled, rErr := d.exporter.OffloadEnabled()
 			if rErr != nil {
-				return nil, d.fail(rErr, "-offload-bucket")
+				return nil, nil, nil, d.fail(rErr, "-offload-bucket")
 			}
 			if enabled {
 				bucket, ok, bErr := d.exporter.OffloadBucket()
 				if bErr != nil {
-					return nil, d.fail(bErr, "-offload-bucket")
+					return nil, nil, nil, d.fail(bErr, "-offload-bucket")
 				}
 				if !ok {
-					return nil, d.fail(
+					return nil, nil, nil, d.fail(
 						fmt.Errorf("exporters::%s::offload::bucket is empty while offload.enabled is set", d.exporter.ID()),
 						"-offload-bucket",
 					)
 				}
 				if err := d.set("offload-bucket", func() (string, bool, error) { return bucket, true, nil }); err != nil {
-					return nil, err
+					return nil, nil, nil, err
 				}
 			}
 		} else {
 			if err := d.set("offload-bucket", d.exporter.OffloadBucket); err != nil {
-				return nil, err
+				return nil, nil, nil, err
 			}
 		}
 	}
 
 	if wantCMEK && !d.explicit["kms-key"] {
-		keys, kErr := d.exporter.KMSKeys(signals, quarantine)
+		sigKeys, qKeys, kErr := d.exporter.ScopedKMSKeys(signals, quarantine)
 		if kErr != nil {
-			return nil, d.fail(kErr, "-kms-key")
+			return nil, nil, nil, d.fail(kErr, "-kms-key")
+		}
+		var keys []string
+		for _, k := range sigKeys {
+			if !slices.Contains(keys, k) {
+				keys = append(keys, k)
+			}
+		}
+		for _, k := range qKeys {
+			if !slices.Contains(keys, k) {
+				keys = append(keys, k)
+			}
 		}
 		if len(keys) > 0 {
+			signalKMSKeys = sigKeys
+			quarantineKMSKeys = qKeys
 			joined := strings.Join(keys, ",")
 			if err := d.set("kms-key", func() (string, bool, error) { return joined, true, nil }); err != nil {
-				return nil, err
+				return nil, nil, nil, err
 			}
 		}
 	}
@@ -294,18 +307,18 @@ func (d *exporterDefaults) optInDefaults(
 	if wantAutoCreate && !d.explicit["auto-create"] {
 		perms, aErr := d.exporter.AutoCreatePermissions()
 		if aErr != nil {
-			return nil, d.fail(aErr, "-auto-create")
+			return nil, nil, nil, d.fail(aErr, "-auto-create")
 		}
 		if len(perms) > 0 {
 			autoCreatePerms = perms
 			if !explicitChecks {
 				if err := d.set("auto-create", func() (string, bool, error) { return "true", true, nil }); err != nil {
-					return nil, err
+					return nil, nil, nil, err
 				}
 			}
 		}
 	}
-	return autoCreatePerms, nil
+	return autoCreatePerms, signalKMSKeys, quarantineKMSKeys, nil
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -329,7 +342,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		timeout         = fs.Duration("timeout", 5*time.Minute, "Time limit for the whole run")
 		probeTimeout    = fs.Duration("probe-timeout", validate.DefaultProbeTimeout, "Time limit for the Storage Write API reachability probe")
 		location        = fs.String("location", "", "BigQuery dataset/job location (optional; auto-detected from dataset metadata when empty)")
-		configPath      = fs.String("config", "", "Collector configuration YAML file; the project, dataset, table names, quarantine.enabled, offload, KMS keys, auto_create, credentials, and endpoints of its bigquery exporter become the defaults of the matching flags, and a flag set on the command line wins")
+		configPath      = fs.String("config", "", "Collector configuration YAML file; the project, dataset, table names, quarantine.enabled, routing, offload, KMS keys, auto_create, credentials, and endpoints of its bigquery exporter become the defaults of the matching flags, and a flag set on the command line wins")
 		exporterID      = fs.String("exporter", "", "Component ID of the exporter that -config reads, bigquery or bigquery/<name>; needed when the file defines more than one bigquery exporter")
 	)
 	authFlags := cliauth.RegisterFlags(fs)
@@ -393,14 +406,29 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	var (
-		autoCreatePerms []string
-		targetContract  = schema.DefaultContract
+		autoCreatePerms    []string
+		signalKMSKeys      []string
+		quarantineKMSKeys  []string
+		autoCreateTables   bool
+		targetContract     = schema.DefaultContract
+		routedDestinations []validate.RoutingDestination
 	)
 	if defaults != nil {
 		if err := defaults.tablesAndCredentials(sigs, quarantine); err != nil {
 			return usage("%v", err)
 		}
-		autoCreatePerms, err = defaults.optInDefaults(sigs, *quarantine, explicitChecks, cats)
+		if !explicit["project"] && !explicit["dataset"] {
+			routing, err := defaults.exporter.Routing()
+			if err != nil {
+				return usage("-config %q: %v", *configPath, err)
+			}
+			if routing.FromResourceAttribute != "" {
+				routedDestinations = routing.AllowedDestinations
+				autoCreateTables = routing.AutoCreateTables
+			}
+		}
+		var err error
+		autoCreatePerms, signalKMSKeys, quarantineKMSKeys, err = defaults.optInDefaults(sigs, *quarantine, explicitChecks, cats)
 		if err != nil {
 			return usage("%v", err)
 		}
@@ -474,9 +502,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		KMSKeys:               kmsKeys,
 		AutoCreate:            *autoCreate,
 		AutoCreatePermissions: autoCreatePerms,
+		AutoCreateTables:      autoCreateTables,
 		ProbeTimeout:          *probeTimeout,
 		Location:              *location,
 		Contract:              targetContract,
+		RoutedDestinations:    routedDestinations,
+	}
+	if len(routedDestinations) > 0 {
+		cfg.SignalKMSKeys = signalKMSKeys
+		cfg.QuarantineKMSKeys = quarantineKMSKeys
 	}
 	if err := cfg.Validate(); err != nil {
 		return invalidValue(err)

@@ -1,0 +1,462 @@
+// Copyright 2026 Google LLC
+// SPDX-License-Identifier: Apache-2.0
+
+package validate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	bq "cloud.google.com/go/bigquery"
+
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
+)
+
+func (d RoutingDestination) tableForSignal(sig Signal, cfg Config) string {
+	switch sig {
+	case SignalTraces:
+		if d.TracesTable != "" {
+			return d.TracesTable
+		}
+		return cfg.TracesTable
+	case SignalLogs:
+		if d.LogsTable != "" {
+			return d.LogsTable
+		}
+		return cfg.LogsTable
+	case SignalMetrics:
+		if d.MetricsTable != "" {
+			return d.MetricsTable
+		}
+		return cfg.MetricsTable
+	default:
+		return ""
+	}
+}
+
+func (c *Config) normalizeRoutedDestinations() error {
+	dests := slices.Clone(c.RoutedDestinations)
+	type physicalKey struct {
+		project string
+		dataset string
+		table   string
+	}
+	type physicalOwner struct {
+		signal  Signal
+		dataset string
+		table   string
+	}
+	seenPhysical := make(map[physicalKey]physicalOwner, len(dests)*len(c.Signals))
+	for i := range dests {
+		d := &dests[i]
+		if !projectIDPattern.MatchString(d.Project) {
+			return fmt.Errorf("routed destination[%d]: invalid BigQuery project ID %q", i, d.Project)
+		}
+		if !datasetIDPattern.MatchString(d.Dataset) {
+			return fmt.Errorf("routed destination[%d]: invalid BigQuery dataset ID %q", i, d.Dataset)
+		}
+		for _, ov := range []struct {
+			name *string
+			def  string
+		}{
+			{&d.TracesTable, c.TracesTable},
+			{&d.LogsTable, c.LogsTable},
+			{&d.MetricsTable, c.MetricsTable},
+		} {
+			if *ov.name == "" {
+				*ov.name = ov.def
+			}
+			if !tableIDPattern.MatchString(*ov.name) {
+				return fmt.Errorf("routed destination[%d]: invalid BigQuery table ID %q", i, *ov.name)
+			}
+		}
+
+		type checkedTable struct {
+			signal Signal
+			label  string
+			id     string
+		}
+		var checked []checkedTable
+		for _, sig := range c.Signals {
+			checked = append(checked, checkedTable{
+				signal: sig,
+				label:  string(sig) + " table",
+				id:     d.tableForSignal(sig, *c),
+			})
+		}
+		var collisions []string
+		for a := range checked {
+			for _, b := range checked[a+1:] {
+				if strings.EqualFold(checked[a].id, b.id) {
+					collisions = append(collisions, fmt.Sprintf(
+						"%s %q and %s %q must differ case-insensitively in %s.%s",
+						checked[a].label, checked[a].id, b.label, b.id, d.Project, d.Dataset))
+				}
+			}
+		}
+		if len(collisions) > 0 {
+			return errors.New(strings.Join(collisions, "; "))
+		}
+		for _, t := range checked {
+			pk := physicalKey{
+				project: d.Project,
+				dataset: strings.ToLower(d.Dataset),
+				table:   strings.ToLower(t.id),
+			}
+			if prev, exists := seenPhysical[pk]; exists {
+				if prev.signal != t.signal {
+					return fmt.Errorf("%s %q and %s %q must differ case-insensitively in %s.%s",
+						prev.signal+" table", prev.table, t.label, t.id, d.Project, d.Dataset)
+				}
+				if prev.dataset != d.Dataset || prev.table != t.id {
+					return fmt.Errorf("%s (%s.%s.%s) differs only by case from %s.%s.%s",
+						t.label, d.Project, d.Dataset, t.id, d.Project, prev.dataset, prev.table)
+				}
+			} else {
+				seenPhysical[pk] = physicalOwner{signal: t.signal, dataset: d.Dataset, table: t.id}
+			}
+			if !c.SkipQuarantine &&
+				d.Project == c.Project &&
+				strings.EqualFold(d.Dataset, c.Dataset) &&
+				strings.EqualFold(t.id, c.QuarantineTable) {
+				return fmt.Errorf("%s %q and quarantine table %q must differ case-insensitively in %s.%s",
+					t.label, t.id, c.QuarantineTable, c.Project, c.Dataset)
+			}
+		}
+	}
+	checkDedupCollisions := c.AutoCreateTables ||
+		c.AutoCreate ||
+		slices.Contains(c.Checks, CategoryAutoCreate) ||
+		slices.Contains(c.AutoCreatePermissions, permTablesCreate)
+	if checkDedupCollisions {
+		defaultSignalTable := func(sig Signal) string {
+			switch sig {
+			case SignalTraces:
+				return c.TracesTable
+			case SignalLogs:
+				return c.LogsTable
+			case SignalMetrics:
+				return c.MetricsTable
+			default:
+				return ""
+			}
+		}
+		for _, d := range dests {
+			for _, sig := range c.Signals {
+				tbl := d.tableForSignal(sig, *c)
+				dedupView := tbl + "_dedup"
+				dedupPK := physicalKey{
+					project: d.Project,
+					dataset: strings.ToLower(d.Dataset),
+					table:   strings.ToLower(dedupView),
+				}
+				if owner, exists := seenPhysical[dedupPK]; exists {
+					return fmt.Errorf("%s %q auto-created dedup view %q collides case-insensitively with %s table %q in %s.%s",
+						string(sig)+" table", tbl, dedupView, owner.signal, owner.table, d.Project, d.Dataset)
+				}
+				if d.Project == c.Project && strings.EqualFold(d.Dataset, c.Dataset) {
+					for _, defSig := range c.Signals {
+						defTbl := defaultSignalTable(defSig)
+						if strings.EqualFold(dedupView, defTbl) {
+							return fmt.Errorf("%s %q auto-created dedup view %q collides case-insensitively with default %s table %q in %s.%s",
+								string(sig)+" table", tbl, dedupView, defSig, defTbl, c.Project, c.Dataset)
+						}
+						if strings.EqualFold(tbl, defTbl+"_dedup") {
+							return fmt.Errorf("%s %q collides case-insensitively with default %s auto-created dedup view %q in %s.%s",
+								string(sig)+" table", tbl, defSig, defTbl+"_dedup", c.Project, c.Dataset)
+						}
+					}
+					if !c.SkipQuarantine && strings.EqualFold(dedupView, c.QuarantineTable) {
+						return fmt.Errorf("%s %q auto-created dedup view %q collides case-insensitively with quarantine table %q in %s.%s",
+							string(sig)+" table", tbl, dedupView, c.QuarantineTable, c.Project, c.Dataset)
+					}
+				}
+			}
+		}
+	}
+	c.RoutedDestinations = dests
+	return nil
+}
+
+type routedTarget struct {
+	project    string
+	dataset    string
+	hasSignals bool
+	tables     []*tableSpec
+	seenTables map[string]bool
+	firstTable map[Signal]string
+}
+
+func buildRoutedTargets(cfg Config) ([]*routedTarget, []string) {
+	byKey := map[string]*routedTarget{}
+	var targets []*routedTarget
+	var routedLabels []string
+	seenLabels := map[string]bool{}
+
+	getTarget := func(project, dataset string) *routedTarget {
+		key := project + "\x00" + strings.ToLower(dataset)
+		if t, ok := byKey[key]; ok {
+			return t
+		}
+		t := &routedTarget{
+			project:    project,
+			dataset:    dataset,
+			seenTables: map[string]bool{},
+			firstTable: map[Signal]string{},
+		}
+		byKey[key] = t
+		targets = append(targets, t)
+		return t
+	}
+
+	dummy := &validator{cfg: cfg}
+	spansDedup, logsDedup, metricsDedup := dummy.dedupViewDDLNames()
+	c := cfg.Contract
+
+	for _, d := range cfg.RoutedDestinations {
+		label := d.Project + "." + d.Dataset
+		if !seenLabels[label] {
+			seenLabels[label] = true
+			routedLabels = append(routedLabels, label)
+		}
+		target := getTarget(d.Project, d.Dataset)
+		for _, sig := range cfg.Signals {
+			tblID := d.tableForSignal(sig, cfg)
+			tblKey := strings.ToLower(tblID)
+			if target.seenTables[tblKey] {
+				continue
+			}
+			target.seenTables[tblKey] = true
+			target.hasSignals = true
+			if _, ok := target.firstTable[sig]; !ok {
+				target.firstTable[sig] = tblID
+			}
+			switch sig {
+			case SignalTraces:
+				want := schema.SpansTableSchemaForContract(c)
+				target.tables = append(target.tables, &tableSpec{
+					label:      "traces table",
+					signal:     SignalTraces,
+					contract:   c,
+					id:         tblID,
+					want:       want,
+					wantLayout: mustDestinationMetadataForContract(want, d.Project, d.Dataset, DefaultTracesTable, c),
+					ddl:        dummy.tableDDLRef("SpansDDL", spansDedup),
+				})
+			case SignalLogs:
+				want := schema.LogsTableSchemaForContract(c)
+				target.tables = append(target.tables, &tableSpec{
+					label:      "logs table",
+					signal:     SignalLogs,
+					contract:   c,
+					id:         tblID,
+					want:       want,
+					wantLayout: mustDestinationMetadataForContract(want, d.Project, d.Dataset, DefaultLogsTable, c),
+					ddl:        dummy.tableDDLRef("LogsDDL", logsDedup),
+				})
+			case SignalMetrics:
+				want := schema.MetricsTableSchemaForContract(c)
+				target.tables = append(target.tables, &tableSpec{
+					label:      "metrics table",
+					signal:     SignalMetrics,
+					contract:   c,
+					id:         tblID,
+					want:       want,
+					wantLayout: mustDestinationMetadataForContract(want, d.Project, d.Dataset, DefaultMetricsTable, c),
+					ddl:        dummy.tableDDLRef("MetricsDDL", metricsDedup),
+				})
+			}
+		}
+	}
+
+	if !cfg.SkipQuarantine {
+		target := getTarget(cfg.Project, cfg.Dataset)
+		qKey := strings.ToLower(cfg.QuarantineTable)
+		if !target.seenTables[qKey] {
+			target.seenTables[qKey] = true
+			target.tables = append(target.tables, &tableSpec{
+				label:      "quarantine table",
+				contract:   c,
+				id:         cfg.QuarantineTable,
+				want:       schema.QuarantineTableSchemaForContract(c),
+				wantLayout: mustQuarantineDestinationMetadataForContract(c),
+				ddl:        dummy.quarantineDDLRef(),
+			})
+		}
+	}
+
+	return targets, routedLabels
+}
+
+func runRouted(ctx context.Context, cfg Config) (*Report, error) {
+	targets, routedLabels := buildRoutedTargets(cfg)
+
+	clients := map[string]*bq.Client{}
+	var cleanups []func()
+	defer func() {
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
+		}
+	}()
+	if cfg.needsRESTClient() {
+		for _, target := range targets {
+			if _, ok := clients[target.project]; ok {
+				continue
+			}
+			client, closeClient, err := newValidatorBQClient(ctx, target.project, cfg.ClientOptions)
+			if err != nil {
+				return nil, err
+			}
+			clients[target.project] = client
+			cleanups = append(cleanups, closeClient)
+		}
+	}
+
+	allChecks := map[Category][]Check{}
+	projectJobsOK := map[string]bool{}
+	projectJobsChecked := map[string]bool{}
+	crmCache := map[string]*crmProbeCacheEntry{}
+	if slices.Contains(cfg.Checks, CategoryAutoCreate) {
+		for _, target := range targets {
+			entry := crmCache[target.project]
+			if entry == nil {
+				entry = &crmProbeCacheEntry{emittedPerms: map[string]bool{}}
+				crmCache[target.project] = entry
+			}
+			for _, p := range autoCreateWantPerms(cfg.AutoCreatePermissions, true, !target.hasSignals, true) {
+				if !slices.Contains(entry.projectWant, p) {
+					entry.projectWant = append(entry.projectWant, p)
+				}
+			}
+		}
+	}
+	scopedCMEK := len(cfg.SignalKMSKeys) > 0 || len(cfg.QuarantineKMSKeys) > 0
+	projectKMSKeys := map[string][]string{}
+	if slices.Contains(cfg.Checks, CategoryCMEK) {
+		for _, target := range targets {
+			var keys []string
+			if !scopedCMEK {
+				keys = cfg.KMSKeys
+			} else {
+				if target.hasSignals {
+					keys = append(keys, cfg.SignalKMSKeys...)
+				}
+				if !cfg.SkipQuarantine && target.project == cfg.Project && strings.EqualFold(target.dataset, cfg.Dataset) {
+					keys = append(keys, cfg.QuarantineKMSKeys...)
+				}
+			}
+			for _, k := range keys {
+				if !slices.Contains(projectKMSKeys[target.project], k) {
+					projectKMSKeys[target.project] = append(projectKMSKeys[target.project], k)
+				}
+			}
+		}
+	}
+	cmekProjectsDone := map[string]bool{}
+
+	for _, target := range targets {
+		if ctx.Err() != nil {
+			break
+		}
+		targetCfg := cfg
+		targetCfg.Project = target.project
+		targetCfg.Dataset = target.dataset
+		targetCfg.RoutedDestinations = nil
+		if t, ok := target.firstTable[SignalTraces]; ok {
+			targetCfg.TracesTable = t
+		}
+		if t, ok := target.firstTable[SignalLogs]; ok {
+			targetCfg.LogsTable = t
+		}
+		if t, ok := target.firstTable[SignalMetrics]; ok {
+			targetCfg.MetricsTable = t
+		}
+
+		v := &validator{
+			cfg:                targetCfg,
+			client:             clients[target.project],
+			location:           strings.TrimSpace(cfg.Location),
+			tables:             target.tables,
+			checks:             allChecks,
+			dedupViewsOnly:     true,
+			quarantineOnly:     !target.hasSignals,
+			autoCreateCRMCache: crmCache,
+		}
+		project := target.project
+		v.jobsCreateCheck = func(callCtx context.Context) bool {
+			if projectJobsChecked[project] {
+				return projectJobsOK[project]
+			}
+			ok := v.checkJobsCreate(callCtx)
+			projectJobsChecked[project] = true
+			projectJobsOK[project] = ok
+			return ok
+		}
+
+		needsTargetREST := v.enabled(CategorySchema) || v.enabled(CategoryIAM) || (target.hasSignals && v.enabled(CategoryViews))
+		if needsTargetREST && v.checkDataset(ctx) {
+			for _, t := range v.tables {
+				t.md, t.err = v.client.Dataset(v.cfg.Dataset).Table(t.id).Metadata(ctx)
+			}
+			if v.enabled(CategorySchema) {
+				for _, t := range v.tables {
+					v.checkTableSchema(t)
+				}
+			}
+			if v.enabled(CategoryViews) && target.hasSignals {
+				v.checkViews(ctx)
+			}
+			if v.enabled(CategoryIAM) {
+				for _, t := range v.tables {
+					v.checkTablePermissions(ctx, t)
+				}
+			}
+		}
+		if v.enabled(CategoryStorageWrite) {
+			v.checkStorageWrite(ctx)
+		}
+		if v.enabled(CategoryAutoCreate) {
+			v.checkAutoCreate(ctx)
+		}
+		if v.enabled(CategoryCMEK) && !cmekProjectsDone[project] {
+			cmekProjectsDone[project] = true
+			if keys := projectKMSKeys[project]; len(keys) > 0 {
+				v.cfg.KMSKeys = keys
+				v.checkCMEK(ctx)
+			}
+		}
+	}
+
+	if ctx.Err() == nil && slices.Contains(cfg.Checks, CategoryOffload) {
+		v := &validator{cfg: cfg, checks: allChecks}
+		v.checkOffload(ctx)
+	}
+
+	r := &Report{
+		Project:            cfg.Project,
+		Dataset:            cfg.Dataset,
+		RoutedDestinations: routedLabels,
+		SchemaVersion:      cfg.Contract.String(),
+		Checks:             []Check{},
+	}
+	for _, cat := range allCategories {
+		r.Checks = append(r.Checks, allChecks[cat]...)
+	}
+	for _, c := range r.Checks {
+		switch c.Status {
+		case StatusPass:
+			r.Summary.Pass++
+		case StatusWarn:
+			r.Summary.Warn++
+		case StatusFail:
+			r.Summary.Fail++
+		case StatusSkip:
+			r.Summary.Skip++
+		}
+	}
+	r.Conforms = r.Summary.Fail == 0
+	return r, ctx.Err()
+}

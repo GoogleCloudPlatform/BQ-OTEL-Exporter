@@ -618,12 +618,57 @@ func isDatasetCreateAutoCreatePerm(p string) bool {
 	return p == permTablesCreate || p == permRoutinesCreate || p == permRoutinesGet || p == permRoutinesUpdate
 }
 
+func autoCreateWantPerms(cfgPerms []string, datasetNotFound, quarantineOnly, dedupViewsOnly bool) []string {
+	if len(cfgPerms) > 0 {
+		if !quarantineOnly {
+			return cfgPerms
+		}
+		var filtered []string
+		for _, p := range cfgPerms {
+			if p == permDatasetsCreate || p == permTablesCreate || p == permTablesUpdate {
+				filtered = append(filtered, p)
+			}
+		}
+		return filtered
+	}
+	// Generic -auto-create / -checks=auto-create: only require
+	// bigquery.datasets.create when datasets.get specifically returned 404.
+	var want []string
+	if datasetNotFound {
+		want = append(want, permDatasetsCreate)
+	}
+	if quarantineOnly {
+		want = append(want, permTablesCreate, permTablesUpdate)
+		return want
+	}
+	want = append(want,
+		permJobsCreate,
+		permTablesCreate,
+		permTablesUpdate,
+		permTablesCreateIndex,
+	)
+	if !dedupViewsOnly {
+		want = append(want,
+			permRoutinesCreate,
+			permRoutinesGet,
+			permRoutinesUpdate,
+		)
+	}
+	return want
+}
+
 func (v *validator) resolveDatasetAndSignalTableForAutoCreate(ctx context.Context) (datasetNotFound bool, existingTable *tableSpec, cleanup func()) {
 	cleanup = func() {}
+	matchesTable := func(t *tableSpec) bool {
+		if v.quarantineOnly {
+			return true
+		}
+		return t.signal != ""
+	}
 	if v.datasetChecked {
 		if v.datasetExists {
 			for _, t := range v.tables {
-				if t.signal != "" && t.err == nil && t.md != nil {
+				if matchesTable(t) && t.err == nil && t.md != nil {
 					return false, t, cleanup
 				}
 			}
@@ -653,7 +698,7 @@ func (v *validator) resolveDatasetAndSignalTableForAutoCreate(ctx context.Contex
 	}
 	v.datasetExists = true
 	for _, t := range v.tables {
-		if t.signal == "" {
+		if !matchesTable(t) {
 			continue
 		}
 		md, err := client.Dataset(v.cfg.Dataset).Table(t.id).Metadata(ctx)
@@ -665,27 +710,20 @@ func (v *validator) resolveDatasetAndSignalTableForAutoCreate(ctx context.Contex
 	return false, nil, cleanup
 }
 
+type crmProbeCacheEntry struct {
+	ran          bool
+	granted      []string
+	err          error
+	projectWant  []string
+	emittedPerms map[string]bool
+	emittedErr   bool
+}
+
 func (v *validator) checkAutoCreate(ctx context.Context) {
 	datasetNotFound, existingTable, closeBQ := v.resolveDatasetAndSignalTableForAutoCreate(ctx)
 	defer closeBQ()
 
-	wantPerms := v.cfg.AutoCreatePermissions
-	if len(wantPerms) == 0 {
-		// Generic -auto-create / -checks=auto-create: only require
-		// bigquery.datasets.create when datasets.get specifically returned 404.
-		if datasetNotFound {
-			wantPerms = append(wantPerms, permDatasetsCreate)
-		}
-		wantPerms = append(wantPerms,
-			permJobsCreate,
-			permTablesCreate,
-			permTablesUpdate,
-			permTablesCreateIndex,
-			permRoutinesCreate,
-			permRoutinesGet,
-			permRoutinesUpdate,
-		)
-	}
+	wantPerms := autoCreateWantPerms(v.cfg.AutoCreatePermissions, datasetNotFound, v.quarantineOnly, v.dedupViewsOnly)
 
 	var projectPerms, tablePerms, datasetCreatePerms []string
 	for _, p := range wantPerms {
@@ -699,33 +737,86 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 		}
 	}
 
-	// Build the CRM projects.testIamPermissions request list.
-	var crmWant []string
-	crmWant = append(crmWant, projectPerms...)
-	crmWant = append(crmWant, datasetCreatePerms...)
+	// Build the CRM projects.testIamPermissions request list. When sharing
+	// per-project CRM results across routed targets, request the precomputed
+	// project-wide union (including bigquery.datasets.create and signal/table
+	// permissions) up front so later targets in the same project receive
+	// complete project-level answers from the single CRM call.
+	var targetCRMWant []string
+	targetCRMWant = append(targetCRMWant, projectPerms...)
+	targetCRMWant = append(targetCRMWant, datasetCreatePerms...)
 	if existingTable == nil {
-		crmWant = append(crmWant, tablePerms...)
+		targetCRMWant = append(targetCRMWant, tablePerms...)
 	}
 
 	var (
 		crmGranted []string
 		crmErr     error
 		crmRan     bool
+		cacheEntry *crmProbeCacheEntry
 	)
-	if len(crmWant) > 0 {
-		crmRan = true
-		hc, baseURL, cleanup, err := newProbeHTTPClient(ctx, []string{CloudPlatformReadOnlyScope}, v.cfg.ResourceManagerClientOptions, "cloudresourcemanager", "/v1")
-		if err != nil {
-			crmErr = err
-		} else {
-			defer cleanup()
-			reqURL := fmt.Sprintf("%s/v1/projects/%s:testIamPermissions", baseURL, url.PathEscape(v.cfg.Project))
-			crmGranted, crmErr = doIAMTestPermissions(ctx, hc, http.MethodPost, reqURL, crmWant)
+	if len(targetCRMWant) > 0 {
+		if v.autoCreateCRMCache != nil {
+			cacheEntry = v.autoCreateCRMCache[v.cfg.Project]
+			if cacheEntry == nil {
+				cacheEntry = &crmProbeCacheEntry{emittedPerms: map[string]bool{}}
+				v.autoCreateCRMCache[v.cfg.Project] = cacheEntry
+			}
+			if cacheEntry.emittedPerms == nil {
+				cacheEntry.emittedPerms = map[string]bool{}
+			}
+			if cacheEntry.ran {
+				crmRan = true
+				crmGranted = cacheEntry.granted
+				crmErr = cacheEntry.err
+			}
+		}
+		if !crmRan {
+			crmRan = true
+			reqPerms := targetCRMWant
+			if cacheEntry != nil && len(cacheEntry.projectWant) > 0 {
+				reqPerms = cacheEntry.projectWant
+			}
+			hc, baseURL, cleanup, err := newProbeHTTPClient(ctx, []string{CloudPlatformReadOnlyScope}, v.cfg.ResourceManagerClientOptions, "cloudresourcemanager", "/v1")
+			if err != nil {
+				crmErr = err
+			} else {
+				defer cleanup()
+				reqURL := fmt.Sprintf("%s/v1/projects/%s:testIamPermissions", baseURL, url.PathEscape(v.cfg.Project))
+				crmGranted, crmErr = doIAMTestPermissions(ctx, hc, http.MethodPost, reqURL, reqPerms)
+			}
+			if cacheEntry != nil {
+				cacheEntry.ran = true
+				cacheEntry.granted = crmGranted
+				cacheEntry.err = crmErr
+			}
 		}
 	}
 
 	// 1. Project-scoped required permissions (bigquery.datasets.create, bigquery.jobs.create).
-	if len(projectPerms) > 0 {
+	toEmitProjectPerms := projectPerms
+	if len(toEmitProjectPerms) > 0 && cacheEntry != nil {
+		if crmErr != nil {
+			if cacheEntry.emittedErr {
+				toEmitProjectPerms = nil
+			} else {
+				cacheEntry.emittedErr = true
+				for _, p := range toEmitProjectPerms {
+					cacheEntry.emittedPerms[p] = true
+				}
+			}
+		} else {
+			var pending []string
+			for _, p := range toEmitProjectPerms {
+				if !cacheEntry.emittedPerms[p] {
+					cacheEntry.emittedPerms[p] = true
+					pending = append(pending, p)
+				}
+			}
+			toEmitProjectPerms = pending
+		}
+	}
+	if len(toEmitProjectPerms) > 0 {
 		addProj := func(status Status, detail, remediation string) {
 			v.add(Check{
 				Category:    CategoryAutoCreate,
@@ -751,10 +842,10 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 				addProj(StatusFail, "could not check project auto-create permissions: "+e.message,
 					fmt.Sprintf("Verify network egress, universe domain, and credentials for Cloud Resource Manager on project %s.", v.cfg.Project))
 			}
-		} else if missing := missingPermissions(projectPerms, crmGranted); len(missing) > 0 {
+		} else if missing := missingPermissions(toEmitProjectPerms, crmGranted); len(missing) > 0 {
 			addProj(StatusFail, "missing "+strings.Join(missing, ", "), v.projectAutoCreateRemediation(missing))
 		} else {
-			addProj(StatusPass, strings.Join(projectPerms, ", ")+" granted", "")
+			addProj(StatusPass, strings.Join(toEmitProjectPerms, ", ")+" granted", "")
 		}
 	}
 
@@ -789,8 +880,12 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 				addTbl(StatusPass, strings.Join(tablePerms, ", ")+" granted", "")
 			}
 		} else {
+			ctxPhrase := "before a signal table exists"
+			if v.quarantineOnly {
+				ctxPhrase = "before a table exists"
+			}
 			v.reportDatasetScopedAutoCreate("table auto-create permissions", tablePerms, crmRan, crmGranted, crmErr,
-				"before a signal table exists")
+				ctxPhrase)
 		}
 	}
 

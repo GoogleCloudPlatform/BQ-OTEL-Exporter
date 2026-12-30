@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -33,6 +34,8 @@ const (
 	maxExpandedBytes   = 64 << 10
 	// maxEchoedSchemeBytes bounds the provider scheme an error message names.
 	maxEchoedSchemeBytes = 32
+	// maxConfmapDepth bounds recursive "::" confmap key expansion.
+	maxConfmapDepth = 64
 )
 
 var (
@@ -127,6 +130,11 @@ func withoutPath(err error) error {
 	return err
 }
 
+type exporterRawEntry struct {
+	subParts []string
+	value    any
+}
+
 func parseExporterSettings(data []byte, exporterID string, lookupEnv func(string) (string, bool)) (*ExporterSettings, error) {
 	// Decoding into an untyped value keeps what the Collector's own YAML
 	// decoding accepts and rejects: anchors, aliases, and merge keys are
@@ -139,29 +147,12 @@ func parseExporterSettings(data []byte, exporterID string, lookupEnv func(string
 	if !ok && doc != nil {
 		return nil, errors.New("the top level is not a mapping")
 	}
-	if root["exporters"] == nil {
-		return nil, errors.New("no exporters section")
-	}
-	exporters, ok := root["exporters"].(map[string]any)
-	if !ok {
-		return nil, errors.New("exporters is not a mapping of component IDs")
-	}
 
-	blocks := map[string]any{}
-	for _, key := range slices.Sorted(maps.Keys(exporters)) {
-		id, err := parseComponentID(key)
-		if err != nil {
-			return nil, fmt.Errorf("exporters has a key that is not a component ID: %w", err)
-		}
-		if id.typ != exporterType {
-			continue
-		}
-		if _, dup := blocks[id.String()]; dup {
-			return nil, fmt.Errorf("exporters defines %s more than once", id)
-		}
-		blocks[id.String()] = exporters[key]
+	entriesByID, err := collectBigQueryExporterEntries(root)
+	if err != nil {
+		return nil, err
 	}
-	defined := slices.Sorted(maps.Keys(blocks))
+	defined := slices.Sorted(maps.Keys(entriesByID))
 
 	var selected string
 	if exporterID != "" {
@@ -173,7 +164,7 @@ func parseExporterSettings(data []byte, exporterID string, lookupEnv func(string
 			return nil, fmt.Errorf("-exporter %q is not a %s exporter: want %s or %s/<name>", id, exporterType, exporterType, exporterType)
 		}
 		selected = id.String()
-		if _, ok := blocks[selected]; !ok {
+		if _, ok := entriesByID[selected]; !ok {
 			if len(defined) == 0 {
 				return nil, fmt.Errorf("-exporter %q is not defined: exporters defines no %s exporter", selected, exporterType)
 			}
@@ -191,16 +182,268 @@ func parseExporterSettings(data []byte, exporterID string, lookupEnv func(string
 		}
 	}
 
-	settings := &ExporterSettings{id: selected, lookupEnv: lookupEnv}
-	switch block := blocks[selected].(type) {
-	case nil:
-		// "bigquery:" without a body: every setting has its default.
-	case map[string]any:
-		settings.block = block
-	default:
-		return nil, fmt.Errorf("exporters::%s is not a mapping", selected)
+	block, err := buildExporterBlock(selected, entriesByID[selected])
+	if err != nil {
+		return nil, err
 	}
-	return settings, nil
+	return &ExporterSettings{id: selected, block: block, lookupEnv: lookupEnv}, nil
+}
+
+// collectBigQueryExporterEntries collects all bigquery exporter entries from
+// root["exporters"] and any top-level "exporters::..." confmap-delimited keys,
+// rejecting invalid component IDs, empty "::" segments, and duplicate component
+// ID spellings (such as "bigquery/eu" and "bigquery/ eu").
+func collectBigQueryExporterEntries(root map[string]any) (map[string][]exporterRawEntry, error) {
+	var topDelimited []string
+	for _, k := range slices.Sorted(maps.Keys(root)) {
+		if k == "exporters::" || strings.HasPrefix(k, "exporters::") {
+			topDelimited = append(topDelimited, k)
+		}
+	}
+	rawExporters, hasExporters := root["exporters"]
+	if (!hasExporters || rawExporters == nil) && len(topDelimited) == 0 {
+		return nil, errors.New("no exporters section")
+	}
+	var exportersMap map[string]any
+	if hasExporters {
+		if rawExporters == nil {
+			return nil, errors.New("exporters is defined as both a mapping and a non-mapping value")
+		}
+		var ok bool
+		exportersMap, ok = rawExporters.(map[string]any)
+		if !ok {
+			return nil, errors.New("exporters is not a mapping of component IDs")
+		}
+	}
+
+	type rawItem struct {
+		compKey  string
+		subParts []string
+		value    any
+	}
+	var items []rawItem
+	if exportersMap != nil {
+		for _, key := range slices.Sorted(maps.Keys(exportersMap)) {
+			parts, err := splitConfmapKey(key, "exporters")
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, rawItem{
+				compKey:  parts[0],
+				subParts: parts[1:],
+				value:    exportersMap[key],
+			})
+		}
+	}
+	for _, key := range topDelimited {
+		rest := strings.TrimPrefix(key, "exporters::")
+		if rest == "" {
+			return nil, errors.New("exporters has an empty :: key segment")
+		}
+		parts, err := splitConfmapKey(rest, "exporters")
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, rawItem{
+			compKey:  parts[0],
+			subParts: parts[1:],
+			value:    root[key],
+		})
+	}
+
+	entriesByID := map[string][]exporterRawEntry{}
+	rawKeyByID := map[string]string{}
+	for _, item := range items {
+		id, err := parseComponentID(item.compKey)
+		if err != nil {
+			return nil, fmt.Errorf("exporters has a key that is not a component ID: %w", err)
+		}
+		if id.typ != exporterType {
+			continue
+		}
+		idStr := id.String()
+		if prev, seen := rawKeyByID[idStr]; seen && prev != item.compKey {
+			return nil, fmt.Errorf("exporters defines %s more than once", id)
+		}
+		rawKeyByID[idStr] = item.compKey
+		entriesByID[idStr] = append(entriesByID[idStr], exporterRawEntry{
+			subParts: item.subParts,
+			value:    item.value,
+		})
+	}
+	return entriesByID, nil
+}
+
+// buildExporterBlock merges and expands all entries belonging to selected into
+// a freshly allocated, confmap-normalized mapping without mutating input maps.
+func buildExporterBlock(selected string, entries []exporterRawEntry) (map[string]any, error) {
+	prefix := "exporters::" + selected
+	var (
+		block    map[string]any
+		hasNull  bool
+		hasValue bool
+	)
+	for _, entry := range entries {
+		if len(entry.subParts) == 0 {
+			switch val := entry.value.(type) {
+			case nil:
+				if hasValue || hasNull {
+					return nil, fmt.Errorf("%s is defined more than once", prefix)
+				}
+				hasNull = true
+			case map[string]any:
+				if hasNull {
+					return nil, fmt.Errorf("%s is defined as both a mapping and a non-mapping value", prefix)
+				}
+				expanded, err := expandConfmapMap(val, prefix, 1)
+				if err != nil {
+					return nil, err
+				}
+				if block == nil {
+					block = expanded
+				} else if err := mergeConfmapMaps(block, expanded, prefix, 1); err != nil {
+					return nil, err
+				}
+				hasValue = true
+			default:
+				return nil, fmt.Errorf("%s is not a mapping", prefix)
+			}
+			continue
+		}
+		if hasNull {
+			return nil, fmt.Errorf("%s is defined as both a mapping and a non-mapping value", prefix)
+		}
+		leafPrefix := prefix + "::" + strings.Join(entry.subParts, "::")
+		expandedVal, err := expandConfmapValue(entry.value, leafPrefix, len(entry.subParts)+1)
+		if err != nil {
+			return nil, err
+		}
+		if block == nil {
+			block = map[string]any{}
+		}
+		if err := insertConfmapPath(block, entry.subParts, expandedVal, prefix, 1); err != nil {
+			return nil, err
+		}
+		hasValue = true
+	}
+	return block, nil
+}
+
+// splitConfmapKey splits a Collector confmap key on "::", failing closed on any
+// empty segment (such as "::foo", "foo::", or "foo::::bar").
+func splitConfmapKey(key, prefix string) ([]string, error) {
+	if !strings.Contains(key, "::") {
+		return []string{key}, nil
+	}
+	parts := strings.Split(key, "::")
+	for _, p := range parts {
+		if p == "" {
+			return nil, fmt.Errorf("%s has an empty :: key segment", prefix)
+		}
+	}
+	return parts, nil
+}
+
+// expandConfmapValue recursively expands "::"-delimited mapping keys in fresh
+// maps and slices without mutating YAML-decoded inputs (which may share alias
+// nodes) and without expanding ${...} references.
+func expandConfmapValue(v any, prefix string, depth int) (any, error) {
+	if depth > maxConfmapDepth {
+		return nil, fmt.Errorf("%s exceeds maximum nesting depth", prefix)
+	}
+	switch val := v.(type) {
+	case map[string]any:
+		return expandConfmapMap(val, prefix, depth)
+	case []any:
+		out := make([]any, len(val))
+		for i, elem := range val {
+			expanded, err := expandConfmapValue(elem, fmt.Sprintf("%s[%d]", prefix, i), depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = expanded
+		}
+		return out, nil
+	default:
+		return v, nil
+	}
+}
+
+func expandConfmapMap(src map[string]any, prefix string, depth int) (map[string]any, error) {
+	if depth > maxConfmapDepth {
+		return nil, fmt.Errorf("%s exceeds maximum nesting depth", prefix)
+	}
+	dst := make(map[string]any, len(src))
+	for _, k := range slices.Sorted(maps.Keys(src)) {
+		parts, err := splitConfmapKey(k, prefix)
+		if err != nil {
+			return nil, err
+		}
+		childPrefix := prefix + "::" + strings.Join(parts, "::")
+		expandedVal, err := expandConfmapValue(src[k], childPrefix, depth+len(parts))
+		if err != nil {
+			return nil, err
+		}
+		if err := insertConfmapPath(dst, parts, expandedVal, prefix, depth); err != nil {
+			return nil, err
+		}
+	}
+	return dst, nil
+}
+
+func insertConfmapPath(dst map[string]any, parts []string, val any, prefix string, depth int) error {
+	if depth+len(parts) > maxConfmapDepth {
+		return fmt.Errorf("%s exceeds maximum nesting depth", prefix)
+	}
+	cur := dst
+	pathPrefix := prefix
+	for _, seg := range parts[:len(parts)-1] {
+		pathPrefix += "::" + seg
+		existing, exists := cur[seg]
+		if !exists {
+			next := map[string]any{}
+			cur[seg] = next
+			cur = next
+			continue
+		}
+		next, ok := existing.(map[string]any)
+		if !ok {
+			return fmt.Errorf("%s is defined as both a mapping and a non-mapping value", pathPrefix)
+		}
+		cur = next
+	}
+	leaf := parts[len(parts)-1]
+	leafPrefix := pathPrefix + "::" + leaf
+	return mergeConfmapEntry(cur, leaf, val, leafPrefix, depth+len(parts))
+}
+
+func mergeConfmapEntry(dst map[string]any, key string, val any, keyPrefix string, depth int) error {
+	existing, exists := dst[key]
+	if !exists {
+		dst[key] = val
+		return nil
+	}
+	existingMap, existingIsMap := existing.(map[string]any)
+	valMap, valIsMap := val.(map[string]any)
+	if existingIsMap && valIsMap {
+		return mergeConfmapMaps(existingMap, valMap, keyPrefix, depth)
+	}
+	if existingIsMap != valIsMap {
+		return fmt.Errorf("%s is defined as both a mapping and a non-mapping value", keyPrefix)
+	}
+	return fmt.Errorf("%s is defined more than once", keyPrefix)
+}
+
+func mergeConfmapMaps(dst, src map[string]any, prefix string, depth int) error {
+	if depth > maxConfmapDepth {
+		return fmt.Errorf("%s exceeds maximum nesting depth", prefix)
+	}
+	for _, k := range slices.Sorted(maps.Keys(src)) {
+		if err := mergeConfmapEntry(dst, k, src[k], prefix+"::"+k, depth+1); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // describeYAMLError summarizes a YAML decoding error. The decoder's own
@@ -324,26 +567,57 @@ func (s *ExporterSettings) LimitsOnOversize() (value string, ok bool, err error)
 // overrides, and (when enabled) quarantine.kms_key_name. Unchecked signals and
 // disabled quarantine sections are not read.
 func (s *ExporterSettings) KMSKeys(signals []Signal, includeQuarantine bool) ([]string, error) {
-	paths := [][]string{{"kms_key_name"}}
-	for _, sig := range []Signal{SignalTraces, SignalLogs, SignalMetrics} {
-		if slices.Contains(signals, sig) {
-			paths = append(paths, []string{string(sig), "kms_key_name"})
-		}
+	sigKeys, qKeys, err := s.ScopedKMSKeys(signals, includeQuarantine)
+	if err != nil {
+		return nil, err
 	}
-	if includeQuarantine {
-		paths = append(paths, []string{"quarantine", "kms_key_name"})
-	}
-	var keys []string
-	for _, path := range paths {
-		val, ok, err := s.optional(path...)
-		if err != nil {
-			return nil, err
-		}
-		if ok && !slices.Contains(keys, val) {
-			keys = append(keys, val)
+	keys := slices.Clone(sigKeys)
+	for _, k := range qKeys {
+		if !slices.Contains(keys, k) {
+			keys = append(keys, k)
 		}
 	}
 	return keys, nil
+}
+
+// ScopedKMSKeys returns the Cloud KMS key resource names separated by role:
+// signalKeys includes the exporter's default kms_key_name (which also sets
+// dataset default encryption) and the checked signals' kms_key_name overrides;
+// quarantineKeys includes the exporter's default kms_key_name and
+// quarantine.kms_key_name when includeQuarantine is true.
+func (s *ExporterSettings) ScopedKMSKeys(signals []Signal, includeQuarantine bool) (signalKeys, quarantineKeys []string, err error) {
+	defaultKey, hasDefault, err := s.optional("kms_key_name")
+	if err != nil {
+		return nil, nil, err
+	}
+	if hasDefault {
+		signalKeys = append(signalKeys, defaultKey)
+		if includeQuarantine {
+			quarantineKeys = append(quarantineKeys, defaultKey)
+		}
+	}
+	for _, sig := range []Signal{SignalTraces, SignalLogs, SignalMetrics} {
+		if !slices.Contains(signals, sig) {
+			continue
+		}
+		val, ok, err := s.optional(string(sig), "kms_key_name")
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok && !slices.Contains(signalKeys, val) {
+			signalKeys = append(signalKeys, val)
+		}
+	}
+	if includeQuarantine {
+		val, ok, err := s.optional("quarantine", "kms_key_name")
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok && !slices.Contains(quarantineKeys, val) {
+			quarantineKeys = append(quarantineKeys, val)
+		}
+	}
+	return signalKeys, quarantineKeys, nil
 }
 
 // AutoCreatePermissions returns the BigQuery IAM permissions required by the
@@ -395,6 +669,204 @@ func (s *ExporterSettings) AutoCreatePermissions() ([]string, error) {
 		addPerm(permRoutinesUpdate)
 	}
 	return perms, nil
+}
+
+// RoutingSettings is the dynamic multi-tenant routing block of a Collector
+// bigquery exporter configuration.
+type RoutingSettings struct {
+	FromResourceAttribute string
+	AllowedDestinations   []RoutingDestination
+	AutoCreateTables      bool
+}
+
+var (
+	allowedRoutingKeys = map[string]bool{
+		"from_resource_attribute": true,
+		"allowed_destinations":    true,
+		"max_destinations":        true,
+		"idle_ttl":                true,
+	}
+	allowedRoutingDestinationKeys = map[string]bool{
+		"alias":         true,
+		"project":       true,
+		"dataset":       true,
+		"traces_table":  true,
+		"logs_table":    true,
+		"metrics_table": true,
+	}
+)
+
+// Routing returns the exporter's dynamic multi-tenant routing settings,
+// validating them against the exporter's routing configuration rules. When
+// routing is not configured, Routing returns a zero RoutingSettings and nil.
+func (s *ExporterSettings) Routing() (RoutingSettings, error) {
+	rawRouting, err := s.raw("routing")
+	if err != nil || rawRouting == nil {
+		return RoutingSettings{}, err
+	}
+	routingMap, ok := rawRouting.(map[string]any)
+	if !ok {
+		return RoutingSettings{}, fmt.Errorf("%s is not a mapping", s.keyName("routing"))
+	}
+	for _, k := range slices.Sorted(maps.Keys(routingMap)) {
+		if !allowedRoutingKeys[k] {
+			return RoutingSettings{}, fmt.Errorf("unknown routing key %s", s.keyName("routing", k))
+		}
+	}
+	fromAttr, hasFrom, err := s.optional("routing", "from_resource_attribute")
+	if err != nil {
+		return RoutingSettings{}, err
+	}
+	if hasFrom {
+		if strings.TrimSpace(fromAttr) == "" || fromAttr != strings.TrimSpace(fromAttr) || hasSpaceOrControl(fromAttr) {
+			return RoutingSettings{}, fmt.Errorf("%s must not be blank or contain whitespace or control characters", s.keyName("routing", "from_resource_attribute"))
+		}
+	}
+
+	rawDests, err := s.raw("routing", "allowed_destinations")
+	if err != nil {
+		return RoutingSettings{}, err
+	}
+	var dests []RoutingDestination
+	if rawDests != nil {
+		list, ok := rawDests.([]any)
+		if !ok {
+			return RoutingSettings{}, fmt.Errorf("%s is not a sequence", s.keyName("routing", "allowed_destinations"))
+		}
+		seenKeys := make(map[string]int, len(list))
+		dests = make([]RoutingDestination, 0, len(list))
+		for i, elem := range list {
+			itemPrefix := fmt.Sprintf("allowed_destinations[%d]", i)
+			m, ok := elem.(map[string]any)
+			if !ok {
+				return RoutingSettings{}, fmt.Errorf("%s is not a mapping", s.keyName("routing", itemPrefix))
+			}
+			for _, k := range slices.Sorted(maps.Keys(m)) {
+				if !allowedRoutingDestinationKeys[k] {
+					return RoutingSettings{}, fmt.Errorf("unknown routing destination key %s", s.keyName("routing", itemPrefix, k))
+				}
+			}
+			var d RoutingDestination
+			if d.Alias, _, err = s.optionalInMap(m, "alias", "routing", itemPrefix, "alias"); err != nil {
+				return RoutingSettings{}, err
+			}
+			if d.Project, _, err = s.optionalInMap(m, "project", "routing", itemPrefix, "project"); err != nil {
+				return RoutingSettings{}, err
+			}
+			if d.Dataset, _, err = s.optionalInMap(m, "dataset", "routing", itemPrefix, "dataset"); err != nil {
+				return RoutingSettings{}, err
+			}
+			if d.TracesTable, _, err = s.optionalInMap(m, "traces_table", "routing", itemPrefix, "traces_table"); err != nil {
+				return RoutingSettings{}, err
+			}
+			if d.LogsTable, _, err = s.optionalInMap(m, "logs_table", "routing", itemPrefix, "logs_table"); err != nil {
+				return RoutingSettings{}, err
+			}
+			if d.MetricsTable, _, err = s.optionalInMap(m, "metrics_table", "routing", itemPrefix, "metrics_table"); err != nil {
+				return RoutingSettings{}, err
+			}
+			if err := s.validateRoutingDestination(itemPrefix, d); err != nil {
+				return RoutingSettings{}, err
+			}
+			matchKey := d.Alias
+			if matchKey == "" {
+				matchKey = d.Project + "." + d.Dataset
+			}
+			if prev, exists := seenKeys[matchKey]; exists {
+				return RoutingSettings{}, fmt.Errorf("%s has a duplicate match key (already declared at routing::allowed_destinations[%d])", s.keyName("routing", itemPrefix), prev)
+			}
+			seenKeys[matchKey] = i
+			dests = append(dests, d)
+		}
+	}
+
+	var autoCreateTables bool
+	if fromAttr != "" {
+		if len(dests) == 0 {
+			return RoutingSettings{}, fmt.Errorf("%s must not be empty when %s is set",
+				s.keyName("routing", "allowed_destinations"), s.keyName("routing", "from_resource_attribute"))
+		}
+		autoCreateTables, err = s.boolean("auto_create", "tables")
+		if err != nil {
+			return RoutingSettings{}, err
+		}
+		if views, err := s.boolean("auto_create", "companion_views"); err != nil {
+			return RoutingSettings{}, err
+		} else if views {
+			return RoutingSettings{}, fmt.Errorf("%s is not supported when %s is set",
+				s.keyName("auto_create", "companion_views"), s.keyName("routing", "from_resource_attribute"))
+		}
+		if tvfs, err := s.boolean("auto_create", "companion_tvfs"); err != nil {
+			return RoutingSettings{}, err
+		} else if tvfs {
+			return RoutingSettings{}, fmt.Errorf("%s is not supported when %s is set",
+				s.keyName("auto_create", "companion_tvfs"), s.keyName("routing", "from_resource_attribute"))
+		}
+	} else if len(dests) > 0 {
+		return RoutingSettings{}, fmt.Errorf("%s requires %s to be set",
+			s.keyName("routing", "allowed_destinations"), s.keyName("routing", "from_resource_attribute"))
+	}
+
+	return RoutingSettings{
+		FromResourceAttribute: fromAttr,
+		AllowedDestinations:   dests,
+		AutoCreateTables:      autoCreateTables,
+	}, nil
+}
+
+func (s *ExporterSettings) validateRoutingDestination(itemPrefix string, d RoutingDestination) error {
+	if d.Alias != "" {
+		switch {
+		case strings.Contains(d.Alias, "*"):
+			return fmt.Errorf("%s must not contain wildcards", s.keyName("routing", itemPrefix, "alias"))
+		case strings.TrimSpace(d.Alias) == "" || d.Alias != strings.TrimSpace(d.Alias) || hasSpaceOrControl(d.Alias):
+			return fmt.Errorf("%s must not be blank or contain whitespace or control characters", s.keyName("routing", itemPrefix, "alias"))
+		}
+	}
+	switch {
+	case d.Project == "":
+		return fmt.Errorf("%s must not be empty", s.keyName("routing", itemPrefix, "project"))
+	case strings.Contains(d.Project, "*"):
+		return fmt.Errorf("%s must not contain wildcards", s.keyName("routing", itemPrefix, "project"))
+	case !projectIDPattern.MatchString(d.Project):
+		return fmt.Errorf("%s is not a valid BigQuery project ID", s.keyName("routing", itemPrefix, "project"))
+	}
+	switch {
+	case d.Dataset == "":
+		return fmt.Errorf("%s must not be empty", s.keyName("routing", itemPrefix, "dataset"))
+	case strings.Contains(d.Dataset, "*"):
+		return fmt.Errorf("%s must not contain wildcards", s.keyName("routing", itemPrefix, "dataset"))
+	case !datasetIDPattern.MatchString(d.Dataset):
+		return fmt.Errorf("%s is not a valid BigQuery dataset ID", s.keyName("routing", itemPrefix, "dataset"))
+	}
+	for _, ov := range []struct {
+		field string
+		val   string
+	}{
+		{"traces_table", d.TracesTable},
+		{"logs_table", d.LogsTable},
+		{"metrics_table", d.MetricsTable},
+	} {
+		if ov.val == "" {
+			continue
+		}
+		switch {
+		case strings.Contains(ov.val, "*"):
+			return fmt.Errorf("%s must not contain wildcards", s.keyName("routing", itemPrefix, ov.field))
+		case !datasetIDPattern.MatchString(ov.val):
+			return fmt.Errorf("%s is not a valid BigQuery table ID", s.keyName("routing", itemPrefix, ov.field))
+		}
+	}
+	return nil
+}
+
+func hasSpaceOrControl(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // QuotaProject returns the exporter's credentials.quota_project.
@@ -534,16 +1006,12 @@ func (s *ExporterSettings) checkEndpointAuthenticates() error {
 }
 
 // checkEndpointTLS refuses an exporter that configures endpoint.tls (including
-// endpoint.tls.insecure, Collector "::"-delimited keys such as
-// endpoint::tls::ca_file or endpoint -> tls::ca_file, or any custom CA, client
-// certificate, version, cipher, server_name_override, insecure_skip_verify,
-// reload_interval, or TPM option). It inspects the raw YAML value without
-// expanding ${...} references so inline PEM secrets are never dereferenced or
-// echoed.
+// endpoint.tls.insecure, Collector "::"-delimited keys normalized during config
+// parsing, or any custom CA, client certificate, version, cipher,
+// server_name_override, insecure_skip_verify, reload_interval, or TPM option).
+// It inspects the raw YAML value without expanding ${...} references so inline
+// PEM secrets are never dereferenced or echoed.
 func (s *ExporterSettings) checkEndpointTLS() error {
-	tlsErr := func() error {
-		return fmt.Errorf("%s is set, which bq-otel-validate does not support", s.keyName("endpoint", "tls"))
-	}
 	v, err := s.raw("endpoint", "tls")
 	if err != nil {
 		return err
@@ -551,29 +1019,7 @@ func (s *ExporterSettings) checkEndpointTLS() error {
 	if v != nil {
 		mapping, ok := v.(map[string]any)
 		if !ok || hasConfiguredTLSValue(mapping) {
-			return tlsErr()
-		}
-	}
-	if ep, ok := s.block["endpoint"].(map[string]any); ok {
-		for k, val := range ep {
-			if strings.HasPrefix(k, "tls::") && hasConfiguredTLSValue(val) {
-				return tlsErr()
-			}
-		}
-	}
-	for k, val := range s.block {
-		switch {
-		case k == "endpoint::tls":
-			if val != nil {
-				mapping, ok := val.(map[string]any)
-				if !ok || hasConfiguredTLSValue(mapping) {
-					return tlsErr()
-				}
-			}
-		case strings.HasPrefix(k, "endpoint::tls::"):
-			if hasConfiguredTLSValue(val) {
-				return tlsErr()
-			}
+			return fmt.Errorf("%s is set, which bq-otel-validate does not support", s.keyName("endpoint", "tls"))
 		}
 	}
 	return nil
@@ -665,6 +1111,10 @@ func (s *ExporterSettings) str(path ...string) (value string, ok bool, err error
 	if err != nil || v == nil {
 		return "", false, err
 	}
+	return s.expandStringValue(v, path...)
+}
+
+func (s *ExporterSettings) expandStringValue(v any, path ...string) (value string, ok bool, err error) {
 	text, isString := v.(string)
 	if !isString {
 		switch v.(type) {
@@ -679,6 +1129,18 @@ func (s *ExporterSettings) str(path ...string) (value string, ok bool, err error
 		return "", false, fmt.Errorf("%s %w", s.keyName(path...), err)
 	}
 	return value, true, nil
+}
+
+// optionalInMap reads an optional string key from a nested mapping (such as a
+// sequence element under routing.allowed_destinations) using the same string
+// and ${...} expansion rules as optional.
+func (s *ExporterSettings) optionalInMap(m map[string]any, key string, path ...string) (value string, ok bool, err error) {
+	v := m[key]
+	if v == nil {
+		return "", false, nil
+	}
+	value, ok, err = s.expandStringValue(v, path...)
+	return value, ok && value != "", err
 }
 
 // optional is str for a setting whose empty value means "not set".

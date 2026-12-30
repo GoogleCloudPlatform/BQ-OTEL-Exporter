@@ -137,6 +137,18 @@ var (
 	tableIDPattern = regexp.MustCompile(`^[\p{L}\p{M}\p{N}\p{Pc}\p{Pd}\p{Zs}]*[\p{L}\p{M}\p{N}\p{Pc}\p{Pd}][\p{L}\p{M}\p{N}\p{Pc}\p{Pd}\p{Zs}]*$`)
 )
 
+// RoutingDestination is one dynamic multi-tenant routing target from an
+// exporter's routing.allowed_destinations configuration. Empty table overrides
+// inherit Config.TracesTable, Config.LogsTable, and Config.MetricsTable.
+type RoutingDestination struct {
+	Alias        string
+	Project      string
+	Dataset      string
+	TracesTable  string
+	LogsTable    string
+	MetricsTable string
+}
+
 // Config selects what Run checks and how it reaches BigQuery.
 type Config struct {
 	// Project holds the dataset. The view dry runs run as query jobs in it.
@@ -166,12 +178,25 @@ type Config struct {
 	// KMSKeys lists Cloud KMS crypto key resource names checked by the opt-in
 	// cmek IAM probe. Setting it enables CategoryCMEK when Checks is empty.
 	KMSKeys []string
+	// SignalKMSKeys and QuarantineKMSKeys optionally scope CategoryCMEK keys
+	// in routed mode when keys come from a Collector -config file rather than
+	// an explicit -kms-key flag. When either is non-empty in routed mode,
+	// SignalKMSKeys are checked only against projects with routed signal
+	// tables and QuarantineKMSKeys only against the static Project when
+	// SkipQuarantine is false. When both are empty, KMSKeys applies to every
+	// routed project.
+	SignalKMSKeys     []string
+	QuarantineKMSKeys []string
 	// AutoCreate enables the opt-in auto_create IAM probe when Checks is empty.
 	AutoCreate bool
 	// AutoCreatePermissions overrides the BigQuery permissions checked by
 	// CategoryAutoCreate (for example, the subset implied by -config
 	// auto_create.* settings). Empty probes the default set for -auto-create.
 	AutoCreatePermissions []string
+	// AutoCreateTables records that auto_create.tables is enabled in the
+	// exporter configuration, enabling routed <table>_dedup view collision
+	// validation matching bigqueryexporter.Config.Validate().
+	AutoCreateTables bool
 	// ClientOptions configure the BigQuery REST client. With none, it uses
 	// Application Default Credentials.
 	ClientOptions []option.ClientOption
@@ -201,6 +226,15 @@ type Config struct {
 	// Contract selects the schema contract validated against BigQuery. Zero
 	// defaults to ContractV1 (1.0.0).
 	Contract schema.Contract
+
+	// RoutedDestinations lists dynamic multi-tenant routing targets from
+	// routing.allowed_destinations when routing.from_resource_attribute is set.
+	// When non-empty, signal tables, _dedup views, table IAM, Storage Write
+	// reachability, and auto-create checks are validated against every routed
+	// destination instead of the static (Project, Dataset) signal tables; the
+	// static (Project, Dataset) is checked only for the quarantine table when
+	// SkipQuarantine is false (matching exporter startup semantics).
+	RoutedDestinations []RoutingDestination
 }
 
 // Check is the outcome of one preflight check.
@@ -227,9 +261,10 @@ type Summary struct {
 
 // Report is the result of Run.
 type Report struct {
-	Project       string `json:"project"`
-	Dataset       string `json:"dataset"`
-	SchemaVersion string `json:"schema_version"`
+	Project            string   `json:"project"`
+	Dataset            string   `json:"dataset"`
+	RoutedDestinations []string `json:"routed_destinations,omitempty"`
+	SchemaVersion      string   `json:"schema_version"`
 	// Conforms is true when no check failed.
 	Conforms bool    `json:"conforms"`
 	Summary  Summary `json:"summary"`
@@ -360,6 +395,9 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	if err := cfg.normalize(); err != nil {
 		return nil, err
 	}
+	if len(cfg.RoutedDestinations) > 0 {
+		return runRouted(ctx, cfg)
+	}
 	var client *bq.Client
 	if cfg.needsRESTClient() {
 		var closeClient func()
@@ -422,29 +460,47 @@ func (c *Config) normalize() error {
 			return fmt.Errorf("unknown signal %q", s)
 		}
 	}
-	if err := c.checkDistinctTableNames(); err != nil {
+	if len(c.RoutedDestinations) > 0 {
+		if err := c.normalizeRoutedDestinations(); err != nil {
+			return err
+		}
+	} else if err := c.checkDistinctTableNames(); err != nil {
 		return err
 	}
 	c.OffloadBucket = strings.TrimSpace(c.OffloadBucket)
-	if len(c.KMSKeys) > 0 {
-		deduped := make([]string, 0, len(c.KMSKeys))
-		for _, raw := range c.KMSKeys {
+	normalizeKeyList := func(rawKeys []string) ([]string, error) {
+		if len(rawKeys) == 0 {
+			return nil, nil
+		}
+		deduped := make([]string, 0, len(rawKeys))
+		for _, raw := range rawKeys {
 			key := strings.TrimSpace(raw)
 			if err := validateKMSKey(key); err != nil {
-				return err
+				return nil, err
 			}
 			if !slices.Contains(deduped, key) {
 				deduped = append(deduped, key)
 			}
 		}
-		c.KMSKeys = deduped
+		return deduped, nil
 	}
+	var err error
+	if c.KMSKeys, err = normalizeKeyList(c.KMSKeys); err != nil {
+		return err
+	}
+	if c.SignalKMSKeys, err = normalizeKeyList(c.SignalKMSKeys); err != nil {
+		return err
+	}
+	if c.QuarantineKMSKeys, err = normalizeKeyList(c.QuarantineKMSKeys); err != nil {
+		return err
+	}
+	hasKMSKeys := len(c.KMSKeys) > 0 || len(c.SignalKMSKeys) > 0 || len(c.QuarantineKMSKeys) > 0
 	if len(c.Checks) == 0 {
 		c.Checks = slices.Clone(defaultCategories)
 		if c.OffloadBucket != "" {
 			c.Checks = append(c.Checks, CategoryOffload)
 		}
-		if len(c.KMSKeys) > 0 {
+		if hasKMSKeys {
 			c.Checks = append(c.Checks, CategoryCMEK)
 		}
 		if c.AutoCreate {
@@ -463,7 +519,7 @@ func (c *Config) normalize() error {
 	} else if slices.Contains(c.Checks, CategoryOffload) {
 		return errors.New("offload check requires -offload-bucket or offload.bucket in -config")
 	}
-	if slices.Contains(c.Checks, CategoryCMEK) && len(c.KMSKeys) == 0 {
+	if slices.Contains(c.Checks, CategoryCMEK) && !hasKMSKeys {
 		return errors.New("cmek check requires -kms-key or kms_key_name in -config")
 	}
 	if len(c.AutoCreatePermissions) > 0 {
@@ -530,14 +586,18 @@ func (c *Config) checkDistinctTableNames() error {
 }
 
 type validator struct {
-	cfg             Config
-	client          *bq.Client
-	location        string
-	tables          []*tableSpec
-	checks          map[Category][]Check
-	datasetChecked  bool
-	datasetExists   bool
-	datasetNotFound bool
+	cfg                Config
+	client             *bq.Client
+	location           string
+	tables             []*tableSpec
+	checks             map[Category][]Check
+	datasetChecked     bool
+	datasetExists      bool
+	datasetNotFound    bool
+	dedupViewsOnly     bool
+	quarantineOnly     bool
+	jobsCreateCheck    func(context.Context) bool
+	autoCreateCRMCache map[string]*crmProbeCacheEntry
 }
 
 func mustDestinationMetadata(s *storagepb.TableSchema, project, dataset, table string) *bq.TableMetadata {
@@ -947,22 +1007,46 @@ type viewCheckTarget struct {
 }
 
 func (v *validator) checkViews(ctx context.Context) {
-	allViews := make([]viewCheckTarget, 0, 3+len(companionViews))
-	for _, dv := range v.dedupViews() {
-		allViews = append(allViews, viewCheckTarget{
-			view:                 dv,
-			missingRemediation:   v.createDedupViewRemediation(),
-			recreateRemediation:  v.recreateDedupViewRemediation(),
-			wrongTypeRemediation: wrongTypeDedupViewRemediation,
-		})
-	}
-	for _, cv := range companionViews {
-		allViews = append(allViews, viewCheckTarget{
-			view:                 cv,
-			missingRemediation:   createViewsRemediation,
-			recreateRemediation:  v.recreateViewRemediation(),
-			wrongTypeRemediation: wrongTypeViewRemediation,
-		})
+	var allViews []viewCheckTarget
+	if v.dedupViewsOnly {
+		allViews = make([]viewCheckTarget, 0, len(v.tables))
+		for _, t := range v.tables {
+			if t.signal == "" {
+				continue
+			}
+			filterCol := "timestamp"
+			if t.signal == SignalTraces {
+				filterCol = "start_time"
+			}
+			allViews = append(allViews, viewCheckTarget{
+				view: companionView{
+					name:         t.id + "_dedup",
+					filterColumn: filterCol,
+					signals:      []Signal{t.signal},
+				},
+				missingRemediation:   v.createDedupViewRemediation(),
+				recreateRemediation:  v.recreateDedupViewRemediation(),
+				wrongTypeRemediation: wrongTypeDedupViewRemediation,
+			})
+		}
+	} else {
+		allViews = make([]viewCheckTarget, 0, 3+len(companionViews))
+		for _, dv := range v.dedupViews() {
+			allViews = append(allViews, viewCheckTarget{
+				view:                 dv,
+				missingRemediation:   v.createDedupViewRemediation(),
+				recreateRemediation:  v.recreateDedupViewRemediation(),
+				wrongTypeRemediation: wrongTypeDedupViewRemediation,
+			})
+		}
+		for _, cv := range companionViews {
+			allViews = append(allViews, viewCheckTarget{
+				view:                 cv,
+				missingRemediation:   createViewsRemediation,
+				recreateRemediation:  v.recreateViewRemediation(),
+				wrongTypeRemediation: wrongTypeViewRemediation,
+			})
+		}
 	}
 
 	var applicable []viewCheckTarget
@@ -976,7 +1060,11 @@ func (v *validator) checkViews(ctx context.Context) {
 		}
 		applicable = append(applicable, target)
 	}
-	jobsOK := len(applicable) > 0 && v.checkJobsCreate(ctx)
+	checkJobs := v.checkJobsCreate
+	if v.jobsCreateCheck != nil {
+		checkJobs = v.jobsCreateCheck
+	}
+	jobsOK := len(applicable) > 0 && checkJobs(ctx)
 	if len(applicable) > 0 && !jobsOK {
 		for _, target := range applicable {
 			cv := target.view
@@ -992,8 +1080,10 @@ func (v *validator) checkViews(ctx context.Context) {
 			v.checkView(ctx, target, spansRequireFilter)
 		}
 	}
-	for _, tvf := range companionTVFs {
-		v.checkTVF(ctx, tvf, jobsOK)
+	if !v.dedupViewsOnly {
+		for _, tvf := range companionTVFs {
+			v.checkTVF(ctx, tvf, jobsOK)
+		}
 	}
 }
 
@@ -1218,6 +1308,9 @@ func (v *validator) checkTablePermissions(ctx context.Context, t *tableSpec) {
 // table that exists (or of the first table, when none does, because a
 // NotFound answer still shows the endpoint is reachable).
 func (v *validator) checkStorageWrite(ctx context.Context) {
+	if len(v.tables) == 0 {
+		return
+	}
 	var probe *tableSpec
 	for _, t := range v.tables {
 		if t.md != nil && t.err == nil {
@@ -1320,6 +1413,9 @@ func (r *Report) WriteJSON(w io.Writer) error {
 func (r *Report) WriteText(w io.Writer) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "bq-otel-validate: project %s, dataset %s, schema %s\n", r.Project, r.Dataset, r.SchemaVersion)
+	if len(r.RoutedDestinations) > 0 {
+		fmt.Fprintf(&b, "Routed destinations: %s\n", strings.Join(r.RoutedDestinations, ", "))
+	}
 	b.WriteString("Permissions are those of the identity running this command; run it as the collector's identity.\n\n")
 	for _, c := range r.Checks {
 		fmt.Fprintf(&b, "%-4s  %-13s  %s (%s): %s\n", strings.ToUpper(string(c.Status)), c.Category, c.Name, c.Resource, c.Detail)
