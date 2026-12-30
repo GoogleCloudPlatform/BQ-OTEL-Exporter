@@ -7,11 +7,14 @@ v3.4.1 evaluates every argument of `and`/`or`, so a guard such as
 cannot protect the second lookup there.
 */ -}}
 {{- $autoscaling := .Values.autoscaling | default dict -}}
+{{- $autoscalingEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "autoscaling.enabled" "block" $autoscaling "key" "enabled" "default" false)) "true" -}}
 {{- $persistence := .Values.persistence | default dict -}}
+{{- $persistenceEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistence.enabled" "block" $persistence "key" "enabled" "default" false)) "true" -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
+{{- $persistentQueueEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistentQueue.enabled" "block" $persistentQueue "key" "enabled" "default" false)) "true" -}}
 {{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
-{{- if $autoscaling.enabled }}
-{{- if $persistence.enabled -}}
+{{- if $autoscalingEnabled }}
+{{- if $persistenceEnabled -}}
 {{- fail "persistence.enabled cannot be combined with autoscaling.enabled: standalone Deployment persistence mounts a single ReadWriteOnce PVC across all replicas; use persistentQueue.enabled=true (StatefulSet volumeClaimTemplates) instead" -}}
 {{- end -}}
 {{- /* Values carried over from a release installed before autoscaling existed have no replica bounds. */ -}}
@@ -45,13 +48,13 @@ cannot protect the second lookup there.
 {{- if contains "backpressure" (lower $ageName) -}}
 {{- fail (printf "forbidden HPA metric %q in autoscaling.queueAgeMetric.name: never scale on adaptive backpressure metrics" $ageName) -}}
 {{- end -}}
-{{- if $queueAgeMetric.enabled -}}
+{{- if eq (include "bigquery-otel-collector.boolFlag" (dict "name" "autoscaling.queueAgeMetric.enabled" "block" $queueAgeMetric "key" "enabled" "default" false)) "true" -}}
 {{- fail "autoscaling.queueAgeMetric is not supported on exporterhelper v0.165.0 (which does not emit a queue-age metric); scale on targetCPUUtilizationPercentage, admittedRateMetric, or queueDepthMetric (otelcol_exporter_queue_size) instead" -}}
 {{- end -}}
 {{- end -}}
 {{- $hasCPU := gt (int $autoscaling.targetCPUUtilizationPercentage) 0 -}}
-{{- $hasAdmitted := $admittedRateMetric.enabled -}}
-{{- $hasDepth := $queueDepthMetric.enabled -}}
+{{- $hasAdmitted := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "autoscaling.admittedRateMetric.enabled" "block" $admittedRateMetric "key" "enabled" "default" false)) "true" -}}
+{{- $hasDepth := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "autoscaling.queueDepthMetric.enabled" "block" $queueDepthMetric "key" "enabled" "default" false)) "true" -}}
 {{- if not (or $hasCPU $hasAdmitted $hasDepth) -}}
 {{- fail "autoscaling.enabled requires at least one active metric (targetCPUUtilizationPercentage > 0, admittedRateMetric.enabled, or queueDepthMetric.enabled)" -}}
 {{- end -}}
@@ -64,7 +67,7 @@ cannot protect the second lookup there.
 {{- $scaleDownSelectPolicy = trim (printf "%v" $scaleDown.selectPolicy) -}}
 {{- end -}}
 {{- end -}}
-{{- if $persistentQueue.enabled -}}
+{{- if $persistentQueueEnabled -}}
 {{- if and (ne $scaleDownSelectPolicy "") (ne $scaleDownSelectPolicy "Disabled") -}}
 {{- fail (printf "autoscaling.behavior.scaleDown.selectPolicy must be Disabled when persistentQueue.enabled is true (got %q): exporterhelper v0.165.0 persistent queues stop reading immediately on Shutdown without draining, so automatic HPA scale-down strands queued batches on removed StatefulSet ordinal PVCs" $scaleDownSelectPolicy) -}}
 {{- end -}}
@@ -97,7 +100,7 @@ metadata:
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
-    {{- if $persistentQueue.enabled }}
+    {{- if $persistentQueueEnabled }}
     kind: StatefulSet
     {{- else }}
     kind: Deployment

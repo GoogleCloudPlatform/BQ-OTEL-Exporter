@@ -41,9 +41,12 @@ persistentQueue.mountPath is validated and bound via _helpers.tpl behind the gua
 {{- $backpressure := $write.backpressure | default dict -}}
 {{- $enableMultiplexing := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "write.enableMultiplexing" "block" $write "key" "enableMultiplexing" "default" true)) "true" -}}
 {{- $permitWithoutStream := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "write.keepalive.permitWithoutStream" "block" $keepalive "key" "permitWithoutStream" "default" false)) "true" -}}
+{{- $autoCreateDataset := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "bigquery.autoCreateDataset" "block" $bigquery "key" "autoCreateDataset" "default" false)) "true" -}}
 {{- $autoCreateTables := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "bigquery.autoCreateTables" "block" $bigquery "key" "autoCreateTables" "default" false)) "true" -}}
 {{- $autoCreateCompanionTVFs := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "bigquery.autoCreateCompanionTVFs" "block" $bigquery "key" "autoCreateCompanionTVFs" "default" false)) "true" -}}
 {{- $offloadEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "offload.enabled" "block" $offload "key" "enabled" "default" false)) "true" -}}
+{{- $quarantineEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "quarantine.enabled" "block" $quarantine "key" "enabled" "default" false)) "true" -}}
+{{- $redactionEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "redaction.enabled" "block" $redaction "key" "enabled" "default" false)) "true" -}}
 {{- if and $autoCreateCompanionTVFs (not $autoCreateTables) -}}
 {{- fail "bigquery.autoCreateCompanionTVFs requires bigquery.autoCreateTables to be true" -}}
 {{- end -}}
@@ -107,8 +110,11 @@ persistentQueue.mountPath is validated and bound via _helpers.tpl behind the gua
 {{- end -}}
 {{- $sendingQueue := .Values.sendingQueue | default dict -}}
 {{- $batch := $sendingQueue.batch | default dict -}}
+{{- $batchEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "sendingQueue.batch.enabled" "block" $batch "key" "enabled" "default" false)) "true" -}}
 {{- $persistence := .Values.persistence | default dict -}}
+{{- $persistenceEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistence.enabled" "block" $persistence "key" "enabled" "default" false)) "true" -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
+{{- $persistentQueueEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistentQueue.enabled" "block" $persistentQueue "key" "enabled" "default" false)) "true" -}}
 {{- if not (or $tracesPipelineEnabled $logsPipelineEnabled $metricsPipelineEnabled) -}}
 {{- fail "at least one pipeline (pipelines.traces.enabled, pipelines.logs.enabled, or pipelines.metrics.enabled) must be true" -}}
 {{- end -}}
@@ -118,10 +124,10 @@ persistentQueue.mountPath is validated and bound via _helpers.tpl behind the gua
 {{- /* Only a case-insensitive "false" turns synthesis off, here and where synthesize_insert_id is rendered below. */ -}}
 {{- $synthLogID := not (and (hasKey $logs "synthesizeInsertID") (eq (lower (printf "%v" $logs.synthesizeInsertID)) "false")) -}}
 {{- $pqMountPath := "" -}}
-{{- if or $persistentQueue.enabled $persistence.enabled -}}
+{{- if or $persistentQueueEnabled $persistenceEnabled -}}
 {{- $pqMountPath = include "bigquery-otel-collector.validatePersistentQueueMountPath" . -}}
 {{- end -}}
-{{- if $batch.enabled -}}
+{{- if $batchEnabled -}}
 {{- $batchMinSize := 0 -}}
 {{- if and (hasKey $batch "minSize") (ne (printf "%v" $batch.minSize) "<nil>") (ne (printf "%v" $batch.minSize) "") -}}
 {{- $batchMinSize = int $batch.minSize -}}
@@ -211,7 +217,7 @@ data:
         user_agent: {{ $bigquery.userAgent | quote }}
         {{- end }}
         auto_create:
-          dataset: {{ $bigquery.autoCreateDataset }}
+          dataset: {{ $autoCreateDataset }}
           tables: {{ $autoCreateTables }}
           {{- if $bigquery.autoCreateCompanionViews }}
           companion_views: {{ $bigquery.autoCreateCompanionViews }}
@@ -237,7 +243,7 @@ data:
             {{- end }}
           {{- end }}
           {{- if $traces.partitionExpirationDays }}
-          partition_expiration_days: {{ $traces.partitionExpirationDays }}
+          partition_expiration_days: {{ int $traces.partitionExpirationDays }}
           {{- end }}
           {{- if $traces.requirePartitionFilter }}
           require_partition_filter: {{ $traces.requirePartitionFilter }}
@@ -280,7 +286,7 @@ data:
             {{- end }}
           {{- end }}
           {{- if $logs.partitionExpirationDays }}
-          partition_expiration_days: {{ $logs.partitionExpirationDays }}
+          partition_expiration_days: {{ int $logs.partitionExpirationDays }}
           {{- end }}
           {{- if $logs.requirePartitionFilter }}
           require_partition_filter: {{ $logs.requirePartitionFilter }}
@@ -326,7 +332,7 @@ data:
             {{- end }}
           {{- end }}
           {{- if $metrics.partitionExpirationDays }}
-          partition_expiration_days: {{ $metrics.partitionExpirationDays }}
+          partition_expiration_days: {{ int $metrics.partitionExpirationDays }}
           {{- end }}
           {{- if $metrics.requirePartitionFilter }}
           require_partition_filter: {{ $metrics.requirePartitionFilter }}
@@ -481,23 +487,23 @@ data:
           kms_key_name: {{ $offload.kmsKeyName | quote }}
           {{- end }}
           {{- if $offload.minBytes }}
-          min_bytes: {{ $offload.minBytes }}
+          min_bytes: {{ int $offload.minBytes }}
           {{- end }}
           {{- if $offload.maxObjectBytes }}
-          max_object_bytes: {{ $offload.maxObjectBytes }}
+          max_object_bytes: {{ int $offload.maxObjectBytes }}
           {{- end }}
           {{- if $offload.maxConcurrency }}
-          max_concurrency: {{ $offload.maxConcurrency }}
+          max_concurrency: {{ int $offload.maxConcurrency }}
           {{- end }}
           {{- if $offload.timeout }}
           timeout: {{ $offload.timeout | quote }}
           {{- end }}
           {{- /* 0 disables cross-batch caching, so render it; only an unset value falls back to the exporter default. */}}
           {{- if and (hasKey $offload "cacheSize") (ne (printf "%v" $offload.cacheSize) "<nil>") (ne (printf "%v" $offload.cacheSize) "") }}
-          cache_size: {{ $offload.cacheSize }}
+          cache_size: {{ int $offload.cacheSize }}
           {{- end }}
         {{- end }}
-        {{- if $quarantine.enabled }}
+        {{- if $quarantineEnabled }}
         quarantine:
           enabled: true
           table: {{ $quarantine.table | quote }}
@@ -505,14 +511,14 @@ data:
           metadata_only: {{ $quarantine.metadataOnly }}
           {{- end }}
           {{- if $quarantine.maxRawPayloadBytes }}
-          max_raw_payload_bytes: {{ $quarantine.maxRawPayloadBytes }}
+          max_raw_payload_bytes: {{ int $quarantine.maxRawPayloadBytes }}
           {{- end }}
           {{- if $quarantine.timeout }}
           timeout: {{ $quarantine.timeout | quote }}
           {{- end }}
           {{- /* Render an explicit 0 as written; only an unset value is left to the exporter default. */}}
           {{- if and (hasKey $quarantine "partitionExpirationDays") (ne (printf "%v" $quarantine.partitionExpirationDays) "<nil>") (ne (printf "%v" $quarantine.partitionExpirationDays) "") }}
-          partition_expiration_days: {{ $quarantine.partitionExpirationDays }}
+          partition_expiration_days: {{ int $quarantine.partitionExpirationDays }}
           {{- end }}
           {{- if $quarantine.requirePartitionFilter }}
           require_partition_filter: {{ $quarantine.requirePartitionFilter }}
@@ -530,7 +536,7 @@ data:
           max_staleness: {{ $quarantine.maxStaleness | quote }}
           {{- end }}
         {{- end }}
-        {{- if $redaction.enabled }}
+        {{- if $redactionEnabled }}
         redaction:
           enabled: true
           {{- with $redaction.blockedKeys }}
@@ -636,12 +642,12 @@ data:
           sizer: {{ $sendingQueue.sizer | quote }}
           {{- end }}
           {{- if $sendingQueue.numConsumers }}
-          num_consumers: {{ $sendingQueue.numConsumers }}
+          num_consumers: {{ int $sendingQueue.numConsumers }}
           {{- end }}
           {{- if $sendingQueue.queueSize }}
-          queue_size: {{ $sendingQueue.queueSize }}
+          queue_size: {{ int $sendingQueue.queueSize }}
           {{- end }}
-          {{- if $batch.enabled }}
+          {{- if $batchEnabled }}
           batch:
             {{- if $batch.flushTimeout }}
             flush_timeout: {{ $batch.flushTimeout | quote }}
@@ -653,17 +659,17 @@ data:
             {{- end }}
             min_size: {{ $renderMinSize }}
             {{- if $batch.maxSize }}
-            max_size: {{ $batch.maxSize }}
+            max_size: {{ int $batch.maxSize }}
             {{- end }}
           {{- end }}
-          {{- if or $persistentQueue.enabled $persistence.enabled }}
+          {{- if or $persistentQueueEnabled $persistenceEnabled }}
           storage: file_storage
           {{- end }}
 
     {{- /* The mountPath guard at the top fails the render before a directory below can read a missing persistentQueue. */}}
     {{- if $healthEnabled }}
     extensions:
-      {{- if or $persistentQueue.enabled $persistence.enabled }}
+      {{- if or $persistentQueueEnabled $persistenceEnabled }}
       file_storage:
         directory: {{ $pqMountPath | quote }}
         timeout: 1s
@@ -675,7 +681,7 @@ data:
       {{- end }}
       health_check:
         endpoint: 0.0.0.0:{{ $healthPort }}
-    {{- else if or $persistentQueue.enabled $persistence.enabled }}
+    {{- else if or $persistentQueueEnabled $persistenceEnabled }}
     extensions:
       file_storage:
         directory: {{ $pqMountPath | quote }}
@@ -692,7 +698,7 @@ data:
         {{- if $healthEnabled }}
         - health_check
         {{- end }}
-        {{- if or $persistentQueue.enabled $persistence.enabled }}
+        {{- if or $persistentQueueEnabled $persistenceEnabled }}
         - file_storage
         {{- end }}
       telemetry:

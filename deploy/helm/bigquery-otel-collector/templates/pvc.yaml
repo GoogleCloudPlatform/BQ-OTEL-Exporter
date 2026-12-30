@@ -1,17 +1,20 @@
 {{- /* Bind each values block once; see templates/hpa.yaml. */ -}}
 {{- $persistence := .Values.persistence | default dict -}}
+{{- $persistenceEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistence.enabled" "block" $persistence "key" "enabled" "default" false)) "true" -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
+{{- $persistentQueueEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistentQueue.enabled" "block" $persistentQueue "key" "enabled" "default" false)) "true" -}}
 {{- $autoscaling := .Values.autoscaling | default dict -}}
-{{- if and $persistence.enabled $persistentQueue.enabled -}}
+{{- $autoscalingEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "autoscaling.enabled" "block" $autoscaling "key" "enabled" "default" false)) "true" -}}
+{{- if and $persistenceEnabled $persistentQueueEnabled -}}
 {{- fail "persistence.enabled and persistentQueue.enabled are mutually exclusive: use persistence.enabled for a single-replica Deployment PVC or persistentQueue.enabled for StatefulSet per-pod volumeClaimTemplates" -}}
 {{- end -}}
-{{- if and $persistence.enabled $autoscaling.enabled -}}
+{{- if and $persistenceEnabled $autoscalingEnabled -}}
 {{- fail "persistence.enabled cannot be combined with autoscaling.enabled on a Deployment: a single ReadWriteOnce PVC and bbolt file_storage lock cannot be shared across autoscaled replicas; use persistentQueue.enabled=true (StatefulSet) instead" -}}
 {{- end -}}
-{{- if and $persistence.enabled (gt (int .Values.replicaCount) 1) -}}
+{{- if and $persistenceEnabled (gt (int .Values.replicaCount) 1) -}}
 {{- fail "persistence.enabled on a Deployment requires replicaCount <= 1 because a single ReadWriteOnce PVC and bbolt file_storage lock cannot be mounted by multiple replicas; use persistentQueue.enabled=true (StatefulSet) for multi-replica persistence" -}}
 {{- end -}}
-{{- $createClaim := and $persistence.enabled (not $persistentQueue.enabled) (not $persistence.existingClaim) -}}
+{{- $createClaim := and $persistenceEnabled (not $persistentQueueEnabled) (not $persistence.existingClaim) -}}
 {{- if and $createClaim (not $persistence.accessModes) -}}
 {{- fail "persistence.accessModes must list at least one access mode (for example ReadWriteOnce) when persistence.enabled is true and persistence.existingClaim is empty" -}}
 {{- end -}}
