@@ -77,14 +77,17 @@ type OTLPHTTPSinkOptions struct {
 // that gets 429, 502, 503, or 504, or no response at all, is sent again
 // after an exponential backoff that starts at 500ms, or after the delay a
 // Retry-After header asks for (at most a minute), until MaxAttempts
-// attempts were made. 400 and 413 mean the receiver will never take the
-// batch, and a 2xx response whose partial_success rejects part of the batch
-// means the rest landed but the rejected part never will; both are
-// PermanentErrors, so a checkpointed replay moves past the record. Any other
-// response, redirects included, is an ordinary error, which stops a
-// checkpointed replay at the record: such a response says nothing about the
-// batch (a wrong URL or missing credentials, for example), so the next run
-// retries it.
+// attempts were made. 400 means the receiver will never take the batch, and
+// a 2xx response whose partial_success rejects part of the batch means the
+// rest landed but the rejected part never will; both are PermanentErrors, so
+// a checkpointed replay moves past the record. 413 means the batch exceeded
+// a receiver or proxy body-size limit: multi-record batches split without
+// retry backoff, while a single-record 413 stops a checkpointed replay at
+// the record so raising receiver/proxy limits or enabling gzip can recover
+// it without data loss. Any other response, redirects included, is an
+// ordinary error, which stops a checkpointed replay at the record: such a
+// response says nothing about the batch (a wrong URL or missing credentials,
+// for example), so the next run retries it.
 //
 // TLS connections need TLS 1.2 or later.
 //
@@ -413,7 +416,9 @@ func (s *OTLPHTTPSink) post(ctx context.Context, path string, body []byte, unit 
 	switch resp.StatusCode {
 	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		return true, parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), err
-	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
+	case http.StatusRequestEntityTooLarge:
+		return false, 0, &splittableBatchError{err: err}
+	case http.StatusBadRequest:
 		return false, 0, &PermanentError{Err: err}
 	default:
 		return false, 0, err
