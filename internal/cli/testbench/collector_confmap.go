@@ -1616,6 +1616,19 @@ func preserveResolvedCollectorStringPath(pathDesc string) bool {
 		".endpoint.url",
 		".endpoint.admin_url",
 		".endpoint.storage_url",
+		".endpoint.tls.ca_file",
+		".endpoint.tls.ca_pem",
+		".endpoint.tls.cert_file",
+		".endpoint.tls.cert_pem",
+		".endpoint.tls.key_file",
+		".endpoint.tls.key_pem",
+		".endpoint.tls.min_version",
+		".endpoint.tls.max_version",
+		".endpoint.tls.server_name_override",
+		".endpoint.tls.reload_interval",
+		".endpoint.tls.tpm.path",
+		".endpoint.tls.tpm.auth",
+		".endpoint.tls.tpm.owner_auth",
 		".user_agent",
 		".write.compression",
 		".redaction.mask_replacement",
@@ -1636,6 +1649,8 @@ func preserveResolvedCollectorStringPath(pathDesc string) bool {
 	}
 	for _, elemSub := range []string{
 		".credentials.impersonate_delegates[",
+		".endpoint.tls.cipher_suites[",
+		".endpoint.tls.curve_preferences[",
 		".clustering[",
 		".search_index.columns[",
 		".sending_queue.batch.partition.metadata_keys[",
@@ -1813,9 +1828,54 @@ func decodeCollectorCredentialsMap(
 	return nil
 }
 
+func extractRawLiteralStringMap(raw any) (map[string]any, bool) {
+	switch m := raw.(type) {
+	case map[string]any:
+		return m, true
+	case map[any]any:
+		out := make(map[string]any, len(m))
+		for k, v := range m {
+			ks, ok := k.(string)
+			if !ok || hasUnescapedConfmapInterpolation(ks) {
+				continue
+			}
+			out[ks] = v
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func rawCollectorSubmapForceRedact(rawParent map[string]any, key string, parentForceRedact bool) (map[string]any, bool) {
+	if parentForceRedact || rawParent == nil {
+		return nil, true
+	}
+	rawVal, exists := rawParent[key]
+	if !exists || rawVal == nil {
+		return nil, true
+	}
+	if rawStr, isStr := rawVal.(string); isStr && hasUnescapedConfmapInterpolation(rawStr) {
+		return nil, true
+	}
+	rawSub, isMap := extractRawLiteralStringMap(rawVal)
+	if !isMap {
+		return nil, true
+	}
+	return rawSub, false
+}
+
+func shouldRedactUnknownCollectorMapKey(rawMap map[string]any, key string, forceRedact bool) bool {
+	if forceRedact || rawMap == nil || hasUnescapedConfmapInterpolation(key) {
+		return true
+	}
+	_, exists := rawMap[key]
+	return !exists
+}
+
 func decodeCollectorEndpointMap(
 	exporterID, exporterPath string,
-	resolvedEPMap map[string]any,
+	rawEPMap, resolvedEPMap map[string]any,
 	dst *bigqueryexporter.EndpointConfig,
 	forceRedactKeys bool,
 ) error {
@@ -1824,9 +1884,11 @@ func decodeCollectorEndpointMap(
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
+	normalizedEP := make(map[string]any, len(resolvedEPMap))
 	for _, k := range keys {
 		val := resolvedEPMap[k]
 		if val == nil {
+			normalizedEP[k] = nil
 			continue
 		}
 		switch k {
@@ -1834,21 +1896,139 @@ func decodeCollectorEndpointMap(
 			if _, ok := val.(string); !ok {
 				return fmt.Errorf("decoding collector exporter %q endpoint config: %s.endpoint.%s must be a string, got %T", exporterID, exporterPath, k, val)
 			}
+			normalizedEP[k] = val
 		case "insecure", "without_authentication":
 			if _, ok := val.(bool); !ok {
 				return fmt.Errorf("decoding collector exporter %q endpoint config: %s.endpoint.%s must be a boolean, got %T", exporterID, exporterPath, k, val)
 			}
+			normalizedEP[k] = val
+		case "tls":
+			rawTLSMap, tlsForceRedact := rawCollectorSubmapForceRedact(rawEPMap, "tls", forceRedactKeys)
+			normTLS, err := validateCollectorEndpointTLSMap(exporterID, exporterPath, rawTLSMap, val, tlsForceRedact)
+			if err != nil {
+				return err
+			}
+			normalizedEP[k] = normTLS
 		default:
-			if forceRedactKeys {
+			if shouldRedactUnknownCollectorMapKey(rawEPMap, k, forceRedactKeys) {
 				return fmt.Errorf("decoding collector exporter %q endpoint config: unsupported key in %s.endpoint", exporterID, exporterPath)
 			}
 			return fmt.Errorf("decoding collector exporter %q endpoint config: unsupported key %q in %s.endpoint", exporterID, k, exporterPath)
 		}
 	}
-	if err := confmap.NewFromStringMap(resolvedEPMap).Unmarshal(dst); err != nil {
+	if err := confmap.NewFromStringMap(normalizedEP).Unmarshal(dst); err != nil {
 		return fmt.Errorf("decoding collector exporter %q endpoint config: invalid %s.endpoint configuration", exporterID, exporterPath)
 	}
 	return nil
+}
+
+func validateCollectorEndpointTLSMap(
+	exporterID, exporterPath string,
+	rawTLSMap map[string]any,
+	raw any,
+	forceRedactKeys bool,
+) (map[string]any, error) {
+	normRaw, err := normalizeNestedMapsToStringKeys(raw)
+	if err != nil {
+		return nil, fmt.Errorf("decoding collector exporter %q endpoint config: invalid %s.endpoint.tls configuration", exporterID, exporterPath)
+	}
+	tlsMap, ok := normRaw.(map[string]any)
+	if !ok || tlsMap == nil {
+		return nil, fmt.Errorf("decoding collector exporter %q endpoint config: %s.endpoint.tls must be a map, got %T", exporterID, exporterPath, raw)
+	}
+	keys := make([]string, 0, len(tlsMap))
+	for k := range tlsMap {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	out := make(map[string]any, len(tlsMap))
+	for _, k := range keys {
+		val := tlsMap[k]
+		if val == nil {
+			out[k] = nil
+			continue
+		}
+		switch k {
+		case "insecure", "insecure_skip_verify", "include_insecure_cipher_suites", "include_system_ca_certs_pool":
+			if _, ok := val.(bool); !ok {
+				return nil, fmt.Errorf("decoding collector exporter %q endpoint config: %s.endpoint.tls.%s must be a boolean, got %T", exporterID, exporterPath, k, val)
+			}
+			out[k] = val
+		case "ca_file", "ca_pem", "cert_file", "cert_pem", "key_file", "key_pem", "min_version", "max_version", "server_name_override":
+			if _, ok := val.(string); !ok {
+				return nil, fmt.Errorf("decoding collector exporter %q endpoint config: %s.endpoint.tls.%s must be a string, got %T", exporterID, exporterPath, k, val)
+			}
+			out[k] = val
+		case "cipher_suites", "curve_preferences":
+			if _, err := extractYAMLStringSlice(val); err != nil {
+				return nil, fmt.Errorf("decoding collector exporter %q endpoint config: %s.endpoint.tls.%s: %w", exporterID, exporterPath, k, err)
+			}
+			out[k] = val
+		case "reload_interval":
+			switch val.(type) {
+			case string, int, int64, uint64, float64, time.Duration:
+				out[k] = val
+			default:
+				return nil, fmt.Errorf("decoding collector exporter %q endpoint config: %s.endpoint.tls.%s must be a duration, got %T", exporterID, exporterPath, k, val)
+			}
+		case "tpm":
+			rawTPMMap, tpmForceRedact := rawCollectorSubmapForceRedact(rawTLSMap, "tpm", forceRedactKeys)
+			tpmMap, tpmErr := validateCollectorEndpointTLSTPMMap(exporterID, exporterPath, rawTPMMap, val, tpmForceRedact)
+			if tpmErr != nil {
+				return nil, tpmErr
+			}
+			out[k] = tpmMap
+		default:
+			if shouldRedactUnknownCollectorMapKey(rawTLSMap, k, forceRedactKeys) {
+				return nil, fmt.Errorf("decoding collector exporter %q endpoint config: unsupported key in %s.endpoint.tls", exporterID, exporterPath)
+			}
+			return nil, fmt.Errorf("decoding collector exporter %q endpoint config: unsupported key %q in %s.endpoint.tls", exporterID, k, exporterPath)
+		}
+	}
+	return out, nil
+}
+
+func validateCollectorEndpointTLSTPMMap(
+	exporterID, exporterPath string,
+	rawTPMMap map[string]any,
+	raw any,
+	forceRedactKeys bool,
+) (map[string]any, error) {
+	tpmMap, ok := raw.(map[string]any)
+	if !ok || tpmMap == nil {
+		return nil, fmt.Errorf("decoding collector exporter %q endpoint config: %s.endpoint.tls.tpm must be a map, got %T", exporterID, exporterPath, raw)
+	}
+	keys := make([]string, 0, len(tpmMap))
+	for k := range tpmMap {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	out := make(map[string]any, len(tpmMap))
+	for _, k := range keys {
+		val := tpmMap[k]
+		if val == nil {
+			out[k] = nil
+			continue
+		}
+		switch k {
+		case "enabled":
+			if _, ok := val.(bool); !ok {
+				return nil, fmt.Errorf("decoding collector exporter %q endpoint config: %s.endpoint.tls.tpm.%s must be a boolean, got %T", exporterID, exporterPath, k, val)
+			}
+			out[k] = val
+		case "path", "auth", "owner_auth":
+			if _, ok := val.(string); !ok {
+				return nil, fmt.Errorf("decoding collector exporter %q endpoint config: %s.endpoint.tls.tpm.%s must be a string, got %T", exporterID, exporterPath, k, val)
+			}
+			out[k] = val
+		default:
+			if shouldRedactUnknownCollectorMapKey(rawTPMMap, k, forceRedactKeys) {
+				return nil, fmt.Errorf("decoding collector exporter %q endpoint config: unsupported key in %s.endpoint.tls.tpm", exporterID, exporterPath)
+			}
+			return nil, fmt.Errorf("decoding collector exporter %q endpoint config: unsupported key %q in %s.endpoint.tls.tpm", exporterID, k, exporterPath)
+		}
+	}
+	return out, nil
 }
 
 func extractYAMLStringSlice(raw any) ([]string, error) {

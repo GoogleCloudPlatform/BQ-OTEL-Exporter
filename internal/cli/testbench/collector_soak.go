@@ -97,6 +97,7 @@ type collectorRewriteMeta struct {
 	activeExporterBodyEnvSourced     bool
 	sqConfmapNullSizers              collectorSQConfmapNullSizers
 	effectiveTable                   string
+	effectiveLocation                string
 	effectiveEndpoint                bigqueryexporter.EndpointConfig
 	effectiveCredentials             bigqueryexporter.CredentialsConfig
 	effectiveKMSKeyName              string
@@ -1653,6 +1654,16 @@ func configureCollectorDiagRedactions(d *diagredact.BoundedDiagBuffer, meta coll
 	diagSecrets := slices.Clone(meta.rawCredentialSecrets)
 	if allowLive {
 		diagSecrets = append(diagSecrets, diagredact.CollectEndpointURLSecrets(meta.effectiveEndpoint)...)
+		for _, s := range []string{
+			string(meta.effectiveEndpoint.TLS.KeyPem),
+			meta.effectiveEndpoint.TLS.KeyFile,
+			string(meta.effectiveEndpoint.TLS.TPMConfig.Auth),
+			string(meta.effectiveEndpoint.TLS.TPMConfig.OwnerAuth),
+		} {
+			if s != "" {
+				diagSecrets = append(diagSecrets, s)
+			}
+		}
 	}
 	plainLiterals := healthCheckDiagSecrets(meta.healthCheckPath)
 	d.SetCredentialRedactionsWithFilesAndLiterals(meta.effectiveCredentials, meta.adcCredentialPaths, diagSecrets, plainLiterals)
@@ -4340,7 +4351,11 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 			defer func() { _ = fakeSrv.Close() }()
 			fakeSrv.SetDiscardRows(true)
 		}
-		fakeSrv.SeedDataset(cfg.ProjectID, cfg.DatasetID, cfg.Location)
+		seedLoc := strings.TrimSpace(cfg.Location)
+		if seedLoc == "" {
+			seedLoc = "US"
+		}
+		fakeSrv.SeedDataset(cfg.ProjectID, cfg.DatasetID, seedLoc)
 	}
 
 	var faultSched *FaultSchedule
@@ -4392,6 +4407,9 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 					"fault_schedule includes collector_restart, which requires persistent sending_queue.storage (file_storage*) enabled on collector exporter %q and in service.extensions",
 					meta.exporterDiagnosticID(),
 				)
+			}
+			if fakeSrv != nil && meta.effectiveLocation != "" {
+				fakeSrv.SeedDataset(cfg.ProjectID, cfg.DatasetID, meta.effectiveLocation)
 			}
 			if seedErr := seedCollectorBQFakeTable(fakeSrv, cfg.ProjectID, cfg.DatasetID, signal, meta); seedErr != nil {
 				return seedErr
@@ -5239,7 +5257,11 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 			if hasUnroutedCustomCollectorEndpoint(meta.effectiveEndpoint) {
 				byteLayers.BQStorageQueryNote = "INFORMATION_SCHEMA.TABLE_STORAGE lookup skipped: collector exporter uses custom endpoint.url or without_authentication without endpoint.admin_url"
 			} else {
-				populateLiveTableStorageWithCollectorOptions(ctx, cfg, meta.effectiveTable, &meta.effectiveEndpoint, &meta.effectiveCredentials, byteLayers)
+				storageCfg := cfg
+				if strings.TrimSpace(storageCfg.collectorLocation) == "" {
+					storageCfg.collectorLocation = meta.effectiveLocation
+				}
+				populateLiveTableStorageWithCollectorOptions(ctx, storageCfg, meta.effectiveTable, &meta.effectiveEndpoint, &meta.effectiveCredentials, byteLayers)
 			}
 		}
 	}
@@ -5360,6 +5382,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 					UnresolvedResults:       telem.UnresolvedResults,
 					CollectorEndpoint:       &epCopy,
 					CollectorCredentials:    &credsCopy,
+					CollectorLocation:       meta.effectiveLocation,
 				},
 			}, startWall.UTC(), time.Now().UTC().Add(5*time.Minute))
 			if recErr != nil {

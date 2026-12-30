@@ -708,7 +708,12 @@ func populateLiveTableStorage(ctx context.Context, cfg RunnerConfig, tableName s
 func populateLiveTableStorageWithAdminURL(ctx context.Context, cfg RunnerConfig, tableName, adminURLOverride string, layers *ByteLayersSummary) {
 	var endpointOverride *bigqueryexporter.EndpointConfig
 	if strings.TrimSpace(adminURLOverride) != "" {
-		endpointOverride = &bigqueryexporter.EndpointConfig{AdminURL: adminURLOverride}
+		ep := cfg.collectorEndpoint
+		ep.AdminURL = adminURLOverride
+		if !ep.WithoutAuthentication {
+			ep.WithoutAuthentication = cfg.collectorWithoutAuth
+		}
+		endpointOverride = &ep
 	}
 	populateLiveTableStorageWithCollectorOptions(ctx, cfg, tableName, endpointOverride, nil, layers)
 }
@@ -727,16 +732,7 @@ func populateLiveTableStorageWithCollectorOptions(
 	qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	var (
-		adminURLOverride    string
-		withoutAuthOverride *bool
-	)
-	if endpointOverride != nil {
-		adminURLOverride = endpointOverride.AdminURL
-		withoutAuth := endpointOverride.WithoutAuthentication
-		withoutAuthOverride = &withoutAuth
-	}
-	opts, closeOpts, optErr := buildLiveRESTClientOptionsWithAuth(qCtx, cfg, adminURLOverride, withoutAuthOverride, credsOverride)
+	opts, closeOpts, optErr := buildLiveRESTClientOptionsWithEndpoint(qCtx, cfg, endpointOverride, credsOverride)
 	if optErr != nil {
 		layers.BQStorageQueryNote = fmt.Sprintf("INFORMATION_SCHEMA.TABLE_STORAGE client error: %v", optErr)
 		return
@@ -750,7 +746,7 @@ func populateLiveTableStorageWithCollectorOptions(
 	}
 	defer closeAll()
 
-	loc := strings.TrimSpace(cfg.Location)
+	loc := effectiveLiveDatasetLocation(cfg)
 	if loc == "" {
 		md, mdErr := client.Dataset(cfg.DatasetID).Metadata(qCtx)
 		if mdErr != nil {
@@ -767,6 +763,7 @@ func populateLiveTableStorageWithCollectorOptions(
 	client.Location = loc
 
 	q := client.Query(sqlText)
+	q.Location = loc
 	q.Parameters = []bigquery.QueryParameter{
 		{Name: "dataset", Value: cfg.DatasetID},
 		{Name: "table", Value: tableName},
