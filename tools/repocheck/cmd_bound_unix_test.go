@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // configureBoundedCommand isolates cmd in its own process group so context
@@ -41,6 +43,6 @@ func configureBoundedCommand(cmd *exec.Cmd, waitDelay time.Duration) {
 }
 
 func detachSessionIfSupported() error {
-	_, err := syscall.Setsid()
+	_, err := unix.Setsid()
 	return err
 }
