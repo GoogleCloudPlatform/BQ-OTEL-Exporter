@@ -50,6 +50,23 @@ func cleanBashEnv(extra ...string) []string {
 	return out
 }
 
+// liveBashUnavailableSkipReason returns a distinct skip reason when a live
+// bash subtest cannot run: Windows hosts report an unsupported OS, while Unix
+// hosts missing bash report the PATH lookup failure without claiming the OS is
+// unsupported.
+func liveBashUnavailableSkipReason(goos, action, bashBin string, lookErr error) (string, bool) {
+	if goos == "windows" {
+		return fmt.Sprintf("skipping %s: unsupported OS (%s)", action, goos), true
+	}
+	if bashBin != "" {
+		return "", false
+	}
+	if lookErr != nil {
+		return fmt.Sprintf("skipping %s: bash not found in PATH: %v", action, lookErr), true
+	}
+	return fmt.Sprintf("skipping %s: bash not found in PATH", action), true
+}
+
 // newCleanBashCmd builds bashBin with the scrubbed cleanBashEnv environment
 // through newBoundedCommandWithWaitDelay, so ctx bounds the run, cancellation
 // kills bash's whole process group and WaitDelay caps how long a descendant
@@ -3168,10 +3185,14 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 		}
 
 		var bashBin string
+		var bashLookErr error
 		var bashMajor, bashMinor int
 		var bashHasVer bool
 		if runtime.GOOS != "windows" {
-			if foundBin, err := exec.LookPath("bash"); err == nil {
+			foundBin, err := exec.LookPath("bash")
+			if err != nil {
+				bashLookErr = err
+			} else {
 				bashBin = foundBin
 				verCtx, verCancel := context.WithTimeout(context.Background(), 30*time.Second)
 				verOut, verErr := newCleanBashCmd(verCtx, bashBin, "--noprofile", "--norc", "-c", `printf '%s.%s' "${BASH_VERSINFO[0]:-0}" "${BASH_VERSINFO[1]:-0}"`).Output()
@@ -4517,8 +4538,8 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 			}
 
 			t.Run("live_bash", func(t *testing.T) {
-				if bashBin == "" {
-					t.Skipf("skipping live bash probe checks: bash unavailable or unsupported OS (%s)", runtime.GOOS)
+				if reason, skip := liveBashUnavailableSkipReason(runtime.GOOS, "live bash probe checks", bashBin, bashLookErr); skip {
+					t.Skip(reason)
 				}
 				if ok, err := evalSyntaxProbe(bashBin, make(map[string]bool), "if false; then fi"); err != nil || ok {
 					t.Fatalf("evalSyntaxProbe(invalid) = (%v, %v), want (false, nil)", ok, err)
@@ -4808,8 +4829,8 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 					}
 				}
 				t.Run("live_bash", func(t *testing.T) {
-					if bashBin == "" {
-						t.Skipf("skipping live bash execution: bash unavailable or unsupported OS (%s)", runtime.GOOS)
+					if reason, skip := liveBashUnavailableSkipReason(runtime.GOOS, "live bash execution", bashBin, bashLookErr); skip {
+						t.Skip(reason)
 					}
 					for _, feat := range tc.reqBashFeatures {
 						ok, err := bashSupportsFeature(feat)
@@ -4911,8 +4932,8 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 				}
 			})
 			t.Run("live_bash_signal_and_exit", func(t *testing.T) {
-				if bashBin == "" {
-					t.Skipf("skipping live bash signal/exit checks: bash unavailable or unsupported OS (%s)", runtime.GOOS)
+				if reason, skip := liveBashUnavailableSkipReason(runtime.GOOS, "live bash signal/exit checks", bashBin, bashLookErr); skip {
+					t.Skip(reason)
 				}
 				sigCtx, sigCancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer sigCancel()
@@ -4958,6 +4979,98 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestLiveBashUnavailableSkipReason(t *testing.T) {
+	t.Parallel()
+	lookErr := &exec.Error{Name: "bash", Err: exec.ErrNotFound}
+
+	for _, tc := range []struct {
+		name        string
+		goos        string
+		action      string
+		bashBin     string
+		lookErr     error
+		wantSkip    bool
+		wantSubstrs []string
+		forbidSub   []string
+	}{
+		{
+			name:        "windows_unsupported_os",
+			goos:        "windows",
+			action:      "live bash probe checks",
+			wantSkip:    true,
+			wantSubstrs: []string{"skipping live bash probe checks: unsupported OS (windows)"},
+			forbidSub:   []string{"PATH", "bash not found", "bash unavailable"},
+		},
+		{
+			name:        "windows_skips_even_with_bash_bin",
+			goos:        "windows",
+			action:      "live bash execution",
+			bashBin:     `C:\Program Files\Git\bin\bash.exe`,
+			wantSkip:    true,
+			wantSubstrs: []string{"skipping live bash execution: unsupported OS (windows)"},
+			forbidSub:   []string{"PATH", "bash not found", "bash unavailable"},
+		},
+		{
+			name:        "linux_missing_bash_with_err",
+			goos:        "linux",
+			action:      "live bash execution",
+			lookErr:     lookErr,
+			wantSkip:    true,
+			wantSubstrs: []string{"skipping live bash execution", "bash not found in PATH", lookErr.Error()},
+			forbidSub:   []string{"unsupported OS"},
+		},
+		{
+			name:        "freebsd_missing_bash_with_err",
+			goos:        "freebsd",
+			action:      "live bash signal/exit checks",
+			lookErr:     lookErr,
+			wantSkip:    true,
+			wantSubstrs: []string{"skipping live bash signal/exit checks", "bash not found in PATH", lookErr.Error()},
+			forbidSub:   []string{"unsupported OS"},
+		},
+		{
+			name:        "darwin_missing_bash_nil_err",
+			goos:        "darwin",
+			action:      "live bash probe checks",
+			wantSkip:    true,
+			wantSubstrs: []string{"skipping live bash probe checks", "bash not found in PATH"},
+			forbidSub:   []string{"unsupported OS"},
+		},
+		{
+			name:     "unix_bash_available",
+			goos:     "linux",
+			action:   "live bash execution",
+			bashBin:  "/bin/bash",
+			wantSkip: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, skip := liveBashUnavailableSkipReason(tc.goos, tc.action, tc.bashBin, tc.lookErr)
+			if skip != tc.wantSkip {
+				t.Fatalf("liveBashUnavailableSkipReason(%q, %q, %q, %v) skip = %v (reason=%q), want %v",
+					tc.goos, tc.action, tc.bashBin, tc.lookErr, skip, got, tc.wantSkip)
+			}
+			if !tc.wantSkip {
+				if got != "" {
+					t.Fatalf("expected empty skip reason when skip=false, got %q", got)
+				}
+				return
+			}
+			for _, sub := range tc.wantSubstrs {
+				if !strings.Contains(got, sub) {
+					t.Errorf("skip reason %q missing expected substring %q", got, sub)
+				}
+			}
+			for _, bad := range tc.forbidSub {
+				if strings.Contains(got, bad) {
+					t.Errorf("skip reason %q must not contain %q", got, bad)
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkSplitBashStatementsMultilineCmdSubst(b *testing.B) {
