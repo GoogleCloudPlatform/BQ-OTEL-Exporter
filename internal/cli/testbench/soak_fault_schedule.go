@@ -405,6 +405,88 @@ func (r *faultScheduleRunner) AdvanceTo(ctx context.Context, start, now time.Tim
 	}
 }
 
+type faultPhaseContextError struct {
+	cause error
+}
+
+func (e *faultPhaseContextError) Error() string {
+	return e.cause.Error()
+}
+
+func (e *faultPhaseContextError) Unwrap() error {
+	return e.cause
+}
+
+// faultHandlerContext wraps a fault-phase context with a per-invocation done
+// channel and unique *faultPhaseContextError pointer. Because Done() returns a
+// distinct channel from parent.Done(), derived child contexts propagate this
+// wrapper's Err() value rather than the parent's bare context.Canceled or
+// context.DeadlineExceeded singleton, allowing fireEvent to distinguish
+// phase-context termination from independent handler timeouts.
+type faultHandlerContext struct {
+	parent context.Context
+	done   chan struct{}
+	err    atomic.Pointer[faultPhaseContextError]
+}
+
+var _ context.Context = (*faultHandlerContext)(nil)
+
+func newFaultHandlerContext(parent context.Context) (*faultHandlerContext, func()) {
+	if parent.Done() == nil {
+		return &faultHandlerContext{parent: parent}, func() {}
+	}
+	c := &faultHandlerContext{
+		parent: parent,
+		done:   make(chan struct{}),
+	}
+	stop := context.AfterFunc(parent, func() {
+		_ = c.phaseErr()
+		close(c.done)
+	})
+	var stopOnce sync.Once
+	return c, func() {
+		stopOnce.Do(func() {
+			if !stop() {
+				<-c.done
+			}
+		})
+	}
+}
+
+func (c *faultHandlerContext) phaseErr() *faultPhaseContextError {
+	if existing := c.err.Load(); existing != nil {
+		return existing
+	}
+	cause := c.parent.Err()
+	if cause == nil {
+		return nil
+	}
+	wrapped := &faultPhaseContextError{cause: cause}
+	if c.err.CompareAndSwap(nil, wrapped) {
+		return wrapped
+	}
+	return c.err.Load()
+}
+
+func (c *faultHandlerContext) Deadline() (time.Time, bool) {
+	return c.parent.Deadline()
+}
+
+func (c *faultHandlerContext) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *faultHandlerContext) Err() error {
+	if err := c.phaseErr(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *faultHandlerContext) Value(key any) any {
+	return c.parent.Value(key)
+}
+
 func (r *faultScheduleRunner) fireEvent(ctx context.Context, ruleIdx int, kind FaultEventKind, _ bool) {
 	fn := r.callbacks.handlerFor(kind)
 	if fn == nil {
@@ -413,9 +495,15 @@ func (r *faultScheduleRunner) fireEvent(ctx context.Context, ruleIdx int, kind F
 		r.mu.Unlock()
 		return
 	}
-	applied, err := fn(ctx)
+	handlerCtx, stopHandlerCtx := newFaultHandlerContext(ctx)
+	defer stopHandlerCtx()
+	applied, err := fn(handlerCtx)
 	if err != nil {
-		if ctx.Err() != nil {
+		// Suppress only errors caused by this invocation's fault-phase context
+		// ending; preserve real handler failures, including independent
+		// context.DeadlineExceeded / context.Canceled errors from internal
+		// operations after Duration or stopFaults ends runCtx.
+		if phaseErr := handlerCtx.phaseErr(); phaseErr != nil && errors.Is(err, phaseErr) {
 			return
 		}
 		r.mu.Lock()
