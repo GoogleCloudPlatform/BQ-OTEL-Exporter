@@ -728,8 +728,31 @@ service:
 			return strings.Join(keySegs, ", ")
 		}
 
-		assertNearMissLinearScaling := func(t *testing.T, label string, nSmall, nLarge int, runSmall, runLarge func() int) {
+		buildNearMissList := func(n int) (string, []invalidKeySegOffset) {
+			listSegs := make([]string, 4*n)
+			for i := range listSegs {
+				listSegs[i] = "a"
+			}
+			listSegs[len(listSegs)-1] = "b"
+			listStr := strings.Join(listSegs, ", ")
+			segOffsets := make([]invalidKeySegOffset, 0, len(listSegs))
+			for pos, hasSeg := 0, true; hasSeg; {
+				if rel := strings.Index(listStr[pos:], ", "); rel < 0 {
+					segOffsets = append(segOffsets, invalidKeySegOffset{start: pos, end: len(listStr)})
+					hasSeg = false
+				} else {
+					segOffsets = append(segOffsets, invalidKeySegOffset{start: pos, end: pos + rel})
+					pos = pos + rel + 2
+				}
+			}
+			return listStr, segOffsets
+		}
+
+		assertNearMissLinearScaling := func(t *testing.T, label string, nSmall, nLarge int, expectZeroAlloc bool, runSmall, runLarge func() int) {
 			t.Helper()
+			if nSmall <= 0 || nLarge != 16*nSmall {
+				t.Fatalf("%s requires nSmall > 0 and nLarge == 16*nSmall (got %d -> %d)", label, nSmall, nLarge)
+			}
 			var sink int
 			measureAllocMin := func(run func() int, iters int) float64 {
 				const trials = 3
@@ -756,19 +779,28 @@ service:
 			const allocIters = 4
 			bSmall := measureAllocMin(runSmall, allocIters)
 			bLarge := measureAllocMin(runLarge, allocIters)
-			if bSmall <= 0 {
-				t.Fatalf("unexpected non-positive %s alloc baseline: %.0f B/op", label, bSmall)
-			}
-			allocRatio := bLarge / bSmall
-			t.Logf("%s alloc scaling (%d -> %d, 16x): %.0f -> %.0f B/op (ratio=%.2fx)",
-				label, nSmall, nLarge, bSmall, bLarge, allocRatio)
-			// 16x input growth scales ~16x linearly (up to ~19x with slice append
-			// growth) vs ~256x quadratically; enforce the 24x alloc cap ahead of
-			// CPU timing so coarse-timer skips cannot bypass it.
-			const maxAllocRatio = 24.0
-			if !(allocRatio <= maxAllocRatio) {
-				t.Fatalf("non-linear %s alloc scaling: %d=%.0f B/op, %d=%.0f B/op (ratio=%.2fx, want <= %.1fx)",
-					label, nSmall, bSmall, nLarge, bLarge, allocRatio, maxAllocRatio)
+			if expectZeroAlloc {
+				t.Logf("%s alloc scaling (%d -> %d, 16x): %.0f -> %.0f B/op (want 0 B/op)",
+					label, nSmall, nLarge, bSmall, bLarge)
+				if bSmall != 0 || bLarge != 0 {
+					t.Fatalf("unexpected %s heap allocation on unmatched near-miss: %d=%.0f B/op, %d=%.0f B/op (want 0 B/op)",
+						label, nSmall, bSmall, nLarge, bLarge)
+				}
+			} else {
+				if bSmall <= 0 {
+					t.Fatalf("unexpected non-positive %s alloc baseline: %.0f B/op", label, bSmall)
+				}
+				allocRatio := bLarge / bSmall
+				t.Logf("%s alloc scaling (%d -> %d, 16x): %.0f -> %.0f B/op (ratio=%.2fx)",
+					label, nSmall, nLarge, bSmall, bLarge, allocRatio)
+				// 16x input growth scales ~16x linearly (up to ~19x with slice append
+				// growth) vs ~256x quadratically; enforce the 24x alloc cap ahead of
+				// CPU timing so coarse-timer skips cannot bypass it.
+				const maxAllocRatio = 24.0
+				if !(allocRatio <= maxAllocRatio) {
+					t.Fatalf("non-linear %s alloc scaling: %d=%.0f B/op, %d=%.0f B/op (ratio=%.2fx, want <= %.1fx)",
+						label, nSmall, bSmall, nLarge, bLarge, allocRatio, maxAllocRatio)
+				}
 			}
 
 			measureOnce := func(run func() int, iters int) time.Duration {
@@ -844,11 +876,11 @@ service:
 			if sink <= 0 {
 				t.Fatalf("unexpected sink value: %d", sink)
 			}
-			if bestSmall < minReliableSample || bestLarge <= 0 {
+			if bestSmall < minReliableSample || bestLarge < minReliableSample {
 				t.Skipf(
 					"%s timing sample below reliable clock resolution "+
-						"(bestSmall=%v, min=%v, smallIters=%d; bestLarge=%v, largeIters=%d)",
-					label, bestSmall, minReliableSample, smallIters, bestLarge, largeIters,
+						"(bestSmall=%v, bestLarge=%v, min=%v, smallIters=%d, largeIters=%d)",
+					label, bestSmall, bestLarge, minReliableSample, smallIters, largeIters,
 				)
 			}
 
@@ -871,9 +903,11 @@ service:
 			cpuRatio := min(bestRatio, medianRoundRatio)
 			t.Logf("%s CPU scaling (%d -> %d, 16x): iters=%d best=%v %.0f ns/op -> iters=%d best=%v %.0f ns/op (best_ratio=%.2fx, median_ratio=%.2fx, round_ratios=%.2f)",
 				label, nSmall, nLarge, smallIters, bestSmall, perSmallBest, largeIters, bestLarge, perLargeBest, bestRatio, medianRoundRatio, roundRatios)
-			// 16x input growth scales ~16x linearly vs well above 64x for O(N^2)
-			// regressions at these sizes; the 64x cap gives 4x headroom over
-			// linear growth for noisy CI runners and coarse Windows timer ticks.
+			// 16x input growth scales ~16x linearly vs up to ~256x when quadratic work
+			// dominates at these sizes; the 64x cap gives 4x headroom over linear
+			// growth for noisy CI runners and coarse Windows timer ticks, while the
+			// dedicated matcher-only and construction probes remove unrelated O(N)
+			// setup from the denominator.
 			const maxCPURatio = 64.0
 			if !(cpuRatio <= maxCPURatio) {
 				t.Fatalf("non-linear %s CPU scaling: %d=%.0f ns/op, %d=%.0f ns/op (ratio=%.2fx, best_ratio=%.2fx, median_ratio=%.2fx, rounds=%.2f, want <= %.1fx)",
@@ -885,24 +919,20 @@ service:
 			// Keep the near-miss key at n segments and extend the invalid-key list to
 			// 4*n segments so 3*n+1 sliding start positions remain at least n segments
 			// long, keeping trie construction O(n) while making both dropped dictFail
-			// walks and length-bounded prefix rescans O(n^2).
+			// walks and trie-walk prefix rescans O(n^2).
 			buildNearMiss := func(n int) (any, any, error) {
 				longKey := buildNearMissKey(n)
-				listSegs := make([]string, 4*n)
-				for i := range listSegs {
-					listSegs[i] = "a"
-				}
-				listSegs[len(listSegs)-1] = "b"
+				listStr, _ := buildNearMissList(n)
 				rawMap := map[string]any{"${env:I164_NM}": "v"}
 				resMap := map[string]any{longKey: "v"}
-				err := fmt.Errorf("'labels' has invalid keys: %s", strings.Join(listSegs, ", "))
+				err := fmt.Errorf("'labels' has invalid keys: %s", listStr)
 				return rawMap, resMap, err
 			}
 
 			const (
-				// Large enough that O(N^2) fail-chain walks and prefix rescans outweigh
-				// O(N) setup at both sizes; smaller inputs can let lightweight quadratic
-				// loops slip under 64x.
+				// Large enough that O(N^2) fail-chain walks and trie-walk prefix
+				// rescans outweigh O(N) setup at both sizes; smaller inputs can let
+				// lightweight quadratic loops slip under 64x.
 				nSmall = 400
 				nLarge = 6400 // 16x input size.
 			)
@@ -936,9 +966,79 @@ service:
 					return len(out.Error())
 				}
 			}
-			assertNearMissLinearScaling(t, "near-miss", nSmall, nLarge,
+			assertNearMissLinearScaling(t, "near-miss", nSmall, nLarge, false,
 				runScrub(rawSmall, resSmall, errSmall),
 				runScrub(rawLarge, resLarge, errLarge),
+			)
+		})
+
+		t.Run("near_miss_repeated_prefix_ac_matcher_linear_time_and_alloc", func(t *testing.T) {
+			// Measure collectMultiCommaKeyMatchStarts directly on pre-built groups
+			// and segment offsets without O(N) scrub or trie setup in the
+			// denominator, so lightweight quadratic matcher regressions fail
+			// decisively and any unexpected heap allocation on unmatched near-misses
+			// fails immediately.
+			const (
+				nSmall = 400
+				nLarge = 6400 // 16x input size.
+			)
+			scope := []string{"labels"}
+			buildMatcherInput := func(n int) (string, []invalidKeySegOffset, []interpolatedInvalidKeyGroup) {
+				var groups []interpolatedInvalidKeyGroup
+				appendInvalidKeyGroup(scope, []string{buildNearMissKey(n)}, &groups)
+				listStr, segOffsets := buildNearMissList(n)
+				return listStr, segOffsets, groups
+			}
+			listSmall, segsSmall, groupsSmall := buildMatcherInput(nSmall)
+			listLarge, segsLarge, groupsLarge := buildMatcherInput(nLarge)
+
+			// Validate unmatched near-miss behavior, positive match detection, and
+			// warm up both inputs before timing.
+			for _, tc := range []struct {
+				n          int
+				listStr    string
+				segOffsets []invalidKeySegOffset
+				groups     []interpolatedInvalidKeyGroup
+			}{
+				{n: nSmall, listStr: listSmall, segOffsets: segsSmall, groups: groupsSmall},
+				{n: nLarge, listStr: listLarge, segOffsets: segsLarge, groups: groupsLarge},
+			} {
+				if len(tc.groups) != 1 || tc.groups[0].multiAC == nil || tc.groups[0].maxCommaSpan != tc.n {
+					t.Fatalf("near-miss matcher n=%d: unexpected groups setup (len=%d)", tc.n, len(tc.groups))
+				}
+				if len(tc.segOffsets) != 4*tc.n {
+					t.Fatalf("near-miss matcher n=%d: got %d segments, want %d", tc.n, len(tc.segOffsets), 4*tc.n)
+				}
+				if matches := collectMultiCommaKeyMatchStarts(tc.listStr, tc.segOffsets, tc.groups); matches != nil {
+					t.Fatalf("near-miss matcher n=%d: expected nil matches on unmatched input, got len=%d", tc.n, len(matches))
+				}
+				// Positive control: replacing the trailing "b" with "z" must match
+				// the final n-segment window starting at segment 3*n (1-indexed 3*n+1).
+				matchList := tc.listStr[:len(tc.listStr)-1] + "z"
+				matches := collectMultiCommaKeyMatchStarts(matchList, tc.segOffsets, tc.groups)
+				wantStartPlus1 := 3*tc.n + 1
+				if len(matches) != len(tc.segOffsets) || matches[len(tc.segOffsets)-1] != wantStartPlus1 {
+					t.Fatalf("near-miss matcher n=%d: positive control got len=%d last=%v, want len=%d last=%d",
+						tc.n, len(matches), func() int {
+							if len(matches) == 0 {
+								return 0
+							}
+							return matches[len(matches)-1]
+						}(), len(tc.segOffsets), wantStartPlus1)
+				}
+			}
+
+			runMatch := func(listStr string, segOffsets []invalidKeySegOffset, groups []interpolatedInvalidKeyGroup) func() int {
+				return func() int {
+					if matches := collectMultiCommaKeyMatchStarts(listStr, segOffsets, groups); matches != nil {
+						t.Fatalf("expected nil matches on near-miss input, got len=%d", len(matches))
+					}
+					return len(segOffsets)
+				}
+			}
+			assertNearMissLinearScaling(t, "near-miss AC matcher", nSmall, nLarge, true,
+				runMatch(listSmall, segsSmall, groupsSmall),
+				runMatch(listLarge, segsLarge, groupsLarge),
 			)
 		})
 
@@ -978,9 +1078,10 @@ service:
 				}
 				cur := groups[0].multiAC
 				for i := range tc.n - 1 {
+					prev := cur
 					cur = cur.children["a"]
-					if cur == nil || cur.fail == nil || cur.dictFail != nil {
-						t.Fatalf("near-miss construction n=%d: invalid prefix node at depth %d (node=%v)", tc.n, i+1, cur)
+					if cur == nil || cur.termSegs != 0 || cur.fail != prev || cur.dictFail != nil {
+						t.Fatalf("near-miss construction n=%d: invalid prefix node at depth %d (node=%+v, want fail=%p)", tc.n, i+1, cur, prev)
 					}
 				}
 				leaf := cur.children["z"]
@@ -999,7 +1100,7 @@ service:
 					return groups[0].maxCommaSpan
 				}
 			}
-			assertNearMissLinearScaling(t, "near-miss AC construction", nSmall, nLarge,
+			assertNearMissLinearScaling(t, "near-miss AC construction", nSmall, nLarge, false,
 				runBuild(keySmall),
 				runBuild(keyLarge),
 			)
