@@ -789,6 +789,9 @@ func (e *signalExporter) prepareRoutedDestination(ctx context.Context, dest bqi.
 	if err != nil {
 		return false, false, fmt.Errorf("creating BigQuery metadata client for %s: %w", dest.TableID(), err)
 	}
+	if dest.Project == e.cfg.Project && dest.Dataset == e.cfg.Dataset {
+		setDestinationFallbackLocation(admin, e.cfg.Location)
+	}
 	validated, deferred, prepareErr := reconciler.prepareSignalDestinationWithOutcome(reconcilerCtx, withPerCallTimeout(admin, timeout), true)
 	closeErr := admin.Close()
 	if closeErr != nil {
