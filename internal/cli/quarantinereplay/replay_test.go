@@ -5363,9 +5363,9 @@ func TestCheckpointOutputBytesRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			if _, readErr := os.ReadFile(outPath); readErr == nil {
-				t.Skipf("filesystem/process permits reading mode 0200 file %s; cannot exercise unreadable-output resume path", outPath)
+				t.Skipf("filesystem/process permits reading mode 0200 file %q; cannot exercise unreadable-output resume path", outPath)
 			} else if !errors.Is(readErr, fs.ErrPermission) {
-				t.Fatalf("precondition ReadFile(0200 %s) = %v, want fs.ErrPermission", outPath, readErr)
+				t.Fatalf("precondition ReadFile(0200 %q) = %v, want fs.ErrPermission", outPath, readErr)
 			}
 			f2, err := os.OpenFile(outPath, os.O_WRONLY|os.O_APPEND, 0o600)
 			if err != nil {

@@ -753,6 +753,7 @@ func TestCLICheckpointSharedOutputPreservesSecondSourceRecords(t *testing.T) {
 		if err := os.Chmod(sharedOut, 0o200); err != nil {
 			t.Fatal(err)
 		}
+		requireMode0200Unreadable(t, sharedOut)
 		var outUnreadable, errUnreadable bytes.Buffer
 		if code := run([]string{"-input=" + in1, "-output=" + sharedOut, "-checkpoint-file=" + cp1}, strings.NewReader(""), &outUnreadable, &errUnreadable); code == 0 {
 			t.Fatalf("expected non-zero exit resuming source 1 on unreadable shared output with extra bytes, got 0 (stderr=%s)", errUnreadable.String())
@@ -3805,5 +3806,158 @@ func TestCLICheckpointFlagHelpDocumentsConstraints(t *testing.T) {
 		if !strings.Contains(stanza, want) {
 			t.Errorf("-checkpoint-file help stanza missing %q:\n%s", want, stanza)
 		}
+	}
+}
+
+type mode0200ProbeTB interface {
+	Helper()
+	Skipf(format string, args ...any)
+	Fatalf(format string, args ...any)
+}
+
+func requireMode0200Unreadable(t *testing.T, path string) {
+	t.Helper()
+	checkMode0200Unreadable(t, path, os.ReadFile)
+}
+
+func checkMode0200Unreadable(tb mode0200ProbeTB, path string, readFile func(string) ([]byte, error)) {
+	tb.Helper()
+	_, readErr := readFile(path)
+	if readErr == nil {
+		tb.Skipf("filesystem/process permits reading mode 0200 file %q; cannot exercise unreadable-output resume path", path)
+		return
+	}
+	if !errors.Is(readErr, fs.ErrPermission) {
+		tb.Fatalf("precondition ReadFile(0200 %q) = %v, want fs.ErrPermission", path, readErr)
+		return
+	}
+}
+
+type mode0200ProbeStop struct{}
+
+type mode0200ProbeRecorder struct {
+	helperCalls int
+	skips       []string
+	fatals      []string
+}
+
+func (r *mode0200ProbeRecorder) Helper() {
+	r.helperCalls++
+}
+
+func (r *mode0200ProbeRecorder) Skipf(format string, args ...any) {
+	r.skips = append(r.skips, fmt.Sprintf(format, args...))
+	panic(mode0200ProbeStop{})
+}
+
+func (r *mode0200ProbeRecorder) Fatalf(format string, args ...any) {
+	r.fatals = append(r.fatals, fmt.Sprintf(format, args...))
+	panic(mode0200ProbeStop{})
+}
+
+func runMode0200Probe(rec *mode0200ProbeRecorder, path string, readFile func(string) ([]byte, error)) (stopped bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(mode0200ProbeStop); ok {
+				stopped = true
+				return
+			}
+			panic(r)
+		}
+	}()
+	checkMode0200Unreadable(rec, path, readFile)
+	return false
+}
+
+func TestCheckMode0200Unreadable(t *testing.T) {
+	const probePath = `/tmp/mode 0200 "quoted"/out.ndjson`
+	quotedPath := fmt.Sprintf("%q", probePath)
+
+	cases := []struct {
+		name            string
+		readErr         error
+		wantStopped     bool
+		wantSkipSubstrs []string
+		wantFatalSubstr []string
+	}{
+		{
+			name:        "nil_err_skips",
+			readErr:     nil,
+			wantStopped: true,
+			wantSkipSubstrs: []string{
+				"mode 0200",
+				quotedPath,
+			},
+		},
+		{
+			name:        "direct_err_permission_passes",
+			readErr:     fs.ErrPermission,
+			wantStopped: false,
+		},
+		{
+			name:        "wrapped_err_permission_passes",
+			readErr:     fmt.Errorf("open: %w", fs.ErrPermission),
+			wantStopped: false,
+		},
+		{
+			name:        "unexpected_err_fatals",
+			readErr:     fs.ErrNotExist,
+			wantStopped: true,
+			wantFatalSubstr: []string{
+				quotedPath,
+				fs.ErrNotExist.Error(),
+				"fs.ErrPermission",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &mode0200ProbeRecorder{}
+			var gotPath string
+			stopped := runMode0200Probe(rec, probePath, func(p string) ([]byte, error) {
+				gotPath = p
+				if tc.readErr == nil {
+					return []byte("readable"), nil
+				}
+				return nil, tc.readErr
+			})
+
+			if gotPath != probePath {
+				t.Fatalf("readFile path = %q, want %q", gotPath, probePath)
+			}
+			if rec.helperCalls == 0 {
+				t.Fatalf("Helper() was not called")
+			}
+			if stopped != tc.wantStopped {
+				t.Fatalf("stopped = %v, want %v (skips=%q fatals=%q)", stopped, tc.wantStopped, rec.skips, rec.fatals)
+			}
+
+			wantSkips := 0
+			if len(tc.wantSkipSubstrs) > 0 {
+				wantSkips = 1
+			}
+			if len(rec.skips) != wantSkips {
+				t.Fatalf("skip count = %d (%q), want %d", len(rec.skips), rec.skips, wantSkips)
+			}
+			for _, sub := range tc.wantSkipSubstrs {
+				if !strings.Contains(rec.skips[0], sub) {
+					t.Errorf("skip message %q missing substring %q", rec.skips[0], sub)
+				}
+			}
+
+			wantFatals := 0
+			if len(tc.wantFatalSubstr) > 0 {
+				wantFatals = 1
+			}
+			if len(rec.fatals) != wantFatals {
+				t.Fatalf("fatal count = %d (%q), want %d", len(rec.fatals), rec.fatals, wantFatals)
+			}
+			for _, sub := range tc.wantFatalSubstr {
+				if !strings.Contains(rec.fatals[0], sub) {
+					t.Errorf("fatal message %q missing substring %q", rec.fatals[0], sub)
+				}
+			}
+		})
 	}
 }
