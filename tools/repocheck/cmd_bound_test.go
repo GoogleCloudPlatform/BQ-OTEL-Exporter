@@ -174,6 +174,15 @@ func (r *asyncCmdRun) forceTeardown(drainTimeout time.Duration) bool {
 	return r.drain(drainTimeout)
 }
 
+func (r *asyncCmdRun) fatalWithForcedTeardown(tb testing.TB, drainTimeout time.Duration, prefix string) {
+	tb.Helper()
+	if r.forceTeardown(drainTimeout) {
+		tb.Fatalf("%s (after forced teardown: err=%v out=%q)", prefix, r.res.err, r.res.out)
+		return
+	}
+	tb.Fatalf("%s (subprocess did not exit within %v after forced teardown)", prefix, drainTimeout)
+}
+
 func (r *asyncCmdRun) wait(tb testing.TB, timeout time.Duration, desc string) boundedCmdResult {
 	tb.Helper()
 	return r.waitWithDrain(tb, timeout, boundedCmdDrainTimeout, desc)
@@ -192,12 +201,7 @@ func (r *asyncCmdRun) waitWithDrain(tb testing.TB, timeout, drainTimeout time.Du
 	case <-r.ready:
 		return r.res
 	case <-timer.C:
-		if r.forceTeardown(drainTimeout) {
-			tb.Fatalf("timed out after %v waiting for %s (after forced teardown: err=%v out=%q)",
-				timeout, desc, r.res.err, r.res.out)
-		}
-		tb.Fatalf("timed out after %v waiting for %s (subprocess did not exit within %v after forced teardown)",
-			timeout, desc, drainTimeout)
+		r.fatalWithForcedTeardown(tb, drainTimeout, fmt.Sprintf("timed out after %v waiting for %s", timeout, desc))
 		return boundedCmdResult{}
 	}
 }
@@ -259,12 +263,8 @@ func (r *asyncCmdRun) waitForRecordedPIDWithDrain(tb testing.TB, timeout, drainT
 			if pid, ok := readRecordedPID(r.pidFile); ok {
 				return pid
 			}
-			if r.forceTeardown(drainTimeout) {
-				tb.Fatalf("timed out after %v waiting for background child PID file %s (after forced teardown: err=%v out=%q)",
-					timeout, r.pidFile, r.res.err, r.res.out)
-			}
-			tb.Fatalf("timed out after %v waiting for background child PID file %s (subprocess did not exit within %v after forced teardown)",
-				timeout, r.pidFile, drainTimeout)
+			r.fatalWithForcedTeardown(tb, drainTimeout,
+				fmt.Sprintf("timed out after %v waiting for background child PID file %s", timeout, r.pidFile))
 			return 0
 		}
 	}
@@ -542,8 +542,8 @@ sleep 30`
 
 		escapedPID := run.waitForRecordedPID(t, 10*time.Second)
 		if err := verifyEscapedSessionLeader(escapedPID); err != nil {
-			_ = run.forceTeardown(boundedCmdDrainTimeout)
-			t.Fatalf("escaped helper did not detach into its own session before cancel: %v", err)
+			run.fatalWithForcedTeardown(t, boundedCmdDrainTimeout,
+				fmt.Sprintf("escaped helper did not detach into its own session before cancel: %v", err))
 		}
 		cancelAt := time.Now()
 		cancel()
@@ -932,6 +932,61 @@ func TestAsyncCmdRunBoundedWaits(t *testing.T) {
 			t.Fatal("expected Fatalf on PID wait timeout, got none")
 		}
 		for _, want := range []string{"timed out after 20ms", "waiting for background child PID file", "after forced teardown", "hung-before-pid"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("Fatalf message = %q, want substring %q", msg, want)
+			}
+		}
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatalf("ctx.Err() = %v, want %v", ctx.Err(), context.Canceled)
+		}
+	})
+
+	t.Run("fatalWithForcedTeardown_reports_drained_result", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		run := startAsyncCmdFunc(func() ([]byte, error) {
+			<-ctx.Done()
+			return []byte("teardown-output"), ctx.Err()
+		}, cancel, "")
+
+		fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+			run.fatalWithForcedTeardown(tb, time.Second, "escaped helper did not detach")
+		})
+		if !fatalled {
+			t.Fatal("expected Fatalf from fatalWithForcedTeardown, got none")
+		}
+		for _, want := range []string{"escaped helper did not detach", "after forced teardown", "context canceled", "teardown-output"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("Fatalf message = %q, want substring %q", msg, want)
+			}
+		}
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatalf("ctx.Err() = %v, want %v", ctx.Err(), context.Canceled)
+		}
+	})
+
+	t.Run("fatalWithForcedTeardown_reports_undrained_subprocess", func(t *testing.T) {
+		release := make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		run := startAsyncCmdFunc(func() ([]byte, error) {
+			<-release
+			return nil, nil
+		}, cancel, "")
+		defer func() {
+			close(release)
+			if !run.drain(time.Second) {
+				t.Error("test worker goroutine did not exit after release")
+			}
+		}()
+
+		fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+			run.fatalWithForcedTeardown(tb, 20*time.Millisecond, "escaped helper did not detach")
+		})
+		if !fatalled {
+			t.Fatal("expected Fatalf when subprocess ignores forced teardown, got none")
+		}
+		for _, want := range []string{"escaped helper did not detach", "did not exit within 20ms after forced teardown"} {
 			if !strings.Contains(msg, want) {
 				t.Fatalf("Fatalf message = %q, want substring %q", msg, want)
 			}
