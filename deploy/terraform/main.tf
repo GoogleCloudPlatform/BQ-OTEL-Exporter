@@ -3121,22 +3121,26 @@ resource "google_bigquery_dataset_iam_member" "otel_collector_writer" {
 
 # Optional (var.grant_auto_create): what the exporter's auto_create options
 # need on top of the data path, for a collector that creates or reconciles
-# tables and views or creates search indexes itself. The table permissions
-# stay on this dataset; only running the CREATE SEARCH INDEX query job needs a
-# project-level grant. auto_create.dataset is never needed, because this module
-# creates the dataset.
+# tables, views, search indexes, or companion TVFs itself. The table and
+# routine permissions stay on this dataset; only running CREATE SEARCH INDEX
+# and CREATE OR REPLACE TABLE FUNCTION query jobs needs a project-level grant.
+# auto_create.dataset is never needed, because this module creates the dataset.
 
 resource "google_project_iam_custom_role" "otel_collector_provisioner" {
   count       = var.grant_auto_create ? 1 : 0
   role_id     = var.provisioner_role_id
   title       = "OTel BigQuery Collector Provisioner"
-  description = "Table, view, and search index creation for the BigQuery OTel exporter's auto_create"
+  description = "Table, view, search index, and companion TVF creation for the BigQuery OTel exporter's auto_create"
   permissions = [
     # Create missing tables and views; reconcile additive columns.
     "bigquery.tables.create",
     "bigquery.tables.update",
     # CREATE SEARCH INDEX on the signal tables.
     "bigquery.tables.createIndex",
+    # Create, inspect, and reconcile companion TVFs (auto_create.companion_tvfs).
+    "bigquery.routines.create",
+    "bigquery.routines.get",
+    "bigquery.routines.update",
   ]
 
   lifecycle {
@@ -3158,7 +3162,7 @@ resource "google_project_iam_custom_role" "otel_collector_jobs" {
   count       = var.grant_auto_create ? 1 : 0
   role_id     = var.jobs_role_id
   title       = "OTel BigQuery Collector Jobs"
-  description = "Runs the BigQuery OTel exporter's CREATE SEARCH INDEX query jobs"
+  description = "Runs the BigQuery OTel exporter's CREATE SEARCH INDEX and companion TVF query jobs"
   permissions = [
     "bigquery.jobs.create",
   ]

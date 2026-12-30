@@ -248,7 +248,8 @@ func TestOptInChecksOnlyAndSpellings(t *testing.T) {
 
 func TestOptInReferenceTerraformLeastPrivilege(t *testing.T) {
 	// Models the exact least-privilege grants in deploy/terraform/main.tf:
-	// - dataset-level otel_collector_provisioner (tables.create, tables.update, tables.createIndex)
+	// - dataset-level otel_collector_provisioner (tables.create, tables.update,
+	//   tables.createIndex, routines.create, routines.get, routines.update)
 	// - project-level otel_collector_jobs (bigquery.jobs.create ONLY)
 	// - GCS bucket roles/storage.objectCreator + roles/storage.objectViewer
 	// - collector SA gets 403 on KMS :getIamPolicy
@@ -266,11 +267,23 @@ func TestOptInReferenceTerraformLeastPrivilege(t *testing.T) {
 		"auto_create:",
 		"  dataset: false",
 		"  tables: true",
+		"  companion_views: true",
 		"  search_indexes: true",
+		"  companion_tvfs: true",
 	))
 	code, stdout, stderr := runCommand(t, "-config="+config)
 	if code != 0 || stderr != "" {
 		t.Fatalf("least-privilege Terraform deployment must exit 0: exit=%d stderr=%q stdout:\n%s", code, stderr, stdout)
+	}
+	wantCRMPerms := []string{
+		"bigquery.jobs.create",
+		"bigquery.tables.create",
+		"bigquery.routines.create",
+		"bigquery.routines.get",
+		"bigquery.routines.update",
+	}
+	if len(opt.crmRequestedPerms) != 1 || !slices.Equal(opt.crmRequestedPerms[0], wantCRMPerms) {
+		t.Errorf("crmRequestedPerms = %v, want [%v]", opt.crmRequestedPerms, wantCRMPerms)
 	}
 	for _, want := range []string{
 		"PASS  offload",
@@ -278,12 +291,88 @@ func TestOptInReferenceTerraformLeastPrivilege(t *testing.T) {
 		"PASS  auto_create    project auto-create permissions",
 		"PASS  auto_create    table auto-create permissions",
 		"WARN  auto_create    dataset auto-create permissions",
+		"bigquery.tables.create",
+		"bigquery.routines.create",
+		"bigquery.routines.get",
+		"bigquery.routines.update",
+		"otelCollectorProvisioner",
 		"0 failed",
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("stdout missing %q:\n%s", want, stdout)
 		}
 	}
+
+	t.Run("companion_tvfs_provisioner_permissions_checked_at_project_scope", func(t *testing.T) {
+		// Granting every permission declared by otel_collector_jobs +
+		// otel_collector_provisioner satisfies auto_create.companion_tvfs: true
+		// with zero dataset warnings; omitting any routine permission degrades
+		// the dataset auto-create probe to WARN naming the missing permission.
+		fullProvisionerAndJobs := []string{
+			"bigquery.jobs.create",
+			"bigquery.tables.create",
+			"bigquery.tables.update",
+			"bigquery.tables.createIndex",
+			"bigquery.routines.create",
+			"bigquery.routines.get",
+			"bigquery.routines.update",
+		}
+		tvfConfig := writeCollectorConfig(t, bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"auto_create:",
+			"  dataset: false",
+			"  tables: true",
+			"  companion_tvfs: true",
+		))
+
+		optAll := startOptInFakes(t)
+		optAll.crmPermissions = slices.Clone(fullProvisionerAndJobs)
+		code, stdout, stderr := runCommand(t, "-config="+tvfConfig, "-checks=auto-create")
+		if code != 0 || stderr != "" {
+			t.Fatalf("full provisioner perms exit=%d stderr=%q stdout:\n%s", code, stderr, stdout)
+		}
+		for _, want := range []string{
+			"PASS  auto_create    project auto-create permissions",
+			"PASS  auto_create    table auto-create permissions",
+			"PASS  auto_create    dataset auto-create permissions",
+			"0 warnings, 0 failed",
+		} {
+			if !strings.Contains(stdout, want) {
+				t.Errorf("full provisioner stdout missing %q:\n%s", want, stdout)
+			}
+		}
+
+		for _, dropPerm := range []string{
+			"bigquery.routines.create",
+			"bigquery.routines.get",
+			"bigquery.routines.update",
+		} {
+			t.Run("missing_"+dropPerm, func(t *testing.T) {
+				optMissing := startOptInFakes(t)
+				var subset []string
+				for _, p := range fullProvisionerAndJobs {
+					if p != dropPerm {
+						subset = append(subset, p)
+					}
+				}
+				optMissing.crmPermissions = subset
+				code, stdout, stderr := runCommand(t, "-config="+tvfConfig, "-checks=auto-create")
+				if code != 0 || stderr != "" {
+					t.Fatalf("exit=%d stderr=%q stdout:\n%s", code, stderr, stdout)
+				}
+				for _, want := range []string{
+					"WARN  auto_create    dataset auto-create permissions",
+					dropPerm,
+					"otelCollectorProvisioner",
+				} {
+					if !strings.Contains(stdout, want) {
+						t.Errorf("stdout missing %q:\n%s", want, stdout)
+					}
+				}
+			})
+		}
+	})
 }
 
 func TestOptInMissingPermissionsExitOne(t *testing.T) {
