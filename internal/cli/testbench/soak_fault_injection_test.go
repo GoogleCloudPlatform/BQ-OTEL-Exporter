@@ -5511,19 +5511,19 @@ service:
 }
 
 // deterministicDeadlineContext wraps a cancelable context whose Err() reports
-// context.DeadlineExceeded once trigger() is called, avoiding wall-clock sleep
-// timers in unit tests.
+// context.DeadlineExceeded once the returned expire function is called,
+// avoiding wall-clock sleep timers in unit tests.
 type deterministicDeadlineContext struct {
 	context.Context
 	values context.Context
 }
 
 func newDeterministicDeadlineContext(parent context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(parent)
+	ctx, expire := context.WithCancel(parent)
 	return &deterministicDeadlineContext{
 		Context: ctx,
 		values:  context.WithoutCancel(ctx),
-	}, cancel
+	}, expire
 }
 
 func (c *deterministicDeadlineContext) Err() error {
@@ -5779,6 +5779,8 @@ func TestFaultHandlerContext(t *testing.T) {
 					called = true
 					var cancelWg sync.WaitGroup
 					cancelWg.Add(1)
+					defer cancelWg.Wait()
+					defer cancel()
 					go func() {
 						defer cancelWg.Done()
 						select {
@@ -5789,14 +5791,14 @@ func TestFaultHandlerContext(t *testing.T) {
 					}()
 					req, reqErr := http.NewRequestWithContext(rCtx, http.MethodGet, srv.URL, nil)
 					if reqErr != nil {
-						cancel()
-						cancelWg.Wait()
 						return false, reqErr
 					}
 					resp, doErr := srv.Client().Do(req)
-					cancelWg.Wait()
 					if resp != nil {
 						_ = resp.Body.Close()
+					}
+					if doErr == nil {
+						return false, errors.New("expected http.Client.Do error on phase cancel")
 					}
 					return false, doErr
 				},
@@ -5832,9 +5834,10 @@ func TestFaultHandlerContext(t *testing.T) {
 				onCollectorRestart: func(rCtx context.Context) (bool, error) {
 					called = true
 					indCtx, expireInd := newDeterministicDeadlineContext(context.Background())
-					defer expireInd()
 					var cancelWg sync.WaitGroup
 					cancelWg.Add(1)
+					defer cancelWg.Wait()
+					defer expireInd()
 					go func() {
 						defer cancelWg.Done()
 						select {
@@ -5847,12 +5850,9 @@ func TestFaultHandlerContext(t *testing.T) {
 					}()
 					req, reqErr := http.NewRequestWithContext(indCtx, http.MethodGet, srv.URL, nil)
 					if reqErr != nil {
-						expireInd()
-						cancelWg.Wait()
 						return false, reqErr
 					}
 					resp, doErr := srv.Client().Do(req)
-					cancelWg.Wait()
 					if resp != nil {
 						_ = resp.Body.Close()
 					}
@@ -5928,6 +5928,97 @@ func TestFaultHandlerContext(t *testing.T) {
 			if err := hCtx.Err(); err == nil || !errors.Is(err, hCtx.phaseErr()) {
 				stop()
 				t.Fatalf("iter %d: hCtx.Err() = %v after Done() closed, want phaseErr", i, err)
+			}
+			stop()
+		}
+	})
+
+	t.Run("non_cancelable_parent_preserves_values", func(t *testing.T) {
+		t.Parallel()
+		type ctxKey struct{}
+		parent := context.WithValue(context.Background(), ctxKey{}, "bg-trace")
+		if parent.Done() != nil {
+			t.Fatal("expected non-cancelable parent to have nil Done()")
+		}
+
+		hCtx, stop := newFaultHandlerContext(parent)
+		defer stop()
+
+		if got := hCtx.Value(ctxKey{}); got != "bg-trace" {
+			t.Fatalf("Value(ctxKey{}) = %v, want %q", got, "bg-trace")
+		}
+		if hCtx.Done() != nil {
+			t.Fatal("Done() != nil for non-cancelable parent, want nil")
+		}
+		if err := hCtx.Err(); err != nil {
+			t.Fatalf("Err() = %v, want nil", err)
+		}
+		if phaseErr := hCtx.phaseErr(); phaseErr != nil {
+			t.Fatalf("phaseErr() = %v, want nil", phaseErr)
+		}
+		if _, hasDeadline := hCtx.Deadline(); hasDeadline {
+			t.Fatal("Deadline() reported ok=true for non-cancelable background parent")
+		}
+		if cause := context.Cause(hCtx); cause != nil {
+			t.Fatalf("context.Cause(hCtx) = %v, want nil", cause)
+		}
+
+		stop()
+		stop()
+		if got := hCtx.Value(ctxKey{}); got != "bg-trace" {
+			t.Fatalf("Value(ctxKey{}) after stop() = %v, want %q", got, "bg-trace")
+		}
+		if hCtx.Done() != nil {
+			t.Fatal("Done() != nil after stop() for non-cancelable parent")
+		}
+		if err := hCtx.Err(); err != nil {
+			t.Fatalf("Err() after stop() = %v, want nil", err)
+		}
+	})
+
+	t.Run("synchronous_err_after_cancel_closes_done", func(t *testing.T) {
+		t.Parallel()
+		const iterations = 32
+		for i := range iterations {
+			parent, cancel := context.WithCancel(t.Context())
+			hCtx, stop := newFaultHandlerContext(parent)
+
+			if err := hCtx.Err(); err != nil {
+				stop()
+				cancel()
+				t.Fatalf("iter %d: Err() before cancel = %v, want nil", i, err)
+			}
+			select {
+			case <-hCtx.Done():
+				stop()
+				cancel()
+				t.Fatalf("iter %d: Done() closed before cancel", i)
+			default:
+			}
+
+			cancel()
+			// Call Err() synchronously without waiting on <-hCtx.Done() first
+			// so phaseErr() exercises its cancelIfParentDone() fallback and
+			// closes Done() before returning a non-nil error.
+			err := hCtx.Err()
+			if err == nil || !errors.Is(err, context.Canceled) {
+				stop()
+				t.Fatalf("iter %d: synchronous Err() after cancel = %v, want wrapped context.Canceled", i, err)
+			}
+			select {
+			case <-hCtx.Done():
+			default:
+				stop()
+				t.Fatalf("iter %d: Done() still open after synchronous Err() returned %v", i, err)
+			}
+			phaseErr := hCtx.phaseErr()
+			if phaseErr == nil || !errors.Is(err, phaseErr) {
+				stop()
+				t.Fatalf("iter %d: Err() = %v does not match phaseErr() = %v", i, err, phaseErr)
+			}
+			if cause := context.Cause(hCtx); !errors.Is(cause, phaseErr) {
+				stop()
+				t.Fatalf("iter %d: context.Cause(hCtx) = %T(%v), want %v", i, cause, cause, phaseErr)
 			}
 			stop()
 		}
