@@ -1771,6 +1771,16 @@ jobs:
 			want: "GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
 		},
 		{
+			name: "freebsd_set_unknown_short_flag_en",
+			ci:   editStepRun(isFreeBSDVetStep, "GOOS=freebsd", "set -en\nGOOS=freebsd"),
+			want: "GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
+			name: "freebsd_set_unknown_short_flag_x",
+			ci:   editStepRun(isFreeBSDVetStep, "GOOS=freebsd", "set -x\nGOOS=freebsd"),
+			want: "GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
 			name: "freebsd_dry_run_flag",
 			ci:   editStepRun(isFreeBSDVetStep, "go vet ./...", "go vet -n ./..."),
 			want: "GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
@@ -1933,6 +1943,58 @@ jobs:
 		{
 			name: "missing_verify_go_toolchain_step",
 			ci:   dropStep(isVerifyGoStep),
+			want: "missing unconditional Verify Go toolchain step after actions/setup-go",
+		},
+		{
+			name: "setup_go_before_checkout",
+			ci:   moveStepBefore(isSetupGoStep, isCheckoutStep),
+			want: "missing unconditional actions/setup-go step after actions/checkout",
+		},
+		{
+			name: "verify_go_toolchain_before_setup_go",
+			ci:   moveStepBefore(isVerifyGoStep, isSetupGoStep),
+			want: "missing unconditional Verify Go toolchain step after actions/setup-go",
+		},
+		{
+			name: "checkout_conditional",
+			ci: onStep(isCheckoutStep, func(t *testing.T, s *yaml.Node) {
+				yamlSetMapScalarChecked(t, s, "if", "!!str", "github.event_name == 'push'")
+			}),
+			want: "missing unconditional actions/checkout step",
+		},
+		{
+			name: "checkout_continue_on_error",
+			ci: onStep(isCheckoutStep, func(t *testing.T, s *yaml.Node) {
+				yamlSetMapScalarChecked(t, s, "continue-on-error", "!!bool", "true")
+			}),
+			want: "missing unconditional actions/checkout step",
+		},
+		{
+			name: "setup_go_conditional",
+			ci: onStep(isSetupGoStep, func(t *testing.T, s *yaml.Node) {
+				yamlSetMapScalarChecked(t, s, "if", "!!str", "github.event_name == 'push'")
+			}),
+			want: "missing unconditional actions/setup-go step after actions/checkout",
+		},
+		{
+			name: "setup_go_continue_on_error",
+			ci: onStep(isSetupGoStep, func(t *testing.T, s *yaml.Node) {
+				yamlSetMapScalarChecked(t, s, "continue-on-error", "!!bool", "true")
+			}),
+			want: "missing unconditional actions/setup-go step after actions/checkout",
+		},
+		{
+			name: "verify_go_toolchain_conditional",
+			ci: onStep(isVerifyGoStep, func(t *testing.T, s *yaml.Node) {
+				yamlSetMapScalarChecked(t, s, "if", "!!str", "github.event_name == 'push'")
+			}),
+			want: "missing unconditional Verify Go toolchain step after actions/setup-go",
+		},
+		{
+			name: "verify_go_toolchain_continue_on_error",
+			ci: onStep(isVerifyGoStep, func(t *testing.T, s *yaml.Node) {
+				yamlSetMapScalarChecked(t, s, "continue-on-error", "!!bool", "true")
+			}),
 			want: "missing unconditional Verify Go toolchain step after actions/setup-go",
 		},
 	}
