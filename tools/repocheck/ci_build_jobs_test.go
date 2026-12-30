@@ -1391,3 +1391,342 @@ func TestParseGoTestInvocationCoverageFlags(t *testing.T) {
 		}
 	}
 }
+
+type ciCrossOSVetTarget struct {
+	goos       string
+	goarch     string
+	cgoEnabled string
+}
+
+var ciBuildChecksRequiredCrossOSVetTargets = []ciCrossOSVetTarget{
+	{goos: "freebsd", goarch: "amd64", cgoEnabled: "0"},
+	{goos: "solaris", goarch: "amd64", cgoEnabled: "0"},
+}
+
+func isValidSimpleEnvVarName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if !isLetter && (i == 0 || !isDigit) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseCICrossOSVetLine parses one active command line of the form
+// `[KEY=VAL ...] go vet ./...` (with stepEnv as defaults) and returns its
+// effective environment if it runs a whole-module `go vet ./...` without
+// GOFLAGS or extra flags.
+func parseCICrossOSVetLine(line string, stepEnv map[string]string) (map[string]string, bool) {
+	words, err := ciSingleCommandWords(line, "")
+	if err != nil {
+		return nil, false
+	}
+	effEnv := make(map[string]string, len(stepEnv)+3)
+	maps.Copy(effEnv, stepEnv)
+	for len(words) > 0 {
+		k, v, ok := strings.Cut(words[0], "=")
+		if !ok || !isValidSimpleEnvVarName(k) {
+			break
+		}
+		effEnv[k] = v
+		words = words[1:]
+	}
+	if _, hasGoFlags := effEnv["GOFLAGS"]; hasGoFlags {
+		return nil, false
+	}
+	if len(words) != 3 || words[0] != "go" || words[1] != "vet" || words[2] != "./..." {
+		return nil, false
+	}
+	return effEnv, true
+}
+
+// checkCIBuildChecksCrossOSVet requires jobs.build-checks in ci.yml to run
+// unconditional whole-module `go vet ./...` checks for every required cross-OS
+// Unix target (FreeBSD and Solaris, amd64, CGO_ENABLED=0) using inline or
+// step-level environment variables (never workflow- or job-level GOOS/GOARCH/
+// CGO_ENABLED/GOFLAGS).
+func checkCIBuildChecksCrossOSVet(ciYAML string) error {
+	var wf struct {
+		Env      map[string]string `yaml:"env"`
+		Defaults struct {
+			Run struct {
+				Shell            string `yaml:"shell"`
+				WorkingDirectory string `yaml:"working-directory"`
+			} `yaml:"run"`
+		} `yaml:"defaults"`
+		Jobs map[string]ciBuildWorkflowJob `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal([]byte(ciYAML), &wf); err != nil {
+		return fmt.Errorf("unmarshaling ci.yml: %w", err)
+	}
+	job, ok := wf.Jobs[ciBuildChecksJob]
+	if !ok {
+		return fmt.Errorf("ci.yml is missing the %s job", ciBuildChecksJob)
+	}
+	switch {
+	case !unconditionalReleaseStep(job.If):
+		return fmt.Errorf("ci.yml %s job must run unconditionally, got if=%v", ciBuildChecksJob, job.If)
+	case continueOnErrorSet(job.ContinueOnError):
+		return fmt.Errorf("ci.yml %s job must not set continue-on-error (%v)", ciBuildChecksJob, job.ContinueOnError)
+	case job.Needs != nil:
+		return fmt.Errorf("ci.yml %s job must not declare needs (%v)", ciBuildChecksJob, job.Needs)
+	case job.Strategy != nil:
+		return fmt.Errorf("ci.yml %s job must not declare strategy (%v)", ciBuildChecksJob, job.Strategy)
+	}
+	for _, forbidden := range []string{"GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS"} {
+		if _, set := wf.Env[forbidden]; set {
+			return fmt.Errorf("ci.yml workflow env must not set %s", forbidden)
+		}
+		if _, set := job.Env[forbidden]; set {
+			return fmt.Errorf("ci.yml %s job env must not set %s", ciBuildChecksJob, forbidden)
+		}
+	}
+
+	matched := make(map[ciCrossOSVetTarget]bool, len(ciBuildChecksRequiredCrossOSVetTargets))
+	for _, step := range job.Steps {
+		if step.Uses != "" || strings.TrimSpace(step.Run) == "" {
+			continue
+		}
+		if strings.Contains(step.Run, "${{") {
+			continue
+		}
+		effShell := firstNonEmpty(step.Shell, job.Defaults.Run.Shell, wf.Defaults.Run.Shell)
+		effDir := firstNonEmpty(step.WorkingDirectory, job.Defaults.Run.WorkingDirectory, wf.Defaults.Run.WorkingDirectory)
+		if !unconditionalReleaseStep(step.If) ||
+			continueOnErrorSet(step.ContinueOnError) ||
+			!prepareReleaseGateShellAllowed(effShell) ||
+			!isRootWorkingDirectory(effDir) {
+			continue
+		}
+		if _, hasGoFlags := step.Env["GOFLAGS"]; hasGoFlags {
+			continue
+		}
+		lines := ciScriptLines(step.Run)
+		if len(lines) == 0 {
+			continue
+		}
+		stepTargets := make([]ciCrossOSVetTarget, 0, len(lines))
+		allCleanVet := true
+		for _, line := range lines {
+			effEnv, ok := parseCICrossOSVetLine(line, step.Env)
+			if !ok {
+				allCleanVet = false
+				break
+			}
+			stepTargets = append(stepTargets, ciCrossOSVetTarget{
+				goos:       effEnv["GOOS"],
+				goarch:     effEnv["GOARCH"],
+				cgoEnabled: effEnv["CGO_ENABLED"],
+			})
+		}
+		if !allCleanVet {
+			continue
+		}
+		for _, target := range stepTargets {
+			matched[target] = true
+		}
+	}
+
+	var missing []string
+	for _, want := range ciBuildChecksRequiredCrossOSVetTargets {
+		if !matched[want] {
+			missing = append(missing, fmt.Sprintf("GOOS=%s GOARCH=%s CGO_ENABLED=%s go vet ./...", want.goos, want.goarch, want.cgoEnabled))
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("ci.yml %s job missing unconditional cross-OS vet step(s): %s", ciBuildChecksJob, strings.Join(missing, "; "))
+	}
+	return nil
+}
+
+func TestCIBuildChecksCrossOSVet(t *testing.T) {
+	t.Parallel()
+
+	ci := testsupport.ReadRepoText(t, ".github/workflows/ci.yml")
+	if err := checkCIBuildChecksCrossOSVet(ci); err != nil {
+		t.Fatalf("checkCIBuildChecksCrossOSVet(ci.yml): %v", err)
+	}
+
+	isFreeBSDVetStep := func(s *yaml.Node) bool {
+		runNode, ok := yamlMapLookup(s, "run")
+		return ok && strings.Contains(runNode.Value, "GOOS=freebsd")
+	}
+	isSolarisVetStep := func(s *yaml.Node) bool {
+		runNode, ok := yamlMapLookup(s, "run")
+		return ok && strings.Contains(runNode.Value, "GOOS=solaris")
+	}
+	onJob := func(mutate func(t *testing.T, n *yaml.Node)) string {
+		return mutateCIJobYAML(t, ci, ciBuildChecksJob, mutate)
+	}
+	onStep := func(pred func(*yaml.Node) bool, mutate func(t *testing.T, s *yaml.Node)) string {
+		return onJob(func(t *testing.T, n *yaml.Node) {
+			_, step, _ := yamlFindJobStep(t, n, ciBuildChecksJob, pred)
+			mutate(t, step)
+		})
+	}
+	editStepRun := func(pred func(*yaml.Node) bool, oldText, newText string) string {
+		return onStep(pred, func(t *testing.T, s *yaml.Node) {
+			yamlMutateStepRun(t, s, oldText, newText)
+		})
+	}
+	dropStep := func(pred func(*yaml.Node) bool) string {
+		return onJob(func(t *testing.T, n *yaml.Node) {
+			steps, _, idx := yamlFindJobStep(t, n, ciBuildChecksJob, pred)
+			steps.Content = slices.Delete(steps.Content, idx, idx+1)
+		})
+	}
+
+	mutants := []struct {
+		name string
+		ci   string
+		want string
+	}{
+		{
+			name: "missing_freebsd_step",
+			ci:   dropStep(isFreeBSDVetStep),
+			want: "GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
+			name: "missing_solaris_step",
+			ci:   dropStep(isSolarisVetStep),
+			want: "GOOS=solaris GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
+			name: "freebsd_missing_cgo_disabled",
+			ci:   editStepRun(isFreeBSDVetStep, "CGO_ENABLED=0 ", ""),
+			want: "GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
+			name: "solaris_cgo_enabled_one",
+			ci:   editStepRun(isSolarisVetStep, "CGO_ENABLED=0", "CGO_ENABLED=1"),
+			want: "GOOS=solaris GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
+			name: "freebsd_wrong_goarch",
+			ci:   editStepRun(isFreeBSDVetStep, "GOARCH=amd64", "GOARCH=arm64"),
+			want: "GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
+			name: "solaris_narrow_package",
+			ci:   editStepRun(isSolarisVetStep, "./...", "./cmd/healthcheck"),
+			want: "GOOS=solaris GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
+			name: "freebsd_commented_out",
+			ci:   editStepRun(isFreeBSDVetStep, "GOOS=freebsd", "# GOOS=freebsd"),
+			want: "GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
+			name: "solaris_swallows_failure_or_true",
+			ci:   editStepRun(isSolarisVetStep, "./...", "./... || true"),
+			want: "GOOS=solaris GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
+			name: "freebsd_set_plus_e_prefix",
+			ci:   editStepRun(isFreeBSDVetStep, "GOOS=freebsd", "set +e\nGOOS=freebsd"),
+			want: "GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
+			name: "freebsd_dry_run_flag",
+			ci:   editStepRun(isFreeBSDVetStep, "go vet ./...", "go vet -n ./..."),
+			want: "GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
+			name: "solaris_conditional_step",
+			ci: onStep(isSolarisVetStep, func(t *testing.T, s *yaml.Node) {
+				yamlSetMapScalarChecked(t, s, "if", "!!str", "github.event_name == 'push'")
+			}),
+			want: "GOOS=solaris GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
+			name: "freebsd_continue_on_error",
+			ci: onStep(isFreeBSDVetStep, func(t *testing.T, s *yaml.Node) {
+				yamlSetMapScalarChecked(t, s, "continue-on-error", "!!bool", "true")
+			}),
+			want: "GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
+			name: "solaris_non_root_workdir",
+			ci: onStep(isSolarisVetStep, func(t *testing.T, s *yaml.Node) {
+				yamlSetMapScalarChecked(t, s, "working-directory", "!!str", "tools")
+			}),
+			want: "GOOS=solaris GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
+			name: "freebsd_disallowed_shell",
+			ci: onStep(isFreeBSDVetStep, func(t *testing.T, s *yaml.Node) {
+				yamlSetMapScalarChecked(t, s, "shell", "!!str", "sh")
+			}),
+			want: "GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
+			name: "freebsd_inline_goflags",
+			ci:   editStepRun(isFreeBSDVetStep, "GOOS=freebsd", "GOFLAGS=-tags=none GOOS=freebsd"),
+			want: "GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go vet ./...",
+		},
+		{
+			name: "job_level_goos_forbidden",
+			ci: onJob(func(t *testing.T, n *yaml.Node) {
+				yamlSetEnvVarChecked(t, n, "GOOS", "freebsd")
+			}),
+			want: "ci.yml build-checks job env must not set GOOS",
+		},
+	}
+
+	for _, tc := range mutants {
+		t.Run("rejects_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := checkCIBuildChecksCrossOSVet(tc.ci)
+			if err == nil {
+				t.Fatalf("checkCIBuildChecksCrossOSVet accepted mutant %q", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("mutant %q error = %q, want substring %q", tc.name, err.Error(), tc.want)
+			}
+		})
+	}
+
+	variants := []struct {
+		name string
+		ci   string
+	}{
+		{
+			name: "step_level_env",
+			ci: onStep(isFreeBSDVetStep, func(t *testing.T, s *yaml.Node) {
+				yamlSetEnvVarChecked(t, s, "GOOS", "freebsd")
+				yamlSetEnvVarChecked(t, s, "GOARCH", "amd64")
+				yamlSetEnvVarChecked(t, s, "CGO_ENABLED", "0")
+				yamlSetStepRun(t, s, "go vet ./...")
+			}),
+		},
+		{
+			name: "combined_multiline_step_with_comment",
+			ci: onJob(func(t *testing.T, n *yaml.Node) {
+				steps, _, fIdx := yamlFindJobStep(t, n, ciBuildChecksJob, isFreeBSDVetStep)
+				_, _, sIdx := yamlFindJobStep(t, n, ciBuildChecksJob, isSolarisVetStep)
+				steps.Content[fIdx] = yamlRunStep(
+					"Vet (FreeBSD and Solaris)",
+					"# Guard Unix portability on FreeBSD and Solaris.\nGOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go vet ./...\nGOOS=solaris GOARCH=amd64 CGO_ENABLED=0 go vet ./...\n",
+				)
+				if sIdx != fIdx {
+					steps.Content = slices.Delete(steps.Content, sIdx, sIdx+1)
+				}
+			}),
+		},
+	}
+
+	for _, tc := range variants {
+		t.Run("accepts_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := checkCIBuildChecksCrossOSVet(tc.ci); err != nil {
+				t.Fatalf("checkCIBuildChecksCrossOSVet rejected variant %q: %v", tc.name, err)
+			}
+		})
+	}
+}
