@@ -1221,6 +1221,9 @@ func TestGCSHTTPErrorAndClassifyOffloadError(t *testing.T) {
 		{(*GCSHTTPError)(nil), "unknown", false, OpUnknown},
 		{&GCSHTTPError{StatusCode: http.StatusForbidden, Status: "403 Forbidden", Body: "access denied"}, "http_403", true, OpUpload},
 		{&GCSHTTPError{StatusCode: http.StatusNotFound, Status: "404 Not Found"}, "http_404", true, OpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusNotFound, Status: "404 Not Found", Operation: OpUpload}, "http_404", true, OpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusNotFound, Status: "404 Not Found", Operation: OpMetadataGet}, "http_404", false, OpMetadataGet},
+		{fmt.Errorf("GCS metadata lookup after HTTP 412: %w", &GCSHTTPError{StatusCode: http.StatusNotFound, Status: "404 Not Found", Operation: OpMetadataGet}), "http_404", false, OpMetadataGet},
 		{&GCSHTTPError{StatusCode: http.StatusRequestTimeout, Status: "408 Request Timeout"}, "http_408", false, OpUpload},
 		{&GCSHTTPError{StatusCode: http.StatusTooManyRequests, Status: "429 Too Many Requests"}, "http_429", false, OpUpload},
 		{&GCSHTTPError{StatusCode: http.StatusUnprocessableEntity, Status: "422 Unprocessable"}, "http_4xx", true, OpUpload},
@@ -7065,6 +7068,309 @@ func TestOffloaderUploadCandidatesPreservesDeadlineError(t *testing.T) {
 				if !perm || code != "http_403" {
 					t.Fatalf("ClassifyOffloadError(%v) = (%q, %v), want (http_403, true)", offErr, code, perm)
 				}
+			})
+		}
+	})
+}
+
+func TestPost412MetadataGet404RetryableAndRecovery(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	payload := []byte(strings.Repeat("payload-", 32))
+
+	t.Run("transient_412_then_404_recovers_in_flight_on_retry_post", func(t *testing.T) {
+		var postCalls, getCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodPost:
+				if postCalls.Add(1) == 1 {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_, _ = io.WriteString(w, `{"error":{"code":412,"message":"precondition failed"}}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"generation":"42"}`)
+			case http.MethodGet:
+				getCalls.Add(1)
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":404,"message":"not found"}}`)
+			default:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
+		}))
+		defer srv.Close()
+
+		store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint(srv.URL), option.WithoutAuthentication())
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore: %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		meta, err := store.WriteObjectWithMetadata(t.Context(), "test-bucket", "otel-offload/obj", "text/plain", payload)
+		if err != nil {
+			t.Fatalf("WriteObjectWithMetadata() error = %v, want in-flight recovery", err)
+		}
+		if meta.Version != "42" {
+			t.Fatalf("Version = %q, want %q", meta.Version, "42")
+		}
+		if got := postCalls.Load(); got != 2 {
+			t.Fatalf("POST calls = %d, want 2", got)
+		}
+		if got := getCalls.Load(); got != 1 {
+			t.Fatalf("GET calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("persistent_412_then_404_returns_retryable_error_and_succeeds_on_next_call", func(t *testing.T) {
+		var postCalls, getCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodPost:
+				if postCalls.Add(1) <= 2 {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_, _ = io.WriteString(w, `{"error":{"code":412,"message":"precondition failed"}}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"generation":"99"}`)
+			case http.MethodGet:
+				getCalls.Add(1)
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":404,"message":"not found"}}`)
+			default:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
+		}))
+		defer srv.Close()
+
+		store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint(srv.URL), option.WithoutAuthentication())
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore: %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		_, err = store.WriteObjectWithMetadata(t.Context(), "test-bucket", "otel-offload/obj", "text/plain", payload)
+		if err == nil {
+			t.Fatal("WriteObjectWithMetadata() error = nil, want retryable OpMetadataGet 404 after bounded retry")
+		}
+		var httpErr *GCSHTTPError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusNotFound || httpErr.Operation != OpMetadataGet {
+			t.Fatalf("WriteObjectWithMetadata() err = %v, want *GCSHTTPError{404, OpMetadataGet}", err)
+		}
+		if code, perm, op := ClassifyOffloadFailure(err); code != "http_404" || perm || op != OpMetadataGet {
+			t.Fatalf("ClassifyOffloadFailure(%v) = (%q, %v, %q), want (http_404, false, metadata_get)", err, code, perm, op)
+		}
+		if code, perm := ClassifyOffloadError(err); code != "http_404" || perm {
+			t.Fatalf("ClassifyOffloadError(%v) = (%q, %v), want (http_404, false)", err, code, perm)
+		}
+		if IsPermanentOffloadError(err) {
+			t.Fatalf("IsPermanentOffloadError(%v) = true, want false", err)
+		}
+		if got := postCalls.Load(); got != 2 {
+			t.Fatalf("POST calls after bounded retry = %d, want 2", got)
+		}
+		if got := getCalls.Load(); got != 2 {
+			t.Fatalf("GET calls after bounded retry = %d, want 2", got)
+		}
+
+		meta, err := store.WriteObjectWithMetadata(t.Context(), "test-bucket", "otel-offload/obj", "text/plain", payload)
+		if err != nil {
+			t.Fatalf("subsequent WriteObjectWithMetadata() retry error = %v", err)
+		}
+		if meta.Version != "99" {
+			t.Fatalf("Version = %q, want %q", meta.Version, "99")
+		}
+		if got := postCalls.Load(); got != 3 {
+			t.Fatalf("POST calls after recovery = %d, want 3", got)
+		}
+	})
+
+	t.Run("bucket_deleted_on_retry_post_404_stays_permanent", func(t *testing.T) {
+		var postCalls, getCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodPost:
+				if postCalls.Add(1) == 1 {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_, _ = io.WriteString(w, `{"error":{"code":412}}`)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":404,"message":"bucket not found"}}`)
+			case http.MethodGet:
+				getCalls.Add(1)
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":404}}`)
+			default:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
+		}))
+		defer srv.Close()
+
+		store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint(srv.URL), option.WithoutAuthentication())
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore: %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		_, err = store.WriteObjectWithMetadata(t.Context(), "missing-bucket", "otel-offload/obj", "text/plain", payload)
+		if err == nil {
+			t.Fatal("WriteObjectWithMetadata() error = nil, want permanent OpUpload 404")
+		}
+		if code, perm, op := ClassifyOffloadFailure(err); code != "http_404" || !perm || op != OpUpload {
+			t.Fatalf("ClassifyOffloadFailure(%v) = (%q, %v, %q), want (http_404, true, upload)", err, code, perm, op)
+		}
+		if !IsPermanentOffloadError(err) {
+			t.Fatalf("IsPermanentOffloadError(%v) = false, want true", err)
+		}
+		if postCalls.Load() != 2 || getCalls.Load() != 1 {
+			t.Fatalf("calls = (POST=%d, GET=%d), want (2, 1)", postCalls.Load(), getCalls.Load())
+		}
+	})
+
+	t.Run("canceled_context_after_412_metadata_404_skips_retry_post", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var postCalls, getCalls atomic.Int32
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodPost {
+					postCalls.Add(1)
+					return &http.Response{
+						StatusCode: http.StatusPreconditionFailed,
+						Status:     "412 Precondition Failed",
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"code":412}}`)),
+					}, nil
+				}
+				getCalls.Add(1)
+				cancel()
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Status:     "404 Not Found",
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":404}}`)),
+				}, nil
+			}),
+		}
+
+		store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint("https://storage.googleapis.com"), option.WithHTTPClient(client))
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore: %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		_, err = store.WriteObjectWithMetadata(ctx, "test-bucket", "otel-offload/obj", "text/plain", payload)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("WriteObjectWithMetadata() err = %v, want context.Canceled", err)
+		}
+		if postCalls.Load() != 1 || getCalls.Load() != 1 {
+			t.Fatalf("calls = (POST=%d, GET=%d), want (1, 1)", postCalls.Load(), getCalls.Load())
+		}
+	})
+
+	t.Run("offload_span_and_log_tracked_never_classify_post_412_404_permanent", func(t *testing.T) {
+		for _, mode := range []struct {
+			name            string
+			failPostCount   int32
+			wantFirstErr    bool
+			wantRecoverCall bool
+		}{
+			{
+				name:            "single_race_recovers_in_flight",
+				failPostCount:   1,
+				wantFirstErr:    false,
+				wantRecoverCall: false,
+			},
+			{
+				name:            "double_race_returns_retryable_then_recovers",
+				failPostCount:   2,
+				wantFirstErr:    true,
+				wantRecoverCall: true,
+			},
+		} {
+			t.Run(mode.name, func(t *testing.T) {
+				runSignal := func(t *testing.T, isLog bool) {
+					t.Helper()
+					var postCalls atomic.Int32
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						switch r.Method {
+						case http.MethodPost:
+							if postCalls.Add(1) <= mode.failPostCount {
+								w.WriteHeader(http.StatusPreconditionFailed)
+								_, _ = io.WriteString(w, `{"error":{"code":412}}`)
+								return
+							}
+							w.Header().Set("Content-Type", "application/json")
+							w.WriteHeader(http.StatusOK)
+							_, _ = io.WriteString(w, `{"generation":"77"}`)
+						case http.MethodGet:
+							w.WriteHeader(http.StatusNotFound)
+							_, _ = io.WriteString(w, `{"error":{"code":404}}`)
+						default:
+							w.WriteHeader(http.StatusMethodNotAllowed)
+						}
+					}))
+					defer srv.Close()
+
+					store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint(srv.URL), option.WithoutAuthentication())
+					if err != nil {
+						t.Fatalf("NewGCSBlobStore: %v", err)
+					}
+					t.Cleanup(func() { _ = store.Close() })
+
+					off, err := New(store, Options{
+						Bucket:         "test-bucket",
+						MinBytes:       64,
+						MaxObjectBytes: 4096,
+					})
+					if err != nil {
+						t.Fatalf("New: %v", err)
+					}
+
+					big := strings.Repeat("telemetry-", 20)
+					callOnce := func() (transform.OffloadReport, error) {
+						if isLog {
+							lr := plog.NewLogRecord()
+							lr.Body().SetStr(big)
+							return off.OffloadLogTracked(t.Context(), lr, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+						}
+						sp := ptrace.NewSpan()
+						sp.Attributes().PutStr("prompt", big)
+						return off.OffloadSpanTracked(t.Context(), sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					}
+
+					rep, err := callOnce()
+					if mode.wantFirstErr {
+						if err == nil {
+							t.Fatal("first offload error = nil, want retryable OpMetadataGet 404")
+						}
+						if IsPermanentOffloadError(err) {
+							t.Fatalf("IsPermanentOffloadError(%v) = true, want false", err)
+						}
+						if code, perm, op := ClassifyOffloadFailure(err); code != "http_404" || perm || op != OpMetadataGet {
+							t.Fatalf("ClassifyOffloadFailure(%v) = (%q, %v, %q), want (http_404, false, metadata_get)", err, code, perm, op)
+						}
+						if mode.wantRecoverCall {
+							rep, err = callOnce()
+							if err != nil {
+								t.Fatalf("retry offload error = %v, want recovery", err)
+							}
+						}
+					} else if err != nil {
+						t.Fatalf("first offload error = %v, want in-flight recovery", err)
+					}
+					if !rep.Mutated || len(rep.Refs) != 1 || rep.Refs[0].ObjectRef.Version != "77" {
+						t.Fatalf("report = %+v, want Mutated=true with 1 ref Version=77", rep)
+					}
+				}
+
+				t.Run("span", func(t *testing.T) { runSignal(t, false) })
+				t.Run("log", func(t *testing.T) { runSignal(t, true) })
 			})
 		}
 	})

@@ -215,6 +215,14 @@ func ClassifyOffloadFailure(err error) (errorCode string, permanent bool, op Err
 		case http.StatusForbidden:
 			return "http_403", true, op
 		case http.StatusNotFound:
+			// On OpMetadataGet (only reached after an ifGenerationMatch=0
+			// upload received HTTP 412), HTTP 404 means the pre-existing
+			// object expired or was deleted between the 412 and metadata GET;
+			// retrying the POST upload can now succeed, whereas HTTP 404 on
+			// OpUpload indicates a missing bucket and stays fail-fast permanent.
+			if op == OpMetadataGet {
+				return "http_404", false, op
+			}
 			return "http_404", true, op
 		case http.StatusRequestTimeout:
 			return "http_408", false, op
@@ -694,6 +702,12 @@ func redactURLError(err error) error {
 // WriteObjectWithMetadata uploads data to gs://bucket/object via the GCS JSON
 // media upload endpoint and returns verified object generation, update
 // timestamp (Unix microseconds), and lowercase-hex MD5 when provided by GCS.
+//
+// When a content-addressed ifGenerationMatch=0 upload returns HTTP 412 and the
+// follow-up metadata GET returns HTTP 404 (for example, when the pre-existing
+// object expired or was deleted between the two calls), WriteObjectWithMetadata
+// retries the upload once before returning the retryable OpMetadataGet 404
+// error.
 func (s *GCSBlobStore) WriteObjectWithMetadata(
 	ctx context.Context, bucket, object string, contentType string, data []byte,
 ) (ObjectMetadata, error) {
@@ -704,55 +718,69 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 	if err != nil {
 		return ObjectMetadata{}, fmt.Errorf("building GCS upload URL: %w", redactURLError(err))
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(data))
-	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("building GCS upload request: %w", redactURLError(err))
-	}
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	req.ContentLength = int64(len(data))
-
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", redactTransportError(err))
-	}
-	body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
-
-	if resp.StatusCode == http.StatusPreconditionFailed {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", ctxErr)
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(data))
+		if err != nil {
+			return ObjectMetadata{}, fmt.Errorf("building GCS upload request: %w", redactURLError(err))
 		}
-		md5Sum := md5.Sum(data)
-		return s.fetchExistingMetadata(ctx, bucket, object, contentType, int64(len(data)), hex.EncodeToString(md5Sum[:]))
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ObjectMetadata{}, &GCSHTTPError{
-			StatusCode: resp.StatusCode,
-			Status:     http.StatusText(resp.StatusCode),
-			Operation:  OpUpload,
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
 		}
-	}
-	if readErr != nil {
-		return ObjectMetadata{}, fmt.Errorf("reading GCS upload response: %w", redactTransportError(readErr))
-	}
-	if truncated {
-		return ObjectMetadata{}, fmt.Errorf("GCS upload response exceeded %d-byte limit", maxGCSResponseBytes)
-	}
+		req.ContentLength = int64(len(data))
 
-	var meta struct {
-		Generation string `json:"generation"`
-		Updated    string `json:"updated"`
-		MD5Hash    string `json:"md5Hash"`
+		resp, err := s.client.Do(req)
+		if err != nil {
+			return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", redactTransportError(err))
+		}
+		body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
+
+		if resp.StatusCode == http.StatusPreconditionFailed {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", ctxErr)
+			}
+			md5Sum := md5.Sum(data)
+			meta, merr := s.fetchExistingMetadata(ctx, bucket, object, contentType, int64(len(data)), hex.EncodeToString(md5Sum[:]))
+			if merr == nil {
+				return meta, nil
+			}
+			var httpErr *GCSHTTPError
+			if attempt == 0 && errors.As(merr, &httpErr) && httpErr != nil &&
+				httpErr.StatusCode == http.StatusNotFound && httpErr.Operation == OpMetadataGet {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", ctxErr)
+				}
+				continue
+			}
+			return ObjectMetadata{}, merr
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return ObjectMetadata{}, &GCSHTTPError{
+				StatusCode: resp.StatusCode,
+				Status:     http.StatusText(resp.StatusCode),
+				Operation:  OpUpload,
+			}
+		}
+		if readErr != nil {
+			return ObjectMetadata{}, fmt.Errorf("reading GCS upload response: %w", redactTransportError(readErr))
+		}
+		if truncated {
+			return ObjectMetadata{}, fmt.Errorf("GCS upload response exceeded %d-byte limit", maxGCSResponseBytes)
+		}
+
+		var meta struct {
+			Generation string `json:"generation"`
+			Updated    string `json:"updated"`
+			MD5Hash    string `json:"md5Hash"`
+		}
+		if err := json.Unmarshal(body, &meta); err != nil {
+			return ObjectMetadata{}, fmt.Errorf("decoding GCS upload response: %w", err)
+		}
+		gen := strings.TrimSpace(meta.Generation)
+		if gen == "" {
+			return ObjectMetadata{}, errors.New("decoding GCS upload response: missing generation")
+		}
+		return parseGCSObjectMetadata(gen, meta.Updated, meta.MD5Hash), nil
 	}
-	if err := json.Unmarshal(body, &meta); err != nil {
-		return ObjectMetadata{}, fmt.Errorf("decoding GCS upload response: %w", err)
-	}
-	gen := strings.TrimSpace(meta.Generation)
-	if gen == "" {
-		return ObjectMetadata{}, errors.New("decoding GCS upload response: missing generation")
-	}
-	return parseGCSObjectMetadata(gen, meta.Updated, meta.MD5Hash), nil
 }
 
 func (s *GCSBlobStore) fetchExistingMetadata(
