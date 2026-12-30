@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
@@ -6135,18 +6134,29 @@ func TestIssue260MakeAndShellEdgeCases(t *testing.T) {
 			t.Fatal("UTF-8 ifeq ($(LABEL),café) inside eval template was mispruned")
 		}
 
-		// Item #8b: Linear allocation and latency on an 8 KB literal line.
+		// Item #8b: Linear allocation and latency on long literal lines.
 		bigLine := strings.Repeat("a", 8192) + "$(LABEL)"
-		start := time.Now()
 		resFrozen := substituteFrozenSingleDollarVarsMulti(bigLine, nil, envUTF8, nil, true, 0)
 		resPre := expandEvalTemplatePrePassLine(bigLine, nil, []makeVarEnv{envUTF8}, nil, false)
-		elapsed := time.Since(start)
 		if len(resFrozen) != 1 || len(resFrozen[0]) != 8192+len("café") || len(resPre) != 1 || len(resPre[0]) != 8192+len("café") {
 			t.Fatalf("8KB expansion unexpected result lengths: frozen=%d pre=%d", len(resFrozen), len(resPre))
 		}
-		if elapsed > 200*time.Millisecond {
-			t.Fatalf("8KB literal expansion too slow: %v", elapsed)
-		}
+		smallLine := strings.Repeat("a", 2048) + "$(LABEL)"
+		largeLine := strings.Repeat("a", 16384) + "$(LABEL)"
+		// 8x literal length should scale linearly (~8x), well below 24x (quadratic is ~64x).
+		assertPairedLinearScaling(
+			t,
+			"make literal expansion",
+			func() {
+				_ = substituteFrozenSingleDollarVarsMulti(smallLine, nil, envUTF8, nil, true, 0)
+				_ = expandEvalTemplatePrePassLine(smallLine, nil, []makeVarEnv{envUTF8}, nil, false)
+			},
+			func() {
+				_ = substituteFrozenSingleDollarVarsMulti(largeLine, nil, envUTF8, nil, true, 0)
+				_ = expandEvalTemplatePrePassLine(largeLine, nil, []makeVarEnv{envUTF8}, nil, false)
+			},
+			24.0,
+		)
 		benchRes := testing.Benchmark(func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
@@ -6155,7 +6165,7 @@ func TestIssue260MakeAndShellEdgeCases(t *testing.T) {
 			}
 		})
 		if allocBytes := benchRes.AllocedBytesPerOp(); allocBytes > 512*1024 {
-			t.Fatalf("8KB literal expansion allocated %d B/op (quadratic regression; want < 512 KB/op)", allocBytes)
+			t.Fatalf("8KB literal expansion allocated %d B/op (quadratic regression; want <= 512 KB/op)", allocBytes)
 		}
 	})
 

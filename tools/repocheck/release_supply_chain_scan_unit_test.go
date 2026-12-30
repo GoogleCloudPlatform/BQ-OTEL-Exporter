@@ -9,12 +9,101 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
+
+// assertPairedLinearScaling verifies that largeWork scales within maxRatio of
+// smallWork using paired, interleaved measurement rounds. Calibrating each
+// workload independently to an OS-appropriate target batch window avoids
+// Windows 15.625ms coarse-timer quantization and keeps small/large heap churn
+// comparable across rounds; isolating GC debt before calibration and each
+// measurement, alternating order, and gating fail-closed on the median paired
+// per-iteration ratio absorb single-round stalls while catching quadratic
+// regressions.
+func assertPairedLinearScaling(t *testing.T, label string, smallWork, largeWork func(), maxRatio float64) {
+	t.Helper()
+
+	smallWork()
+	largeWork()
+
+	const (
+		maxCalibIters = 1 << 18
+		rounds        = 5
+	)
+	targetBatch := 10 * time.Millisecond
+	minBatchFloor := 500 * time.Microsecond
+	if runtime.GOOS == "windows" {
+		// Windows time.Since can quantize to 15.625ms _INTERRUPT_TIME ticks.
+		// Requiring 3 probes >= 48ms (> 3 ticks) guarantees > 46.875ms true
+		// batch duration so measurement rounds never hit zero-tick deltas.
+		targetBatch = 48 * time.Millisecond
+		minBatchFloor = 15 * time.Millisecond
+	}
+
+	measure := func(fn func(), n int) time.Duration {
+		start := time.Now()
+		for range n {
+			fn()
+		}
+		return time.Since(start)
+	}
+
+	calibrate := func(fn func()) int {
+		runtime.GC()
+		iters := 1
+		for iters < maxCalibIters {
+			d1 := measure(fn, iters)
+			d2 := measure(fn, iters)
+			d3 := measure(fn, iters)
+			if min(d1, d2, d3) >= targetBatch {
+				break
+			}
+			iters *= 2
+		}
+		return iters
+	}
+
+	smallIters := calibrate(smallWork)
+	largeIters := calibrate(largeWork)
+
+	ratios := make([]float64, 0, rounds)
+	smallDurs := make([]time.Duration, 0, rounds)
+	largeDurs := make([]time.Duration, 0, rounds)
+	for round := range rounds {
+		var dSmall, dLarge time.Duration
+		if round%2 == 0 {
+			runtime.GC()
+			dSmall = measure(smallWork, smallIters)
+			runtime.GC()
+			dLarge = measure(largeWork, largeIters)
+		} else {
+			runtime.GC()
+			dLarge = measure(largeWork, largeIters)
+			runtime.GC()
+			dSmall = measure(smallWork, smallIters)
+		}
+		smallDurs = append(smallDurs, dSmall)
+		largeDurs = append(largeDurs, dLarge)
+		perSmall := float64(max(dSmall, minBatchFloor)) / float64(smallIters)
+		perLarge := float64(dLarge) / float64(largeIters)
+		ratios = append(ratios, perLarge/perSmall)
+	}
+
+	sorted := slices.Clone(ratios)
+	slices.Sort(sorted)
+	medianRatio := sorted[len(sorted)/2]
+	t.Logf("%s paired scaling (smallIters=%d largeIters=%d): median=%.2fx rounds=%.2f small=%v large=%v",
+		label, smallIters, largeIters, medianRatio, ratios, smallDurs, largeDurs)
+	if !(medianRatio <= maxRatio) {
+		t.Fatalf("%s paired scaling median ratio = %.2fx, want <= %.1fx (smallIters=%d largeIters=%d rounds=%.2f small=%v large=%v)",
+			label, medianRatio, maxRatio, smallIters, largeIters, ratios, smallDurs, largeDurs)
+	}
+}
 
 func TestWalkAwkTokensAndBashScanState(t *testing.T) {
 	t.Run("regex after operators and keywords preserves enclosing brace block", func(t *testing.T) {
@@ -436,11 +525,19 @@ func TestWalkAwkTokensAndBashScanState(t *testing.T) {
 		}
 
 		deepUnclosed := strings.Repeat("a[$(", 40) + "0"
-		start := time.Now()
-		_ = activeBashCodeLines(deepUnclosed)
-		if elapsed := time.Since(start); elapsed >= 50*time.Millisecond {
-			t.Fatalf("nested subscript lookahead took %v, want < 50ms", elapsed)
+		if got := activeBashCodeLines(deepUnclosed); len(got) != 1 || got[0] != deepUnclosed {
+			t.Fatalf("activeBashCodeLines(deepUnclosed) = %q, want single preserved line", got)
 		}
+		smallDeep := strings.Repeat("a[$(", 80) + "0"
+		largeDeep := strings.Repeat("a[$(", 800) + "0"
+		// 10x input growth should scale linearly (~10x), well below 35x (quadratic is ~100x).
+		assertPairedLinearScaling(
+			t,
+			"nested subscript lookahead",
+			func() { _ = activeBashCodeLines(smallDeep) },
+			func() { _ = activeBashCodeLines(largeDeep) },
+			35.0,
+		)
 	})
 
 	t.Run("bashScanState two-pass backtick unescaping and ANSI-C control quote edge cases", func(t *testing.T) {
