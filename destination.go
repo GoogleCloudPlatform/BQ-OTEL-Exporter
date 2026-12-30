@@ -46,11 +46,13 @@ type destinationAdmin interface {
 }
 
 type bigQueryDestinationAdmin struct {
-	client   *bq.Client
-	httpBase *stdhttp.Transport
-	dataset  *bq.Dataset
-	mu       sync.Mutex
-	location string
+	client            *bq.Client
+	httpBase          *stdhttp.Transport
+	dataset           *bq.Dataset
+	mu                sync.Mutex
+	location          string
+	fallbackLocation  string
+	datasetMetaDenied bool
 }
 
 func (a *bigQueryDestinationAdmin) setLocation(loc string) {
@@ -62,31 +64,93 @@ func (a *bigQueryDestinationAdmin) setLocation(loc string) {
 	a.mu.Unlock()
 }
 
-func (a *bigQueryDestinationAdmin) getLocation() string {
+func (a *bigQueryDestinationAdmin) setLocationIfEmpty(loc string) {
+	if loc == "" {
+		return
+	}
 	a.mu.Lock()
-	loc := a.location
+	if a.location == "" {
+		a.location = loc
+	}
 	a.mu.Unlock()
-	return loc
+}
+
+func (a *bigQueryDestinationAdmin) setFallbackLocation(loc string) {
+	if loc == "" {
+		return
+	}
+	a.mu.Lock()
+	a.fallbackLocation = loc
+	a.mu.Unlock()
+}
+
+func (a *bigQueryDestinationAdmin) setFallbackLocationIfEmpty(loc string) {
+	if loc == "" {
+		return
+	}
+	a.mu.Lock()
+	if a.fallbackLocation == "" {
+		a.fallbackLocation = loc
+	}
+	a.mu.Unlock()
+}
+
+func setDestinationFallbackLocation(admin destinationAdmin, loc string) {
+	if loc == "" {
+		return
+	}
+	for {
+		switch a := admin.(type) {
+		case *bigQueryDestinationAdmin:
+			a.setFallbackLocation(loc)
+			return
+		case *timedDestinationAdmin:
+			admin = a.inner
+		default:
+			return
+		}
+	}
 }
 
 func (a *bigQueryDestinationAdmin) DatasetMetadata(ctx context.Context) (*bq.DatasetMetadata, error) {
 	md, err := a.dataset.Metadata(ctx)
+	a.mu.Lock()
 	if md != nil && md.Location != "" {
-		a.setLocation(md.Location)
+		a.location = md.Location
 	}
+	switch {
+	case err == nil:
+		a.datasetMetaDenied = false
+	case isPermissionDeniedRead(err):
+		a.datasetMetaDenied = true
+	}
+	a.mu.Unlock()
 	return md, err
 }
 
 func (a *bigQueryDestinationAdmin) CreateDataset(ctx context.Context, md *bq.DatasetMetadata) error {
 	err := a.dataset.Create(ctx, md)
-	if err == nil && md != nil && md.Location != "" {
-		a.setLocation(md.Location)
+	if md != nil && md.Location != "" {
+		switch {
+		case err == nil:
+			a.setLocationIfEmpty(md.Location)
+		case isAlreadyExists(err):
+			// A concurrent creator may have provisioned the dataset in a
+			// different location; keep location unset so RunDDL can still
+			// read authoritative metadata when datasets.get is allowed, and
+			// fall back to md.Location only if metadata remains unavailable.
+			a.setFallbackLocationIfEmpty(md.Location)
+		}
 	}
 	return err
 }
 
 func (a *bigQueryDestinationAdmin) TableMetadata(ctx context.Context, id string) (*bq.TableMetadata, error) {
-	return a.dataset.Table(id).Metadata(ctx)
+	md, err := a.dataset.Table(id).Metadata(ctx)
+	if err == nil && md != nil && md.Location != "" {
+		a.setLocation(md.Location)
+	}
+	return md, err
 }
 
 func (a *bigQueryDestinationAdmin) CreateTable(ctx context.Context, id string, md *bq.TableMetadata) error {
@@ -105,12 +169,26 @@ func (a *bigQueryDestinationAdmin) RoutineMetadata(ctx context.Context, id strin
 }
 
 func (a *bigQueryDestinationAdmin) RunDDL(ctx context.Context, sql string) error {
-	loc := a.getLocation()
-	if loc == "" {
+	a.mu.Lock()
+	loc := a.location
+	denied := a.datasetMetaDenied
+	fallback := a.fallbackLocation
+	a.mu.Unlock()
+	if loc == "" && !denied {
 		if md, err := a.dataset.Metadata(ctx); err == nil && md != nil && md.Location != "" {
 			loc = md.Location
-			a.setLocation(loc)
+			a.mu.Lock()
+			a.location = loc
+			a.datasetMetaDenied = false
+			a.mu.Unlock()
+		} else if isPermissionDeniedRead(err) {
+			a.mu.Lock()
+			a.datasetMetaDenied = true
+			a.mu.Unlock()
 		}
+	}
+	if loc == "" {
+		loc = fallback
 	}
 	q := a.client.Query(sql)
 	q.Labels = clientinfo.JobLabels(clientinfo.JobLabelDDL)
@@ -435,9 +513,11 @@ func isPermissionDeniedRead(err error) bool {
 
 // prepareSignalDestinationWithOutcome validates (and where enabled reconciles)
 // the destination dataset and signal table. validated is true when the target
-// table metadata was read and verified or created; deferred is true when
-// auto_create.tables is disabled and an unreadable table metadata probe defers
-// authorization to the real Storage Write append. When strictMetadataErrors is
+// table metadata was read and verified or created; deferred is true when an
+// unreadable table metadata probe defers validation to the real Storage Write
+// append (either because auto_create.tables is disabled, or because
+// auto_create.tables hit 409 AlreadyExists and the follow-up metadata read
+// remained unreadable). When strictMetadataErrors is
 // true (routed on-demand delivery), only non-quota permission-denied metadata
 // reads defer so transient outages propagate to the routed retry path before
 // dependent DDL or readiness caching; when false (static startup), non-context
@@ -455,6 +535,7 @@ func (e *signalExporter) prepareSignalDestinationWithOutcome(
 		return false, false, fmt.Errorf("reading destination table metadata for %s: %w", e.tableID(), tableErr)
 	}
 	createTable := false
+	initialProbeUnreadable := false
 	switch {
 	case tableErr == nil:
 		if e.cfg.AutoCreate.Tables {
@@ -483,6 +564,7 @@ func (e *signalExporter) prepareSignalDestinationWithOutcome(
 		e.logger.Warn("table metadata is unreadable; attempting idempotent creation because auto_create.tables is enabled",
 			zap.String("destination", e.tableID()), zap.Error(tableErr))
 		createTable = true
+		initialProbeUnreadable = true
 	default:
 		return false, false, fmt.Errorf("reading destination table metadata for %s: %w", e.tableID(), tableErr)
 	}
@@ -496,8 +578,10 @@ func (e *signalExporter) prepareSignalDestinationWithOutcome(
 		return false, false, fmt.Errorf("deriving destination metadata: %w", err)
 	}
 	effectiveTableMD := tableMD
+	tableDeferred := false
 	if createTable {
-		createdMD, err := e.createDestinationTable(ctx, admin, createMD)
+		createdMD, deferredRead, err := e.createDestinationTable(
+			ctx, admin, createMD, initialProbeUnreadable, strictMetadataErrors)
 		if err != nil {
 			if dsDeferred && isNotFound(err) {
 				// Dataset existence was unresolved (403 on DatasetMetadata), so
@@ -508,6 +592,7 @@ func (e *signalExporter) prepareSignalDestinationWithOutcome(
 			return false, false, err
 		}
 		effectiveTableMD = createdMD
+		tableDeferred = deferredRead
 	}
 	dedupProbe, err := e.createDedupView(ctx, admin, viewQuery)
 	if err != nil {
@@ -530,6 +615,9 @@ func (e *signalExporter) prepareSignalDestinationWithOutcome(
 		if err := e.createCompanionTVFs(ctx, admin, knownViews); err != nil {
 			return false, false, err
 		}
+	}
+	if tableDeferred {
+		return false, true, nil
 	}
 	return true, false, nil
 }
@@ -717,23 +805,38 @@ func isContextError(err error) bool {
 }
 
 func (e *signalExporter) createDestinationTable(
-	ctx context.Context, admin destinationAdmin, md *bq.TableMetadata,
-) (*bq.TableMetadata, error) {
+	ctx context.Context,
+	admin destinationAdmin,
+	md *bq.TableMetadata,
+	initialProbeUnreadable bool,
+	strictMetadataErrors bool,
+) (*bq.TableMetadata, bool, error) {
 	if err := admin.CreateTable(ctx, e.table, md); err != nil {
 		if !isAlreadyExists(err) {
-			return nil, fmt.Errorf("creating destination table %s: %w", e.tableID(), err)
+			return nil, false, fmt.Errorf("creating destination table %s: %w", e.tableID(), err)
 		}
 		winner, metadataErr := admin.TableMetadata(ctx, e.table)
 		if metadataErr != nil {
-			return nil, fmt.Errorf(
+			if !isContextError(metadataErr) && initialProbeUnreadable &&
+				(!strictMetadataErrors || isPermissionDeniedRead(metadataErr)) {
+				if e.logger != nil {
+					e.logger.Warn(
+						"destination table already exists and metadata remains unreadable; deferring schema and authorization validation to the real append",
+						zap.String("destination", e.tableID()),
+						zap.Error(metadataErr),
+					)
+				}
+				return nil, true, nil
+			}
+			return nil, false, fmt.Errorf(
 				"validating concurrently created destination table %s: %w", e.tableID(), metadataErr)
 		}
 		if err := e.validateTableMetadata(winner); err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return winner, nil
+		return winner, false, nil
 	}
-	return md, nil
+	return md, false, nil
 }
 
 // viewAvailability summarizes what startup observed about a view so later
@@ -871,11 +974,12 @@ func (e *signalExporter) createDedupView(
 // every query over these views when the spans table requires a partition
 // filter. Unless auto_create.allow_unprunable_views is set, these three views
 // are therefore skipped with a warning when the spans table in effect requires
-// one: for the traces exporter the existing table, the table it created, or
-// the winner of a concurrent creation; for the logs and metrics exporters the
-// table's metadata, or traces.require_partition_filter while the table does
-// not exist yet. The other companion views are created either way, and this
-// never fails startup.
+// one or its metadata is unreadable: for the traces exporter the existing
+// table, the table it created, or the winner of a concurrent creation (and
+// skipped when post-409 metadata remains unreadable); for the logs and metrics
+// exporters the table's metadata, or traces.require_partition_filter while the
+// table does not exist yet. The other companion views are created either way,
+// and this never fails startup.
 func (e *signalExporter) createCompanionViews(
 	ctx context.Context, admin destinationAdmin, effectiveTableMD *bq.TableMetadata, known map[string]viewProbe,
 ) error {
@@ -916,12 +1020,17 @@ func (e *signalExporter) createCompanionViews(
 	views := schema.CompanionViewsMetadataForContract(contract, e.cfg.Project, e.cfg.Dataset, spansTable, logsTable, isSpans)
 	order := slices.Sorted(maps.Keys(views))
 	spansRequireFilter := false
+	spansMetaUnreadable := false
 	if isSpans {
 		order = schema.SpanCompanionViewOrder
-		spansRequireFilter = tableRequiresPartitionFilter(effectiveTableMD)
+		if effectiveTableMD == nil {
+			spansMetaUnreadable = true
+		} else {
+			spansRequireFilter = tableRequiresPartitionFilter(effectiveTableMD)
+		}
 		// ensureCompanionViews passes over an id without metadata, so the other
 		// span views are still created when the trajectory view is skipped.
-		if e.skipCrossSignalView(spansTable, schema.GenAIAgentTrajectoryViewName, spansRequireFilter) {
+		if e.skipUnprunableSpanView(spansTable, schema.GenAIAgentTrajectoryViewName, spansRequireFilter, spansMetaUnreadable) {
 			delete(views, schema.GenAIAgentTrajectoryViewName)
 		}
 	} else {
@@ -951,7 +1060,7 @@ func (e *signalExporter) createCompanionViews(
 		if err != nil {
 			return err
 		}
-		if ok && !e.skipCrossSignalView(spansTable, schema.GenAILogsViewName, spansRequireFilter) {
+		if ok && !e.skipUnprunableSpanView(spansTable, schema.GenAILogsViewName, spansRequireFilter, spansMetaUnreadable) {
 			allLogViews := schema.CompanionViewsMetadataForContract(contract, e.cfg.Project, e.cfg.Dataset, spansTable, logsTable, false)
 			if v, ok := allLogViews[schema.GenAILogsViewName]; ok {
 				logViews := map[string]*bq.TableMetadata{schema.GenAILogsViewName: v}
@@ -970,7 +1079,7 @@ func (e *signalExporter) createCompanionViews(
 		// whatever the spans table requires; only the exemplar view joins spans.
 		metricViews := schema.MetricsCompanionViewsMetadataForContract(contract, e.cfg.Project, e.cfg.Dataset, e.cfg.Metrics.Table)
 		order := []string{schema.GenAIMetricsViewName}
-		if !e.skipCrossSignalView(spansTable, schema.GenAIMetricExemplarsViewName, spansRequireFilter) {
+		if !e.skipUnprunableSpanView(spansTable, schema.GenAIMetricExemplarsViewName, spansRequireFilter, spansMetaUnreadable) {
 			metricViews[schema.GenAIMetricExemplarsViewName] = schema.MetricExemplarsCompanionViewMetadataForContract(
 				contract, e.cfg.Project, e.cfg.Dataset, spansTable)
 			order = append(order, schema.GenAIMetricExemplarsViewName)
@@ -1326,6 +1435,23 @@ func tableRequiresPartitionFilter(md *bq.TableMetadata) bool {
 		(md.TimePartitioning != nil && md.TimePartitioning.RequirePartitionFilter))
 }
 
+func (e *signalExporter) skipUnprunableSpanView(
+	spansTable, view string, spansRequireFilter, spansMetaUnreadable bool,
+) bool {
+	if e.cfg.AutoCreate.AllowUnprunableViews {
+		return false
+	}
+	if spansMetaUnreadable {
+		if e.logger != nil {
+			e.logger.Warn("span table metadata is unreadable; skipping companion view",
+				zap.String("view", e.cfg.Project+"."+e.cfg.Dataset+"."+view),
+				zap.String("requires", e.cfg.Project+"."+e.cfg.Dataset+"."+spansTable))
+		}
+		return true
+	}
+	return e.skipCrossSignalView(spansTable, view, spansRequireFilter)
+}
+
 // skipCrossSignalView reports whether a companion view that joins spansTable on
 // a window that depends on each row (a cross-signal view or
 // v_gen_ai_agent_trajectory) is skipped: when that table requires a partition
@@ -1491,6 +1617,7 @@ func (e *signalExporter) prepareQuarantineTable(ctx context.Context, admin desti
 	want := schema.QuarantineTableSchemaForContract(contract)
 
 	md, err := admin.TableMetadata(ctx, table)
+	initialProbeUnreadable := false
 	switch {
 	case err == nil:
 		if e.cfg.AutoCreate.Tables {
@@ -1514,6 +1641,7 @@ func (e *signalExporter) prepareQuarantineTable(ctx context.Context, admin desti
 		}
 		e.logger.Warn("quarantine table metadata is unreadable; attempting idempotent creation because auto_create.tables is enabled",
 			zap.String("destination", e.quarantineTableID()), zap.Error(err))
+		initialProbeUnreadable = true
 	}
 
 	createMD, err := schema.QuarantineDestinationMetadataForContract(contract, schema.DestinationOptions{
@@ -1532,6 +1660,16 @@ func (e *signalExporter) prepareQuarantineTable(ctx context.Context, admin desti
 		}
 		winner, readErr := admin.TableMetadata(ctx, table)
 		if readErr != nil {
+			if !isContextError(readErr) && initialProbeUnreadable {
+				if e.logger != nil {
+					e.logger.Warn(
+						"quarantine table already exists and metadata remains unreadable; deferring schema and authorization validation to the first quarantine append",
+						zap.String("destination", e.quarantineTableID()),
+						zap.Error(readErr),
+					)
+				}
+				return nil
+			}
 			return fmt.Errorf("validating concurrently created %s: %w", subject, readErr)
 		}
 		return e.validateSchemaLabelsAndStructureForContract(winner, want, contract, subject)
