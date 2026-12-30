@@ -40,6 +40,37 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
 )
 
+func unixNonExecutableBinarySkipReason(goos string) string {
+	if goos == "windows" {
+		return "skipping Unix non-executable mode bit check on windows: Windows does not enforce POSIX executable permission bits"
+	}
+	return ""
+}
+
+func unixSocketBinarySkipReason(goos string) string {
+	if goos == "windows" {
+		return "skipping Unix domain socket non-regular binary check on windows: Windows lacks POSIX socket mode bits tested by Unix preflight"
+	}
+	return ""
+}
+
+func TestUnixCollectorBinaryCheckSkipReasons(t *testing.T) {
+	if got := unixNonExecutableBinarySkipReason("windows"); !strings.Contains(got, "windows") || !strings.Contains(got, "executable") {
+		t.Fatalf("unixNonExecutableBinarySkipReason(windows) = %q, want non-empty platform skip reason", got)
+	}
+	if got := unixSocketBinarySkipReason("windows"); !strings.Contains(got, "windows") || !strings.Contains(got, "socket") {
+		t.Fatalf("unixSocketBinarySkipReason(windows) = %q, want non-empty platform skip reason", got)
+	}
+	for _, goos := range []string{"linux", "darwin", "freebsd"} {
+		if got := unixNonExecutableBinarySkipReason(goos); got != "" {
+			t.Errorf("unixNonExecutableBinarySkipReason(%q) = %q, want empty", goos, got)
+		}
+		if got := unixSocketBinarySkipReason(goos); got != "" {
+			t.Errorf("unixSocketBinarySkipReason(%q) = %q, want empty", goos, got)
+		}
+	}
+}
+
 func TestResolveCollectorBinaryPath(t *testing.T) {
 	pathDir := t.TempDir()
 	cwdDir := t.TempDir()
@@ -119,7 +150,10 @@ func TestResolveCollectorBinaryPath(t *testing.T) {
 	}
 
 	// (e) Non-executable file must fail closed on Unix before starting any run or admin call.
-	if runtime.GOOS != "windows" {
+	t.Run("non_executable_file_rejected", func(t *testing.T) {
+		if reason := unixNonExecutableBinarySkipReason(runtime.GOOS); reason != "" {
+			t.Skip(reason)
+		}
 		nonExecBin := filepath.Join(t.TempDir(), "non-exec-otelcol")
 		if wErr := os.WriteFile(nonExecBin, []byte("not executable"), 0o600); wErr != nil {
 			t.Fatalf("write nonExecBin: %v", wErr)
@@ -127,8 +161,13 @@ func TestResolveCollectorBinaryPath(t *testing.T) {
 		if got, execErr := resolveCollectorBinaryPath(nonExecBin); execErr == nil || !strings.Contains(execErr.Error(), "not executable") {
 			t.Fatalf("resolveCollectorBinaryPath(0o600) = (%q, %v), want 'not executable' error", got, execErr)
 		}
+	})
 
-		// (f) Non-regular file (Unix socket) must fail closed even with 0755 mode bits.
+	// (f) Non-regular file (Unix socket) must fail closed even with 0755 mode bits.
+	t.Run("unix_socket_non_regular_file_rejected", func(t *testing.T) {
+		if reason := unixSocketBinarySkipReason(runtime.GOOS); reason != "" {
+			t.Skip(reason)
+		}
 		sockDir, mkErr := os.MkdirTemp("", "bqcol-")
 		if mkErr != nil {
 			t.Fatalf("MkdirTemp: %v", mkErr)
@@ -146,7 +185,7 @@ func TestResolveCollectorBinaryPath(t *testing.T) {
 		if got, regErr := resolveCollectorBinaryPath(sockBin); regErr == nil || !strings.Contains(regErr.Error(), "not a regular file") {
 			t.Fatalf("resolveCollectorBinaryPath(socket) = (%q, %v), want 'not a regular file' error", got, regErr)
 		}
-	}
+	})
 }
 
 func TestCollectorUniqueAckedSaturationFailsClosed(t *testing.T) {
