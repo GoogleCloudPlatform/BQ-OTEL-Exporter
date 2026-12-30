@@ -207,6 +207,9 @@ func ReplayBigQuery(ctx context.Context, src BigQuerySource, sink Sink, opts Opt
 	if err := src.Validate(); err != nil {
 		return Summary{}, err
 	}
+	if err := opts.Filter.Validate(); err != nil {
+		return Summary{}, err
+	}
 	if opts.Checkpoint != nil && opts.Checkpoint.Source == "" {
 		cfg := *opts.Checkpoint
 		cfg.Source = "bigquery:" + src.ID()
