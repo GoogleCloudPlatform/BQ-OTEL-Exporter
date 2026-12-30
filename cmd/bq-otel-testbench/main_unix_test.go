@@ -124,7 +124,6 @@ func TestReadOnlyLexicalParentSkipReason(t *testing.T) {
 
 func TestCLIJSONOutAtomicOverwriteAndPermissionsUnix(t *testing.T) {
 	runSymlinkedParentDotDotCase := func(t *testing.T, readOnlyParent bool) {
-		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 
