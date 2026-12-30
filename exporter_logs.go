@@ -143,29 +143,31 @@ func (e *logsExporter) pushLogBatch(ctx context.Context, ld plog.Logs, appender 
 	// advance intra_batch_ordinal and stay out of candidates so they are never
 	// resurrected into consumererror.NewLogs retry payloads.
 	//
-	// When synthesize_insert_id is false or every retried record carries an
-	// explicit upstream insert_id, no retried record uses an ordinal hash, so
-	// both the redacted batch and peer widening are skipped.
+	// When synthesize_insert_id is false or every retried record carries a
+	// post-redaction explicit upstream insert_id, no retried record uses an
+	// ordinal hash, so peer widening is skipped.
 	var retry []int
-	switch {
-	case !e.opts.SynthesizeInsertID:
+	if !e.opts.SynthesizeInsertID {
 		retry = decision.retryableIndices
-	case transform.AllLogsHaveExplicitInsertIDWithLimits(ld, decision.retryableIndices, e.opts.InsertIDAttribute, e.opts.Limits):
-		retry = decision.retryableIndices
-	default:
-		candidates := validRecordIndices(recordIndex, decision.rowErrors)
-		if len(retryableOffloadIndices) > 0 {
-			candidates = mergeSortedIndices(candidates, retryableOffloadIndices)
-		}
+	} else {
 		ldForPeers := ld
 		if opts.Redactor != nil {
-			// Peer fingerprints must see the post-redaction content that LogRows
-			// hashed. opts.Redactor hands back the batch it redacted for the
-			// transform above: ld is not redacted again, OnRedact does not fire
-			// twice, and the unredacted retry payload is left alone.
+			// Explicit insert_id truncation and peer fingerprints must see the
+			// post-redaction content that LogRows/StreamLogRows hashed.
+			// opts.Redactor hands back the batch it redacted for the transform
+			// above: ld is not redacted again, OnRedact does not fire twice,
+			// and the unredacted retry payload is left alone.
 			ldForPeers = opts.Redactor.CloneLogs(ld)
 		}
-		retry = transform.PreserveLogOrdinalPeersForContract(ldForPeers, candidates, decision.retryableIndices, e.opts)
+		if transform.AllLogsHaveExplicitInsertIDWithLimits(ldForPeers, decision.retryableIndices, e.opts.InsertIDAttribute, e.opts.Limits) {
+			retry = decision.retryableIndices
+		} else {
+			candidates := validRecordIndices(recordIndex, decision.rowErrors)
+			if len(retryableOffloadIndices) > 0 {
+				candidates = mergeSortedIndices(candidates, retryableOffloadIndices)
+			}
+			retry = transform.PreserveLogOrdinalPeersForContract(ldForPeers, candidates, decision.retryableIndices, e.opts)
+		}
 	}
 	return consumererror.NewLogs(decision.err, transform.SelectLogsWithMaxDepth(ld, retry, e.opts.Limits.MaxNestingDepth))
 }
