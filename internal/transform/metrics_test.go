@@ -6,6 +6,7 @@ package transform
 import (
 	"context"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 )
 
@@ -779,5 +781,73 @@ func TestMetricQuarantineRowsHonorsDeadlinePassedBeforeTimerFires(t *testing.T) 
 	}
 	if raw, ok := rows[0]["raw_payload"].(string); !ok || raw == "" {
 		t.Fatalf("metric quarantine row missing inline raw_payload fallback after deadline passed: %#v", rows[0]["raw_payload"])
+	}
+}
+
+func TestResolveMetricPointFingerprintsForIndices(t *testing.T) {
+	opts := Options{Limits: DefaultLimits()}
+
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "resolve-metric-indices-svc")
+	sm := rm.ScopeMetrics().AppendEmpty()
+	addGauge := func(name string, val int64, secret string) {
+		m := sm.Metrics().AppendEmpty()
+		m.SetName(name)
+		m.SetUnit("1")
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		dp.SetIntValue(val)
+		if secret != "" {
+			dp.Attributes().PutStr("note", secret)
+		}
+	}
+	// Index layout:
+	//   0: distinct base hash (dropped — pins `if only != nil && !only[idx]`)
+	//   1: duplicate peer (dropped — must not advance surviving ordinals)
+	//   2: duplicate peer (surviving -> ordinal 0)
+	//   3: distinct surviving metric
+	//   4: duplicate peer (surviving -> ordinal 1)
+	addGauge("distinct_dropped_metric", 99, "")
+	addGauge("shared_peer_metric", 7, "token sk-live-aaaa")
+	addGauge("shared_peer_metric", 7, "token sk-live-bbbb")
+	addGauge("distinct_surviving_metric", 42, "")
+	addGauge("shared_peer_metric", 7, "token sk-live-cccc")
+
+	if got := ResolveMetricPointFingerprintsForIndices(md, nil, opts); got != nil {
+		t.Fatalf("ResolveMetricPointFingerprintsForIndices(nil) = %v, want nil", got)
+	}
+	if got := ResolveMetricPointFingerprintsForIndices(md, []int{}, opts); got != nil {
+		t.Fatalf("ResolveMetricPointFingerprintsForIndices(empty) = %v, want nil", got)
+	}
+
+	red, err := redact.New(redact.Config{
+		BlockedValuePatterns: []string{`sk-live-[0-9a-z]+`},
+	})
+	if err != nil {
+		t.Fatalf("redact.New: %v", err)
+	}
+	redOpts := opts
+	redOpts.Redactor = red
+
+	surviving := []int{2, 3, 4}
+	unordered := []int{4, 2, 3, 4}
+	got := ResolveMetricPointFingerprintsForIndices(md, unordered, redOpts)
+	want := ResolveMetricPointFingerprints(SelectMetrics(md, surviving), redOpts)
+	if len(got) != len(surviving) {
+		t.Fatalf("len(ResolveMetricPointFingerprintsForIndices) = %d, want %d (got=%v)", len(got), len(surviving), got)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ResolveMetricPointFingerprintsForIndices = %v, want %v", got, want)
+	}
+	if got[0] == "" || got[1] == "" || got[2] == "" {
+		t.Fatalf("expected non-empty fingerprints, got %v", got)
+	}
+	if got[0] == got[2] {
+		t.Fatalf("surviving duplicate peers collided on fingerprint %q", got[0])
+	}
+	// Confirm caller-owned md was not mutated by redaction.
+	if v, ok := sm.Metrics().At(2).Gauge().DataPoints().At(0).Attributes().Get("note"); !ok || v.Str() != "token sk-live-bbbb" {
+		t.Fatalf("caller metric attribute mutated by ResolveMetricPointFingerprintsForIndices: %v (%v)", v, ok)
 	}
 }

@@ -952,3 +952,75 @@ func TestResolveMetricPointFingerprintsDepthGuard(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveLogInsertIDsForIndices(t *testing.T) {
+	opts := testOpts()
+	opts.SynthesizeInsertID = true
+
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", "resolve-indices-svc")
+	sl := rl.ScopeLogs().AppendEmpty()
+	addLog := func(body, explicitID, secret string) {
+		lr := sl.LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		lr.Body().SetStr(body)
+		if explicitID != "" {
+			lr.Attributes().PutStr("logging.googleapis.com/insertId", explicitID)
+		}
+		if secret != "" {
+			lr.Attributes().PutStr("note", secret)
+		}
+	}
+	// Index layout:
+	//   0: distinct base hash (dropped — pins `if only != nil && !only[idx]`)
+	//   1: duplicate peer (dropped — must not advance surviving ordinals)
+	//   2: duplicate peer (surviving -> ordinal 0)
+	//   3: explicit upstream insert_id (surviving -> "upstream-id-3")
+	//   4: duplicate peer (surviving -> ordinal 1)
+	addLog("distinct-dropped-body", "", "")
+	addLog("shared-peer-body", "", "token sk-live-aaaa")
+	addLog("shared-peer-body", "", "token sk-live-bbbb")
+	addLog("explicit-body", "upstream-id-3", "")
+	addLog("shared-peer-body", "", "token sk-live-cccc")
+
+	if got := ResolveLogInsertIDsForIndices(ld, nil, opts); got != nil {
+		t.Fatalf("ResolveLogInsertIDsForIndices(nil) = %v, want nil", got)
+	}
+	if got := ResolveLogInsertIDsForIndices(ld, []int{}, opts); got != nil {
+		t.Fatalf("ResolveLogInsertIDsForIndices(empty) = %v, want nil", got)
+	}
+
+	// Out-of-order and duplicate surviving indices must return flattened batch order
+	// with ordinals computed solely across the surviving subset.
+	surviving := []int{2, 3, 4}
+	unordered := []int{4, 2, 3, 2}
+
+	red, err := redact.New(redact.Config{
+		BlockedValuePatterns: []string{`sk-live-[0-9a-z]+`},
+	})
+	if err != nil {
+		t.Fatalf("redact.New: %v", err)
+	}
+	redOpts := opts
+	redOpts.Redactor = red
+
+	got := ResolveLogInsertIDsForIndices(ld, unordered, redOpts)
+	want := ResolveLogInsertIDs(SelectLogs(ld, surviving), redOpts)
+	if len(got) != len(surviving) {
+		t.Fatalf("len(ResolveLogInsertIDsForIndices) = %d, want %d (got=%v)", len(got), len(surviving), got)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ResolveLogInsertIDsForIndices = %v, want %v", got, want)
+	}
+	if got[1] != "upstream-id-3" {
+		t.Fatalf("surviving explicit record insert_id = %q, want %q", got[1], "upstream-id-3")
+	}
+	if got[0] == "" || got[2] == "" || got[0] == got[2] {
+		t.Fatalf("surviving duplicate peers must receive distinct ordinal-0/1 IDs, got %q and %q", got[0], got[2])
+	}
+	// Confirm caller-owned ld was not mutated by redaction.
+	if v, ok := sl.LogRecords().At(2).Attributes().Get("note"); !ok || v.Str() != "token sk-live-bbbb" {
+		t.Fatalf("caller log attribute mutated by ResolveLogInsertIDsForIndices: %v (%v)", v, ok)
+	}
+}
