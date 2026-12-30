@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -339,6 +341,90 @@ func TestDrainCollectorPipelinePreservesParentContextOnDeadlineRace(t *testing.T
 		if sample.Telemetry.AcknowledgedRows != 4 || sample.Sent != 4 || !sample.HasSentMetric || sample.QueueSize != 6 {
 			t.Fatalf(
 				"drain(parent canceled after incomplete scrape) sample = {Acked:%d Sent:%d HasSent:%v Queue:%d}, want {Acked:4 Sent:4 HasSent:true Queue:6}",
+				sample.Telemetry.AcknowledgedRows, sample.Sent, sample.HasSentMetric, sample.QueueSize,
+			)
+		}
+	})
+
+	t.Run("parent_canceled_while_waiting_between_scrapes_preserves_last_sample", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		const (
+			drainTimeout   = 5 * time.Second
+			partialMetrics = "" +
+				"otelcol_exporter_bigquery_acknowledged_rows_total{signal=\"logs\",exporter=\"bigquery\"} 5\n" +
+				"otelcol_exporter_sent_log_records_total{exporter=\"bigquery\"} 5\n" +
+				"otelcol_exporter_queue_size{exporter=\"bigquery\"} 6\n"
+		)
+		baseline := collectorMetricsSample{
+			Telemetry:     TelemetrySnapshot{AcknowledgedRows: 1},
+			Sent:          1,
+			HasSentMetric: true,
+		}
+		var scrapes atomic.Int32
+		client := &http.Client{
+			Transport: testbenchRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if err := req.Context().Err(); err != nil {
+					return nil, err
+				}
+				scrapes.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(partialMetrics)),
+				}, nil
+			}),
+		}
+
+		scrape1Accounted := make(chan struct{})
+		var signalOnce sync.Once
+		uniqueAckedFn := func() int64 {
+			signalOnce.Do(func() { close(scrape1Accounted) })
+			return 4
+		}
+
+		var cancelWg sync.WaitGroup
+		cancelWg.Add(1)
+		go func() {
+			defer cancelWg.Done()
+			select {
+			case <-scrape1Accounted:
+			case <-ctx.Done():
+				return
+			}
+			// Wait past the post-scrape ctx.Err() check so drain is parked in the
+			// 50ms inter-scrape select, well before the next ticker fire.
+			timer := time.NewTimer(10 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+
+		doneCh := make(chan struct{})
+		var waitErr error
+		var diag diagredact.DiagSource
+
+		sample, _, err := drainCollectorPipelineWithOptions(
+			ctx, client, "127.0.0.1:8888",
+			"logs", "bigquery", baseline, 10, drainTimeout,
+			doneCh, &waitErr, diag, 0, uniqueAckedFn, collectorBatchWaitConfig{}, collectorDrainOptions{},
+		)
+		cancel()
+		cancelWg.Wait()
+
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("drain(parent canceled between scrapes) = %v, want errors.Is(err, context.Canceled)", err)
+		}
+		if scrapes.Load() < 1 {
+			t.Fatalf("scrape count = %d, want >= 1 before inter-scrape cancel", scrapes.Load())
+		}
+		if sample.Telemetry.AcknowledgedRows != 5 || sample.Sent != 5 || !sample.HasSentMetric || sample.QueueSize != 6 {
+			t.Fatalf(
+				"drain(parent canceled between scrapes) sample = {Acked:%d Sent:%d HasSent:%v Queue:%d}, want {Acked:5 Sent:5 HasSent:true Queue:6}",
 				sample.Telemetry.AcknowledgedRows, sample.Sent, sample.HasSentMetric, sample.QueueSize,
 			)
 		}
