@@ -6712,9 +6712,11 @@ func collectDirectColonJSONContainerInnerSpans(line string, lineOffset, start, e
 	}
 	switch line[start] {
 	case '[':
-		// Redact top-level raw string elements (and nested string arrays such as
-		// `[["my_api_key"]]`) directly under X-Api-Key:, while leaving object/
-		// number/bool/null elements untouched for normal scanning.
+		// Redact top-level raw string elements, nested string arrays (such as
+		// `[["my_api_key"]]`), and wrapper-key string fields ("value"/"val"/
+		// "key"/"raw") on nested objects directly under X-Api-Key:, while
+		// leaving benign diagnostic object fields and number/bool/null
+		// elements untouched for normal scanning.
 		p := start + 1
 		for p < end-1 {
 			for p < end-1 && (line[p] == ' ' || line[p] == '\t' || line[p] == ',') {
@@ -6743,6 +6745,7 @@ func collectDirectColonJSONContainerInnerSpans(line string, lineOffset, start, e
 				if !ok || subEnd <= p {
 					return out
 				}
+				out = append(out, collectDirectColonJSONContainerInnerSpans(line, lineOffset, p, subEnd, depth+1, enclosingMasks)...)
 				p = subEnd
 			default:
 				for p < end-1 && line[p] != ',' {
