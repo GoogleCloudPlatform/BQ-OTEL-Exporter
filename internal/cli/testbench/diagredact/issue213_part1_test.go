@@ -6,6 +6,7 @@ package diagredact
 import (
 	"math"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,155 @@ import (
 
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 )
+
+type pairedScalingMeasurement struct {
+	itSmall     int
+	itLarge     int
+	medSmallNS  float64
+	medLargeNS  float64
+	medRatio    float64
+	roundRatios []float64
+}
+
+func assertPairedLinearScaling(
+	t *testing.T,
+	label string,
+	nSmall, nLarge int,
+	runSmall, runLarge func() int,
+	maxPerUnitRatio float64,
+) pairedScalingMeasurement {
+	t.Helper()
+	if nSmall <= 0 || nLarge <= nSmall {
+		t.Fatalf("%s: invalid scaling sizes nSmall=%d nLarge=%d", label, nSmall, nLarge)
+	}
+
+	// Warmup before calibration so caches and lazy tables are initialized.
+	acc := runSmall() + runLarge()
+
+	measure := func(fn func() int, iters int) time.Duration {
+		runtime.GC()
+		start := time.Now()
+		for range iters {
+			acc += fn()
+		}
+		return time.Since(start)
+	}
+
+	// Double iterations until two consecutive samples both reach targetWindow
+	// so coarse clocks (e.g., 15.625ms Windows InterruptTime ticks) span
+	// multiple full ticks and a single stall or tick boundary cannot stop
+	// calibration early.
+	calibrate := func(fn func() int, target time.Duration, maxI int) int {
+		iters := 1
+		for iters < maxI {
+			d1 := measure(fn, iters)
+			d2 := measure(fn, iters)
+			if min(d1, d2) >= target {
+				return iters
+			}
+			iters = min(iters*2, maxI)
+		}
+		return maxI
+	}
+
+	targetWindow := 8 * time.Millisecond
+	minReliableSample := time.Millisecond
+	maxSmallIters := 4096
+	maxLargeIters := 256
+	if runtime.GOOS == "windows" {
+		// Go on Windows reads 15.625ms _INTERRUPT_TIME ticks when high-res
+		// timers are inactive; target >= 5 ticks so quantized ratios remain
+		// stable and never collapse to 0ns.
+		targetWindow = 80 * time.Millisecond
+		minReliableSample = 20 * time.Millisecond
+		maxSmallIters = 16384
+		maxLargeIters = 1024
+	} else if raceDetectorEnabled {
+		targetWindow = 6 * time.Millisecond
+		maxSmallIters = 512
+		maxLargeIters = 64
+	}
+
+	itLarge := calibrate(runLarge, targetWindow, maxLargeIters)
+	itSmall := calibrate(runSmall, targetWindow, max(maxSmallIters, itLarge*max(1, nLarge/nSmall)))
+
+	const rounds = 5
+	smallSamples := make([]time.Duration, 0, rounds)
+	largeSamples := make([]time.Duration, 0, rounds)
+	bestSmall := time.Duration(math.MaxInt64)
+	bestLarge := time.Duration(math.MaxInt64)
+	for r := range rounds {
+		var dSmall, dLarge time.Duration
+		if r%2 == 0 {
+			dSmall = measure(runSmall, itSmall)
+			dLarge = measure(runLarge, itLarge)
+		} else {
+			dLarge = measure(runLarge, itLarge)
+			dSmall = measure(runSmall, itSmall)
+		}
+		if dSmall < bestSmall {
+			bestSmall = dSmall
+		}
+		if dLarge < bestLarge {
+			bestLarge = dLarge
+		}
+		smallSamples = append(smallSamples, dSmall)
+		largeSamples = append(largeSamples, dLarge)
+	}
+	if acc == -0x7fffffff {
+		t.Fatalf("%s: unexpected accumulator sentinel", label)
+	}
+	if bestSmall < minReliableSample || bestLarge < minReliableSample {
+		t.Skipf(
+			"%s timing sample below reliable clock resolution (bestSmall=%v, bestLarge=%v, min=%v, smallIters=%d, largeIters=%d)",
+			label, bestSmall, bestLarge, minReliableSample, itSmall, itLarge,
+		)
+	}
+
+	smallNS := make([]float64, 0, rounds)
+	largeNS := make([]float64, 0, rounds)
+	roundRatios := make([]float64, 0, rounds)
+	for i := range rounds {
+		nsSmall := float64(smallSamples[i].Nanoseconds()) / float64(itSmall)
+		nsLarge := float64(largeSamples[i].Nanoseconds()) / float64(itLarge)
+		smallNS = append(smallNS, nsSmall)
+		largeNS = append(largeNS, nsLarge)
+		perUnitSmall := nsSmall / float64(nSmall)
+		perUnitLarge := nsLarge / float64(nLarge)
+		roundRatios = append(roundRatios, perUnitLarge/perUnitSmall)
+	}
+
+	sortedRatios := slices.Clone(roundRatios)
+	slices.Sort(sortedRatios)
+	sortedSmall := slices.Clone(smallNS)
+	slices.Sort(sortedSmall)
+	sortedLarge := slices.Clone(largeNS)
+	slices.Sort(sortedLarge)
+
+	medSmallNS := sortedSmall[len(sortedSmall)/2]
+	medLargeNS := sortedLarge[len(sortedLarge)/2]
+	medRatio := sortedRatios[len(sortedRatios)/2]
+
+	t.Logf("%s paired scaling (%d -> %d, %d rounds, iters=%d/%d): med ns/op=(%.0f -> %.0f), med ns/unit=(%.1f -> %.1f), med_ratio=%.2fx, round_ratios=%.2f",
+		label, nSmall, nLarge, rounds, itSmall, itLarge,
+		medSmallNS, medLargeNS, medSmallNS/float64(nSmall), medLargeNS/float64(nLarge),
+		medRatio, roundRatios)
+	if !(medRatio <= maxPerUnitRatio) {
+		t.Fatalf("%s super-linear scaling (%d -> %d): med_ratio=%.2fx, want <= %.1fx (med ns/op=%.0f -> %.0f, med ns/unit=%.1f -> %.1f, iters=%d/%d, round_ratios=%.2f)",
+			label, nSmall, nLarge, medRatio, maxPerUnitRatio,
+			medSmallNS, medLargeNS, medSmallNS/float64(nSmall), medLargeNS/float64(nLarge),
+			itSmall, itLarge, roundRatios)
+	}
+
+	return pairedScalingMeasurement{
+		itSmall:     itSmall,
+		itLarge:     itLarge,
+		medSmallNS:  medSmallNS,
+		medLargeNS:  medLargeNS,
+		medRatio:    medRatio,
+		roundRatios: roundRatios,
+	}
+}
 
 func TestCollectorIssue213FollowUpsPart1(t *testing.T) {
 	assertExactParity := func(t *testing.T, name, input, want string) {
@@ -181,68 +331,68 @@ func TestCollectorIssue213FollowUpsPart1(t *testing.T) {
 			t.Fatalf("large auth array sanitization mismatch (len=%d)", len(gotLarge))
 		}
 
-		// Interleaved trials for direct scanAuthArrayNonBearerSpansInSlice and end-to-end sanitize.
-		trials := 5
-		if raceDetectorEnabled {
-			trials = 2
-		}
-		bestSmall := time.Duration(1<<62 - 1)
-		bestLarge := time.Duration(1<<62 - 1)
-		for range trials {
-			t0 := time.Now()
-			_ = collectDirectAuthArrayNonBearerSpans(smallLine)
-			if d := time.Since(t0); d < bestSmall {
-				bestSmall = d
-			}
-			t1 := time.Now()
-			_ = collectDirectAuthArrayNonBearerSpans(largeLine)
-			if d := time.Since(t1); d < bestLarge {
-				bestLarge = d
-			}
-		}
-		nsSmall := float64(bestSmall.Nanoseconds()) / float64(nSmall)
-		nsLarge := float64(bestLarge.Nanoseconds()) / float64(nLarge)
-		ratio := nsLarge / max(1.0, nsSmall)
-		t.Logf("collectDirectAuthArrayNonBearerSpans one-line scaling: %d=%v (%.0f ns/elem) %d=%v (%.0f ns/elem, ratio=%.2fx)",
-			nSmall, bestSmall, nsSmall, nLarge, bestLarge, nsLarge, ratio)
-		if bestLarge > 15*time.Millisecond && ratio > 3.5 {
-			t.Fatalf("one-line auth array scan super-linear: %d=%v (%.0f ns/elem) %d=%v (%.0f ns/elem, ratio=%.2fx > 3.50x)",
-				nSmall, bestSmall, nsSmall, nLarge, bestLarge, nsLarge, ratio)
-		}
-		if bestLarge > 2*time.Second {
-			t.Fatalf("one-line auth array scan too slow: %d=%v", nLarge, bestLarge)
+		// Paired interleaved rounds with calibrated windows for direct
+		// collectDirectAuthArrayNonBearerSpans (8x input: O(N) ~1.0x/elem,
+		// O(N^2) ~8.0x/elem).
+		oneLineRes := assertPairedLinearScaling(
+			t,
+			"collectDirectAuthArrayNonBearerSpans one-line",
+			nSmall,
+			nLarge,
+			func() int {
+				sp := collectDirectAuthArrayNonBearerSpans(smallLine)
+				if len(sp) != 1 {
+					t.Fatalf("smallLine spans = %d, want 1", len(sp))
+				}
+				return len(sp)
+			},
+			func() int {
+				sp := collectDirectAuthArrayNonBearerSpans(largeLine)
+				if len(sp) != 1 {
+					t.Fatalf("largeLine spans = %d, want 1", len(sp))
+				}
+				return len(sp)
+			},
+			4.0,
+		)
+		if time.Duration(oneLineRes.medLargeNS) > 2*time.Second {
+			t.Fatalf("one-line auth array scan too slow: %d=%v", nLarge, time.Duration(oneLineRes.medLargeNS))
 		}
 
-		// Also verify repeated authorization=["Basic dTpwdw=="] fields on one line scale linearly.
-		repSmall := strings.Repeat(`authorization=["Basic dTpwdw=="] `, 500) + "\n"
-		repLarge := strings.Repeat(`authorization=["Basic dTpwdw=="] `, 4000) + "\n"
-		_ = collectDirectAuthArrayNonBearerSpans(repSmall)
-		_ = collectDirectAuthArrayNonBearerSpans(repLarge)
-		bestRepSmall := time.Duration(1<<62 - 1)
-		bestRepLarge := time.Duration(1<<62 - 1)
-		for range trials {
-			t0 := time.Now()
-			spS := collectDirectAuthArrayNonBearerSpans(repSmall)
-			if len(spS) != 500 {
-				t.Fatalf("repSmall spans = %d, want 500", len(spS))
-			}
-			if d := time.Since(t0); d < bestRepSmall {
-				bestRepSmall = d
-			}
-			t1 := time.Now()
-			spL := collectDirectAuthArrayNonBearerSpans(repLarge)
-			if len(spL) != 4000 {
-				t.Fatalf("repLarge spans = %d, want 4000", len(spL))
-			}
-			if d := time.Since(t1); d < bestRepLarge {
-				bestRepLarge = d
-			}
-		}
-		repRatio := (float64(bestRepLarge.Nanoseconds()) / 4000.0) / max(1.0, float64(bestRepSmall.Nanoseconds())/500.0)
-		t.Logf("repeated auth-array fields scaling: 500=%v 4000=%v (per-field ratio=%.2fx)", bestRepSmall, bestRepLarge, repRatio)
-		if bestRepLarge > 15*time.Millisecond && repRatio > 3.5 {
-			t.Fatalf("repeated auth-array fields super-linear: 500=%v 4000=%v (ratio=%.2fx > 3.50x)", bestRepSmall, bestRepLarge, repRatio)
-		}
+		// Also verify repeated authorization=["Basic dTpwdw=="] fields on one
+		// line scale linearly (16x input: O(N) ~1.0x/field vs O(N^2) ~16.0x/field).
+		// Include realistic surrounding log bytes per field so O(N^2) byte-prefix
+		// rescans dominate even under -race where bytealg scans are uninstrumented.
+		const (
+			repSmallN = 500
+			repLargeN = 8000
+			repEntry  = `authorization=["Basic dTpwdw=="] ` +
+				`msg=request_forwarded_without_retry_payload_padding_` +
+				`0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef `
+		)
+		repSmall := strings.Repeat(repEntry, repSmallN) + "\n"
+		repLarge := strings.Repeat(repEntry, repLargeN) + "\n"
+		assertPairedLinearScaling(
+			t,
+			"repeated auth-array fields",
+			repSmallN,
+			repLargeN,
+			func() int {
+				sp := collectDirectAuthArrayNonBearerSpans(repSmall)
+				if len(sp) != repSmallN {
+					t.Fatalf("repSmall spans = %d, want %d", len(sp), repSmallN)
+				}
+				return len(sp)
+			},
+			func() int {
+				sp := collectDirectAuthArrayNonBearerSpans(repLarge)
+				if len(sp) != repLargeN {
+					t.Fatalf("repLarge spans = %d, want %d", len(sp), repLargeN)
+				}
+				return len(sp)
+			},
+			4.0,
+		)
 	})
 
 	t.Run("item6_pin_unpinned_errno_allowlist_and_semicolon_break", func(t *testing.T) {
@@ -3571,38 +3721,36 @@ func TestCollectorIssue213FollowUpsPart1(t *testing.T) {
 		})
 
 		t.Run("smaller6_auth_status_401_403_scan_linear_time", func(t *testing.T) {
+			const (
+				nSmall = 500
+				nLarge = 16000
+			)
 			for _, tok := range []string{"port:401 ", "port:403 "} {
-				small := strings.Repeat(tok, 500) + `uri="/v1/traces/0123456789abcdef0123456789abcdef"`
-				large := strings.Repeat(tok, 2000) + `uri="/v1/traces/0123456789abcdef0123456789abcdef"`
+				small := strings.Repeat(tok, nSmall) + `uri="/v1/traces/0123456789abcdef0123456789abcdef"`
+				large := strings.Repeat(tok, nLarge) + `uri="/v1/traces/0123456789abcdef0123456789abcdef"`
 				if hasLineAuthHTTPStatus401Or403(small) || hasLineAuthHTTPStatus401Or403(large) {
 					t.Fatalf("unexpected auth status match for %q", tok)
 				}
-				const (
-					iters  = 200
-					trials = 3
+				// 32x input: O(N) scales ~1.0x/token vs O(N^2) ~32.0x/token.
+				assertPairedLinearScaling(
+					t,
+					"hasLineAuthHTTPStatus401Or403("+strings.TrimSpace(tok)+")",
+					nSmall,
+					nLarge,
+					func() int {
+						if hasLineAuthHTTPStatus401Or403(small) {
+							t.Fatalf("unexpected auth status match for %q", tok)
+						}
+						return 1
+					},
+					func() int {
+						if hasLineAuthHTTPStatus401Or403(large) {
+							t.Fatalf("unexpected auth status match for %q", tok)
+						}
+						return 1
+					},
+					4.0,
 				)
-				measureMin := func(s string) time.Duration {
-					best := time.Duration(1<<63 - 1)
-					for range trials {
-						start := time.Now()
-						for range iters {
-							if hasLineAuthHTTPStatus401Or403(s) {
-								t.Fatalf("unexpected auth status match for %q", tok)
-							}
-						}
-						if d := time.Since(start); d < best {
-							best = d
-						}
-					}
-					return best
-				}
-				dSmall := measureMin(small)
-				dLarge := measureMin(large)
-				t.Logf("hasLineAuthHTTPStatus401Or403(%q): n=500=%v n=2000=%v (ratio=%.2fx)", tok, dSmall/iters, dLarge/iters, float64(dLarge)/float64(max(dSmall, time.Nanosecond)))
-				// 4x input must remain well below quadratic (16x) even under -race.
-				if dLarge > max(dSmall*10, 50*time.Millisecond) {
-					t.Fatalf("hasLineAuthHTTPStatus401Or403(%q) exceeded linear bound: n=500=%v n=2000=%v", tok, dSmall, dLarge)
-				}
 				sanSmall := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(small+"\n", nil, nil), "\r\n")
 				sanLarge := strings.TrimRight(sanitizeCollectorDiagnosticsWithExporterID(large+"\n", nil, nil), "\r\n")
 				if sanSmall != small || sanLarge != large {
