@@ -643,6 +643,7 @@ func TestCLICheckpointResumeMode0200Output(t *testing.T) {
 		if err := os.Chmod(outPath, 0o200); err != nil {
 			t.Fatal(err)
 		}
+		requireMode0200Unreadable(t, outPath)
 		if err := os.WriteFile(inPath, []byte(rec0+rec1), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -699,6 +700,7 @@ func TestCLICheckpointResumeMode0200Output(t *testing.T) {
 		if err := os.Chmod(outPath, 0o200); err != nil {
 			t.Fatal(err)
 		}
+		requireMode0200Unreadable(t, outPath)
 
 		if err := os.WriteFile(inPath, []byte(rec0+rec1), 0o600); err != nil {
 			t.Fatal(err)
