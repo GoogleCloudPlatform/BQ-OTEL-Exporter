@@ -108,7 +108,7 @@ docs/
   benchmarks/                 recorded performance envelopes
   provenance.md               maintainer authorship and licensing declarations
   otel-registry-entry.yaml    OpenTelemetry ecosystem registry entry
-  upstream/                   staged thin-wrapper PRs and testbed files for contrib
+  upstream/                   staged thin-wrapper PRs (contrib-pr-staging.md) and testbed files for contrib
 
 # Repo-only: not part of the component
 cmd/
@@ -134,7 +134,7 @@ scripts/
   run_collector_soak.sh       Collector soak benchmark runner (bqfake or live BigQuery)
   verify_contrib_gates.sh     staged opentelemetry-collector-contrib CI/donation gate runner
   release/                    release workflow scripts (preflight, container, exit-gate, promote)
-.github/                      CI, release, soak, bench/fuzz, and contrib workflows, plus templates
+.github/                      CI, release, soak, bench/fuzz, contrib, live-integration, and testbench-parity workflows, plus templates
 ```
 
 Boundary and module conventions:
@@ -154,9 +154,10 @@ Boundary and module conventions:
   `docs/upstream/`, and `covercheck`). In `docs/`, component reference pages
   (configuration inventory, schema rationale, migration, cost estimation,
   agent frameworks, and troubleshooting; three of which the staged contrib
-  README links) are separate from repository-only pages (ADRs, architecture,
-  benchmarks, CI setup, deployment models, operator guides, quickstart,
-  provenance, registry metadata, and upstream donation staging).
+  README in `docs/upstream/contrib-pr-staging.md` links) are separate from
+  repository-only pages (ADRs, architecture, benchmarks, CI setup, deployment
+  models, operator guides, quickstart, provenance, registry metadata, and
+  upstream donation staging).
 - **Single Go module.** The repository remains one Go module (`go.mod` at the
   root alongside repo-only build, release, and governance files such as
   `Makefile`, `.goreleaser.yaml`, `Dockerfile.goreleaser`, `CODEOWNERS`,
@@ -209,10 +210,13 @@ covers less than 80% of its statements; see
 The `build` check that pull requests need passes only when `build (checks)`
 and every test job succeed.
 
-No CI job runs the live-BigQuery integration tests, because they need real
-credentials and create billable resources. If a change touches the write path or
-the auto-create logic, run `make integration-test` against a scratch project and
-say so in the pull request.
+No pull request CI job runs the live-BigQuery integration tests, because they
+need real credentials and create billable resources
+(`.github/workflows/live-integration.yml` runs them only on its daily schedule
+and manual `workflow_dispatch` when the repository's GCP/BigQuery variables are
+configured). If a change touches the write path or the auto-create logic, run
+`make integration-test` against a scratch project and say so in the pull
+request.
 
 `make mdatagen` builds the `mdatagen` release that matches the Collector version
 pinned in the Makefile, validates `metadata.yaml` against its schema, and copies
