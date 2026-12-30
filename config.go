@@ -114,8 +114,10 @@ type Config struct {
 	Dataset string `mapstructure:"dataset"`
 	// Location is the dataset location. Required when creating a dataset;
 	// for the static dataset it also serves as the DDL job location fallback
-	// when dataset and table metadata are unreadable (never applied to
-	// dynamically routed foreign datasets).
+	// when dataset metadata is unreadable and neither table creation nor
+	// table metadata yields a location (never applied to dynamically routed
+	// foreign datasets, except when auto_create.dataset loses a creation race
+	// and dataset metadata remains unreadable).
 	Location string `mapstructure:"location"`
 	// KMSKeyName is the default Cloud KMS key resource name
 	// (projects/{p}/locations/{l}/keyRings/{r}/cryptoKeys/{k}) applied to

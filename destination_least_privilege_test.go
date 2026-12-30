@@ -4,6 +4,7 @@
 package bigqueryexporter
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1226,6 +1227,706 @@ func TestDestinationLeastPrivilegeSignalTable409UnreadableMetadata(t *testing.T)
 					t.Fatalf("attempt 2 rowCount = %d, want 1", gotRows)
 				}
 			})
+		}
+	})
+}
+
+func TestDestinationFirstBootRegionalLocationAndRoutingCache(t *testing.T) {
+	regionalJobHandler := func(
+		project, wantLoc string,
+		mu *sync.Mutex,
+		jobLocations *[]string,
+	) func(req *stdhttp.Request) (*stdhttp.Response, error) {
+		return func(req *stdhttp.Request) (*stdhttp.Response, error) {
+			loc, err := decodeJobLocation(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			*jobLocations = append(*jobLocations, loc)
+			mu.Unlock()
+			if loc != wantLoc {
+				return jsonResponse(
+					stdhttp.StatusNotFound,
+					fmt.Sprintf(
+						`{"error":{"code":404,"message":"Not found: Dataset %s was not found in location %s","errors":[{"reason":"notFound","domain":"global","message":"Not found"}]}}`,
+						project, loc,
+					),
+				), nil
+			}
+			return doneJobResponse(project, loc), nil
+		}
+	}
+
+	t.Run("routed foreign regional tenant first boot discovers location from CreateTable without poisoning destNegCache", func(t *testing.T) {
+		var mu sync.Mutex
+		var datasetGets, tableGets int
+		var jobLocations []string
+
+		origHTTP := newBigQueryHTTPClient
+		t.Cleanup(func() { newBigQueryHTTPClient = origHTTP })
+		handleJob := regionalJobHandler("tenant-a-proj", "europe-west1", &mu, &jobLocations)
+
+		newBigQueryHTTPClient = func(context.Context, ...option.ClientOption) (*stdhttp.Client, *stdhttp.Transport, error) {
+			client := &stdhttp.Client{
+				Transport: roundTripFunc(func(req *stdhttp.Request) (*stdhttp.Response, error) {
+					switch {
+					case req.Method == stdhttp.MethodGet && strings.HasSuffix(req.URL.Path, "/projects/tenant-a-proj/datasets/otel_a"):
+						mu.Lock()
+						datasetGets++
+						mu.Unlock()
+						return accessDeniedJSONResponse(), nil
+					case req.Method == stdhttp.MethodGet && strings.HasSuffix(req.URL.Path, "/projects/tenant-a-proj/datasets/otel_a/tables/spans_a"):
+						mu.Lock()
+						tableGets++
+						mu.Unlock()
+						return notFoundJSONResponse(), nil
+					case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/projects/tenant-a-proj/datasets/otel_a/tables"):
+						return jsonResponse(
+							stdhttp.StatusOK,
+							`{"tableReference":{"projectId":"tenant-a-proj","datasetId":"otel_a","tableId":"spans_a"},"location":"europe-west1"}`,
+						), nil
+					case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/projects/tenant-a-proj/jobs"):
+						return handleJob(req)
+					case req.Method == stdhttp.MethodGet && strings.Contains(req.URL.Path, "/projects/tenant-a-proj/jobs/"):
+						return doneJobResponse("tenant-a-proj", req.URL.Query().Get("location")), nil
+					default:
+						return nil, fmt.Errorf("unexpected HTTP request %s %s", req.Method, req.URL.Path)
+					}
+				}),
+			}
+			return client, &stdhttp.Transport{}, nil
+		}
+
+		cfg := routingTestConfig(false, true)
+		cfg.Location = "US"
+		cfg.Credentials.JSON = testAuthorizedUserCredentialsJSON()
+		cfg.AutoCreate.Dataset = false
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.SearchIndexes = true
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("cfg.Validate(): %v", err)
+		}
+
+		exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		if err != nil {
+			t.Fatalf("newTracesExporter(): %v", err)
+		}
+		enc, err := protoenc.New(exp.schema)
+		if err != nil {
+			t.Fatalf("protoenc.New(): %v", err)
+		}
+		exp.enc = enc
+		fr := newFakeSignalRouter()
+		exp.router = fr
+		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
+
+		destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+		if err := exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1)); err != nil {
+			t.Fatalf("pushTraceData() error = %v, want nil", err)
+		}
+
+		exp.destReadyMu.Lock()
+		ready := exp.destReady[destA]
+		_, negCached := exp.destNegCache[destA]
+		exp.destReadyMu.Unlock()
+		if !ready {
+			t.Fatal("expected destReady[destA] = true after first-boot regional prepare")
+		}
+		if negCached {
+			t.Fatal("destNegCache[destA] must not be populated")
+		}
+		if got := fr.rowCount(destA); got != 1 {
+			t.Fatalf("rowCount(destA) = %d, want 1", got)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if datasetGets != 1 {
+			t.Errorf("dataset GET count = %d, want 1", datasetGets)
+		}
+		if tableGets != 1 {
+			t.Errorf("table GET count = %d, want 1 (CreateTable response already supplied location)", tableGets)
+		}
+		if !slices.Equal(jobLocations, []string{"europe-west1"}) {
+			t.Errorf("jobs.insert locations = %v, want [europe-west1]", jobLocations)
+		}
+	})
+
+	t.Run("static start empty Location with 403 dataset GET discovers CreateTable location for search index", func(t *testing.T) {
+		var mu sync.Mutex
+		var datasetGets, tableGets int
+		var jobLocations []string
+
+		origHTTP := newBigQueryHTTPClient
+		origWriter := newManagedWriterClient
+		t.Cleanup(func() {
+			newBigQueryHTTPClient = origHTTP
+			newManagedWriterClient = origWriter
+		})
+		handleJob := regionalJobHandler("my-project", "europe-west1", &mu, &jobLocations)
+
+		newBigQueryHTTPClient = func(context.Context, ...option.ClientOption) (*stdhttp.Client, *stdhttp.Transport, error) {
+			client := &stdhttp.Client{
+				Transport: roundTripFunc(func(req *stdhttp.Request) (*stdhttp.Response, error) {
+					switch {
+					case req.Method == stdhttp.MethodGet && strings.HasSuffix(req.URL.Path, "/projects/my-project/datasets/otel"):
+						mu.Lock()
+						datasetGets++
+						mu.Unlock()
+						return accessDeniedJSONResponse(), nil
+					case req.Method == stdhttp.MethodGet && strings.HasSuffix(req.URL.Path, "/projects/my-project/datasets/otel/tables/otel_spans"):
+						mu.Lock()
+						tableGets++
+						mu.Unlock()
+						return notFoundJSONResponse(), nil
+					case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/projects/my-project/datasets/otel/tables"):
+						return jsonResponse(
+							stdhttp.StatusOK,
+							`{"tableReference":{"projectId":"my-project","datasetId":"otel","tableId":"ok"},"location":"europe-west1"}`,
+						), nil
+					case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/projects/my-project/jobs"):
+						return handleJob(req)
+					case req.Method == stdhttp.MethodGet && strings.Contains(req.URL.Path, "/projects/my-project/jobs/"):
+						return doneJobResponse("my-project", req.URL.Query().Get("location")), nil
+					default:
+						return nil, fmt.Errorf("unexpected HTTP request %s %s", req.Method, req.URL.Path)
+					}
+				}),
+			}
+			return client, &stdhttp.Transport{}, nil
+		}
+
+		stopAfterPrepare := errors.New("stop after prepare")
+		newManagedWriterClient = func(context.Context, string, ...option.ClientOption) (*managedwriter.Client, error) {
+			return nil, stopAfterPrepare
+		}
+
+		cfg := validConfig()
+		cfg.Location = ""
+		cfg.Credentials.JSON = testAuthorizedUserCredentialsJSON()
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.SearchIndexes = true
+		cfg.AutoCreate.CompanionViews = false
+		cfg.AutoCreate.CompanionTVFs = false
+
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		if err := e.start(context.Background(), nil); !errors.Is(err, stopAfterPrepare) {
+			t.Fatalf("start() error = %v, want stopAfterPrepare sentinel", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if datasetGets != 1 {
+			t.Errorf("dataset GET count = %d, want 1", datasetGets)
+		}
+		if tableGets != 1 {
+			t.Errorf("table GET count = %d, want 1", tableGets)
+		}
+		if !slices.Equal(jobLocations, []string{"europe-west1"}) {
+			t.Errorf("jobs.insert locations = %v, want [europe-west1]", jobLocations)
+		}
+	})
+
+	t.Run("static start empty Location with 403 dataset GET discovers CreateTable location for companion TVFs", func(t *testing.T) {
+		var mu sync.Mutex
+		var datasetGets int
+		var jobLocations []string
+
+		origHTTP := newBigQueryHTTPClient
+		origWriter := newManagedWriterClient
+		t.Cleanup(func() {
+			newBigQueryHTTPClient = origHTTP
+			newManagedWriterClient = origWriter
+		})
+		handleJob := regionalJobHandler("my-project", "europe-west1", &mu, &jobLocations)
+
+		newBigQueryHTTPClient = func(context.Context, ...option.ClientOption) (*stdhttp.Client, *stdhttp.Transport, error) {
+			client := &stdhttp.Client{
+				Transport: roundTripFunc(func(req *stdhttp.Request) (*stdhttp.Response, error) {
+					switch {
+					case req.Method == stdhttp.MethodGet && strings.HasSuffix(req.URL.Path, "/projects/my-project/datasets/otel"):
+						mu.Lock()
+						datasetGets++
+						mu.Unlock()
+						return accessDeniedJSONResponse(), nil
+					case req.Method == stdhttp.MethodGet && strings.Contains(req.URL.Path, "/projects/my-project/datasets/otel/tables/"):
+						return notFoundJSONResponse(), nil
+					case req.Method == stdhttp.MethodGet && strings.Contains(req.URL.Path, "/projects/my-project/datasets/otel/routines/"):
+						return notFoundJSONResponse(), nil
+					case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/projects/my-project/datasets/otel/tables"):
+						return jsonResponse(
+							stdhttp.StatusOK,
+							`{"tableReference":{"projectId":"my-project","datasetId":"otel","tableId":"ok"},"location":"europe-west1"}`,
+						), nil
+					case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/projects/my-project/jobs"):
+						return handleJob(req)
+					case req.Method == stdhttp.MethodGet && strings.Contains(req.URL.Path, "/projects/my-project/jobs/"):
+						return doneJobResponse("my-project", req.URL.Query().Get("location")), nil
+					default:
+						return nil, fmt.Errorf("unexpected HTTP request %s %s", req.Method, req.URL.Path)
+					}
+				}),
+			}
+			return client, &stdhttp.Transport{}, nil
+		}
+
+		stopAfterPrepare := errors.New("stop after prepare")
+		newManagedWriterClient = func(context.Context, string, ...option.ClientOption) (*managedwriter.Client, error) {
+			return nil, stopAfterPrepare
+		}
+
+		cfg := validConfig()
+		cfg.Location = ""
+		cfg.Credentials.JSON = testAuthorizedUserCredentialsJSON()
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.SearchIndexes = false
+		cfg.AutoCreate.CompanionViews = true
+		cfg.AutoCreate.CompanionTVFs = true
+
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		if err := e.start(context.Background(), nil); !errors.Is(err, stopAfterPrepare) {
+			t.Fatalf("start() error = %v, want stopAfterPrepare sentinel", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if datasetGets != 1 {
+			t.Errorf("dataset GET count = %d, want 1", datasetGets)
+		}
+		if len(jobLocations) == 0 {
+			t.Fatal("expected at least one companion TVF DDL job")
+		}
+		for i, loc := range jobLocations {
+			if loc != "europe-west1" {
+				t.Errorf("jobs.insert[%d] location = %q, want europe-west1", i, loc)
+			}
+		}
+	})
+
+	t.Run("write-only IAM (403 datasets.get and 403 tables.get) captures CreateTable location on first boot", func(t *testing.T) {
+		var mu sync.Mutex
+		var tableGets int
+		var jobLocations []string
+
+		origHTTP := newBigQueryHTTPClient
+		t.Cleanup(func() { newBigQueryHTTPClient = origHTTP })
+		handleJob := regionalJobHandler("my-project", "asia-northeast1", &mu, &jobLocations)
+
+		newBigQueryHTTPClient = func(context.Context, ...option.ClientOption) (*stdhttp.Client, *stdhttp.Transport, error) {
+			client := &stdhttp.Client{
+				Transport: roundTripFunc(func(req *stdhttp.Request) (*stdhttp.Response, error) {
+					switch {
+					case req.Method == stdhttp.MethodGet && strings.HasSuffix(req.URL.Path, "/projects/my-project/datasets/tenant_jp"):
+						return accessDeniedJSONResponse(), nil
+					case req.Method == stdhttp.MethodGet && strings.HasSuffix(req.URL.Path, "/projects/my-project/datasets/tenant_jp/tables/spans_a"):
+						mu.Lock()
+						tableGets++
+						mu.Unlock()
+						return accessDeniedJSONResponse(), nil
+					case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/projects/my-project/datasets/tenant_jp/tables"):
+						return jsonResponse(
+							stdhttp.StatusOK,
+							`{"tableReference":{"projectId":"my-project","datasetId":"tenant_jp","tableId":"spans_a"},"location":"asia-northeast1"}`,
+						), nil
+					case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/projects/my-project/jobs"):
+						return handleJob(req)
+					case req.Method == stdhttp.MethodGet && strings.Contains(req.URL.Path, "/projects/my-project/jobs/"):
+						return doneJobResponse("my-project", req.URL.Query().Get("location")), nil
+					default:
+						return nil, fmt.Errorf("unexpected HTTP request %s %s", req.Method, req.URL.Path)
+					}
+				}),
+			}
+			return client, &stdhttp.Transport{}, nil
+		}
+
+		cfg := validConfig()
+		cfg.Location = "US"
+		cfg.Credentials.JSON = testAuthorizedUserCredentialsJSON()
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.SearchIndexes = true
+
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		dest := bqi.DestinationKey{Project: "my-project", Dataset: "tenant_jp", Table: "spans_a"}
+		validated, deferred, err := e.prepareRoutedDestination(context.Background(), dest)
+		if err != nil {
+			t.Fatalf("prepareRoutedDestination() error = %v", err)
+		}
+		if !validated || deferred {
+			t.Fatalf("outcome = (validated=%v, deferred=%v), want (true, false)", validated, deferred)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if tableGets != 1 {
+			t.Errorf("table GET count = %d, want 1 (no redundant post-create GET)", tableGets)
+		}
+		if !slices.Equal(jobLocations, []string{"asia-northeast1"}) {
+			t.Errorf("jobs.insert locations = %v, want [asia-northeast1]", jobLocations)
+		}
+	})
+
+	t.Run("fallback TableMetadata probe populates location when CreateTable response omits location", func(t *testing.T) {
+		var mu sync.Mutex
+		var tableCreated bool
+		var tableGets int
+		var jobLocations []string
+
+		origHTTP := newBigQueryHTTPClient
+		t.Cleanup(func() { newBigQueryHTTPClient = origHTTP })
+		handleJob := regionalJobHandler("my-project", "europe-west1", &mu, &jobLocations)
+
+		newBigQueryHTTPClient = func(context.Context, ...option.ClientOption) (*stdhttp.Client, *stdhttp.Transport, error) {
+			client := &stdhttp.Client{
+				Transport: roundTripFunc(func(req *stdhttp.Request) (*stdhttp.Response, error) {
+					switch {
+					case req.Method == stdhttp.MethodGet && strings.HasSuffix(req.URL.Path, "/projects/my-project/datasets/tenant_eu"):
+						return accessDeniedJSONResponse(), nil
+					case req.Method == stdhttp.MethodGet && strings.HasSuffix(req.URL.Path, "/projects/my-project/datasets/tenant_eu/tables/spans_a"):
+						mu.Lock()
+						tableGets++
+						created := tableCreated
+						mu.Unlock()
+						if !created {
+							return notFoundJSONResponse(), nil
+						}
+						return jsonResponse(
+							stdhttp.StatusOK,
+							`{"tableReference":{"projectId":"my-project","datasetId":"tenant_eu","tableId":"spans_a"},"location":"europe-west1"}`,
+						), nil
+					case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/projects/my-project/datasets/tenant_eu/tables"):
+						mu.Lock()
+						tableCreated = true
+						mu.Unlock()
+						// Omit "location" to exercise the best-effort TableMetadata fallback probe.
+						return jsonResponse(
+							stdhttp.StatusOK,
+							`{"tableReference":{"projectId":"my-project","datasetId":"tenant_eu","tableId":"spans_a"}}`,
+						), nil
+					case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/projects/my-project/jobs"):
+						return handleJob(req)
+					case req.Method == stdhttp.MethodGet && strings.Contains(req.URL.Path, "/projects/my-project/jobs/"):
+						return doneJobResponse("my-project", req.URL.Query().Get("location")), nil
+					default:
+						return nil, fmt.Errorf("unexpected HTTP request %s %s", req.Method, req.URL.Path)
+					}
+				}),
+			}
+			return client, &stdhttp.Transport{}, nil
+		}
+
+		cfg := validConfig()
+		cfg.Location = "US"
+		cfg.Credentials.JSON = testAuthorizedUserCredentialsJSON()
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.SearchIndexes = true
+
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		dest := bqi.DestinationKey{Project: "my-project", Dataset: "tenant_eu", Table: "spans_a"}
+		validated, deferred, err := e.prepareRoutedDestination(context.Background(), dest)
+		if err != nil {
+			t.Fatalf("prepareRoutedDestination() error = %v", err)
+		}
+		if !validated || deferred {
+			t.Fatalf("outcome = (validated=%v, deferred=%v), want (true, false)", validated, deferred)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if tableGets != 2 {
+			t.Errorf("table GET count = %d, want 2 (initial 404 + post-create metadata probe)", tableGets)
+		}
+		if !slices.Equal(jobLocations, []string{"europe-west1"}) {
+			t.Errorf("jobs.insert locations = %v, want [europe-west1]", jobLocations)
+		}
+	})
+
+	t.Run("write-only IAM 403-409-403 on existing regional routed table skips 404 search index without poisoning destNegCache", func(t *testing.T) {
+		var mu sync.Mutex
+		var jobLocations []string
+
+		origHTTP := newBigQueryHTTPClient
+		t.Cleanup(func() { newBigQueryHTTPClient = origHTTP })
+		handleJob := regionalJobHandler("tenant-a-proj", "europe-west1", &mu, &jobLocations)
+
+		newBigQueryHTTPClient = func(context.Context, ...option.ClientOption) (*stdhttp.Client, *stdhttp.Transport, error) {
+			client := &stdhttp.Client{
+				Transport: roundTripFunc(func(req *stdhttp.Request) (*stdhttp.Response, error) {
+					switch {
+					case req.Method == stdhttp.MethodGet && strings.HasSuffix(req.URL.Path, "/projects/tenant-a-proj/datasets/otel_a"):
+						return accessDeniedJSONResponse(), nil
+					case req.Method == stdhttp.MethodGet && strings.Contains(req.URL.Path, "/projects/tenant-a-proj/datasets/otel_a/tables/"):
+						return accessDeniedJSONResponse(), nil
+					case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/projects/tenant-a-proj/datasets/otel_a/tables"):
+						return alreadyExistsJSONResponse(), nil
+					case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/projects/tenant-a-proj/jobs"):
+						return handleJob(req)
+					default:
+						return nil, fmt.Errorf("unexpected HTTP request %s %s", req.Method, req.URL.Path)
+					}
+				}),
+			}
+			return client, &stdhttp.Transport{}, nil
+		}
+
+		core, logs := observer.New(zap.WarnLevel)
+		cfg := routingTestConfig(false, true)
+		cfg.Location = "US"
+		cfg.Credentials.JSON = testAuthorizedUserCredentialsJSON()
+		cfg.AutoCreate.Dataset = false
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.SearchIndexes = true
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("cfg.Validate(): %v", err)
+		}
+
+		exp, err := newTracesExporter(component.TelemetrySettings{Logger: zap.New(core)}, cfg)
+		if err != nil {
+			t.Fatalf("newTracesExporter(): %v", err)
+		}
+		enc, err := protoenc.New(exp.schema)
+		if err != nil {
+			t.Fatalf("protoenc.New(): %v", err)
+		}
+		exp.enc = enc
+		fr := newFakeSignalRouter()
+		exp.router = fr
+		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
+
+		destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+		if err := exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1)); err != nil {
+			t.Fatalf("pushTraceData() error = %v, want nil deferral", err)
+		}
+
+		exp.destReadyMu.Lock()
+		deferred := exp.destDeferred[destA]
+		_, negCached := exp.destNegCache[destA]
+		exp.destReadyMu.Unlock()
+		if !deferred {
+			t.Fatal("expected destDeferred[destA] = true under write-only 403-409-403")
+		}
+		if negCached {
+			t.Fatal("destNegCache[destA] must not be poisoned")
+		}
+		if got := fr.rowCount(destA); got != 1 {
+			t.Fatalf("rowCount(destA) = %d, want 1", got)
+		}
+
+		sawSkipWarn := false
+		for _, entry := range logs.All() {
+			if strings.Contains(entry.Message, "skipping search index creation because dataset location is unreadable") {
+				sawSkipWarn = true
+				break
+			}
+		}
+		if !sawSkipWarn {
+			t.Errorf("expected search index skip warning log, got %v", logs.All())
+		}
+	})
+
+	t.Run("write-only IAM 403-409-403 on static dataset still uses configured Location fallback", func(t *testing.T) {
+		var mu sync.Mutex
+		var jobLocations []string
+
+		origHTTP := newBigQueryHTTPClient
+		origWriter := newManagedWriterClient
+		t.Cleanup(func() {
+			newBigQueryHTTPClient = origHTTP
+			newManagedWriterClient = origWriter
+		})
+		handleJob := regionalJobHandler("my-project", "europe-west1", &mu, &jobLocations)
+
+		newBigQueryHTTPClient = func(context.Context, ...option.ClientOption) (*stdhttp.Client, *stdhttp.Transport, error) {
+			client := &stdhttp.Client{
+				Transport: roundTripFunc(func(req *stdhttp.Request) (*stdhttp.Response, error) {
+					switch {
+					case req.Method == stdhttp.MethodGet && strings.HasSuffix(req.URL.Path, "/projects/my-project/datasets/otel"):
+						return accessDeniedJSONResponse(), nil
+					case req.Method == stdhttp.MethodGet && strings.Contains(req.URL.Path, "/projects/my-project/datasets/otel/tables/"):
+						return accessDeniedJSONResponse(), nil
+					case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/projects/my-project/datasets/otel/tables"):
+						return alreadyExistsJSONResponse(), nil
+					case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/projects/my-project/jobs"):
+						return handleJob(req)
+					case req.Method == stdhttp.MethodGet && strings.Contains(req.URL.Path, "/projects/my-project/jobs/"):
+						return doneJobResponse("my-project", req.URL.Query().Get("location")), nil
+					default:
+						return nil, fmt.Errorf("unexpected HTTP request %s %s", req.Method, req.URL.Path)
+					}
+				}),
+			}
+			return client, &stdhttp.Transport{}, nil
+		}
+
+		stopAfterPrepare := errors.New("stop after prepare")
+		newManagedWriterClient = func(context.Context, string, ...option.ClientOption) (*managedwriter.Client, error) {
+			return nil, stopAfterPrepare
+		}
+
+		cfg := validConfig()
+		cfg.Location = "europe-west1"
+		cfg.Credentials.JSON = testAuthorizedUserCredentialsJSON()
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.SearchIndexes = true
+		cfg.AutoCreate.CompanionViews = false
+		cfg.AutoCreate.CompanionTVFs = false
+
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		if err := e.start(context.Background(), nil); !errors.Is(err, stopAfterPrepare) {
+			t.Fatalf("start() error = %v, want stopAfterPrepare sentinel", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.Equal(jobLocations, []string{"europe-west1"}) {
+			t.Errorf("jobs.insert locations = %v, want [europe-west1]", jobLocations)
+		}
+	})
+
+	t.Run("transient 404 on search index right after CreateTable stays retryable and does not poison destNegCache", func(t *testing.T) {
+		origAdmin := newDestinationAdmin
+		t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+		var tblMetaCalls, ddlCalls atomic.Int32
+		newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+			return &routingFakeAdmin{
+				key: project + "." + dataset,
+				onTableMetadata: func(id string) (*bq.TableMetadata, error) {
+					if id != "spans_a" {
+						return nil, notFound()
+					}
+					if tblMetaCalls.Add(1) == 1 {
+						return nil, notFound()
+					}
+					return validTableMetadataForTable(t, schema.ContractV1Candidate, id), nil
+				},
+				onCreateTable: func(string, *bq.TableMetadata) error {
+					return nil
+				},
+				onRunDDL: func(context.Context, string) error {
+					if ddlCalls.Add(1) == 1 {
+						return notFound()
+					}
+					return nil
+				},
+			}, nil
+		}
+
+		cfg := routingTestConfig(false, true)
+		cfg.AutoCreate.Dataset = false
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.SearchIndexes = true
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("cfg.Validate(): %v", err)
+		}
+
+		exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		if err != nil {
+			t.Fatalf("newTracesExporter(): %v", err)
+		}
+		enc, err := protoenc.New(exp.schema)
+		if err != nil {
+			t.Fatalf("protoenc.New(): %v", err)
+		}
+		exp.enc = enc
+		fr := newFakeSignalRouter()
+		exp.router = fr
+		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
+
+		destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+
+		err1 := exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
+		if err1 == nil {
+			t.Fatal("attempt 1 pushTraceData() = nil, want transient 404 error")
+		}
+		if consumererror.IsPermanent(err1) {
+			t.Fatalf("attempt 1 error = %v must be retryable, not permanent", err1)
+		}
+		exp.destReadyMu.Lock()
+		_, negCached := exp.destNegCache[destA]
+		exp.destReadyMu.Unlock()
+		if negCached {
+			t.Fatal("transient post-CreateTable 404 on search index must not poison destNegCache")
+		}
+
+		if err2 := exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 2)); err2 != nil {
+			t.Fatalf("attempt 2 pushTraceData() = %v, want nil", err2)
+		}
+		if got := fr.rowCount(destA); got != 1 {
+			t.Fatalf("attempt 2 rowCount(destA) = %d, want 1", got)
+		}
+	})
+}
+
+func TestTableCreateLocationTransportEdgeCases(t *testing.T) {
+	t.Run("oversize response body passes through intact without capturing", func(t *testing.T) {
+		largeBody := bytes.Repeat([]byte("a"), maxTableCreateLocationCaptureBytes+128)
+		var captured string
+		tr := &tableCreateLocationTransport{
+			base: roundTripFunc(func(*stdhttp.Request) (*stdhttp.Response, error) {
+				return &stdhttp.Response{
+					StatusCode: stdhttp.StatusOK,
+					Header:     stdhttp.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(bytes.NewReader(largeBody)),
+				}, nil
+			}),
+			tablesPath: "/projects/p/datasets/d/tables",
+			onLocation: func(loc string) { captured = loc },
+		}
+		req, err := stdhttp.NewRequestWithContext(context.Background(), stdhttp.MethodPost, "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/d/tables", nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext: %v", err)
+		}
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("RoundTrip: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		got, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if !bytes.Equal(got, largeBody) {
+			t.Fatalf("body len = %d, want %d exact bytes preserved", len(got), len(largeBody))
+		}
+		if captured != "" {
+			t.Fatalf("captured = %q, want empty for oversize body", captured)
+		}
+	})
+
+	t.Run("non-POST or non-matching dataset path does not trigger capture", func(t *testing.T) {
+		var captured string
+		tr := &tableCreateLocationTransport{
+			base: roundTripFunc(func(*stdhttp.Request) (*stdhttp.Response, error) {
+				return jsonResponse(stdhttp.StatusOK, `{"location":"europe-west1"}`), nil
+			}),
+			tablesPath: "/projects/p/datasets/d/tables",
+			onLocation: func(loc string) { captured = loc },
+		}
+		for _, tc := range []struct {
+			method string
+			url    string
+		}{
+			{stdhttp.MethodGet, "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/d/tables"},
+			{stdhttp.MethodPost, "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/other/tables"},
+			{stdhttp.MethodPost, "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/d/tables/t1"},
+		} {
+			req, err := stdhttp.NewRequestWithContext(context.Background(), tc.method, tc.url, nil)
+			if err != nil {
+				t.Fatalf("NewRequestWithContext: %v", err)
+			}
+			resp, err := tr.RoundTrip(req)
+			if err != nil {
+				t.Fatalf("RoundTrip(%s %s): %v", tc.method, tc.url, err)
+			}
+			_ = resp.Body.Close()
+		}
+		if captured != "" {
+			t.Fatalf("captured = %q, want empty for non-matching requests", captured)
 		}
 	})
 }
