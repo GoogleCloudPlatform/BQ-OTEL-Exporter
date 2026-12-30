@@ -212,6 +212,36 @@ func TestVerifyEscapedSessionLeaderWith(t *testing.T) {
 			wantSubstr: "parent getsid(0) failed",
 		},
 		{
+			name:      "getsid_eperm_with_zero_parent_sid_rejected",
+			pid:       childPID,
+			killAlive: okKill,
+			getsid: func(p int) (int, error) {
+				if p == 0 {
+					return 0, nil
+				}
+				return 0, unix.EPERM
+			},
+			getpgid:    okGetpgid,
+			wantErr:    true,
+			wantErrIs:  unix.EPERM,
+			wantSubstr: "invalid parent sid",
+		},
+		{
+			name:      "getsid_eperm_with_negative_parent_sid_rejected",
+			pid:       childPID,
+			killAlive: okKill,
+			getsid: func(p int) (int, error) {
+				if p == 0 {
+					return -1, nil
+				}
+				return 0, unix.EPERM
+			},
+			getpgid:    okGetpgid,
+			wantErr:    true,
+			wantErrIs:  unix.EPERM,
+			wantSubstr: "invalid parent sid",
+		},
+		{
 			name:      "getsid_eperm_with_parent_sid_equal_pid_rejected",
 			pid:       childPID,
 			killAlive: okKill,
@@ -239,6 +269,21 @@ func TestVerifyEscapedSessionLeaderWith(t *testing.T) {
 			getpgid: func(int) (int, error) { return 0, unix.EPERM },
 		},
 		{
+			name:      "getpgid_eperm_with_zero_parent_sid_rejected",
+			pid:       childPID,
+			killAlive: okKill,
+			getsid: func(p int) (int, error) {
+				if p == 0 {
+					return 0, nil
+				}
+				return childPID, nil
+			},
+			getpgid:    func(int) (int, error) { return 0, unix.EPERM },
+			wantErr:    true,
+			wantErrIs:  unix.EPERM,
+			wantSubstr: "invalid parent sid",
+		},
+		{
 			name:      "getpgid_eperm_with_parent_getsid_error_rejected",
 			pid:       childPID,
 			killAlive: okKill,
@@ -264,20 +309,30 @@ func TestVerifyEscapedSessionLeaderWith(t *testing.T) {
 			wantSubstr: "is not alive",
 		},
 		{
-			name:       "getsid_esrch_rejected",
-			pid:        childPID,
-			killAlive:  okKill,
-			getsid:     func(int) (int, error) { return 0, unix.ESRCH },
+			name:      "getsid_esrch_rejected",
+			pid:       childPID,
+			killAlive: okKill,
+			getsid: func(p int) (int, error) {
+				if p == 0 {
+					return parentSID, nil
+				}
+				return 0, unix.ESRCH
+			},
 			getpgid:    okGetpgid,
 			wantErr:    true,
 			wantErrIs:  unix.ESRCH,
 			wantSubstr: "unix.Getsid",
 		},
 		{
-			name:       "getpgid_esrch_rejected",
-			pid:        childPID,
-			killAlive:  okKill,
-			getsid:     func(int) (int, error) { return childPID, nil },
+			name:      "getpgid_esrch_rejected",
+			pid:       childPID,
+			killAlive: okKill,
+			getsid: func(p int) (int, error) {
+				if p == 0 {
+					return parentSID, nil
+				}
+				return childPID, nil
+			},
 			getpgid:    func(int) (int, error) { return 0, unix.ESRCH },
 			wantErr:    true,
 			wantErrIs:  unix.ESRCH,
