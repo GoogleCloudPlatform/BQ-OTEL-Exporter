@@ -106,8 +106,25 @@ func startFIFOReader(t *testing.T, fifoPath string) (closeWriter func(), read fu
 	}
 }
 
+func readOnlyLexicalParentSkipReason(euid int) string {
+	if euid == 0 {
+		return "root ignores 0500 directory write permission restrictions; read-only lexical parent enforcement requires non-root euid"
+	}
+	return ""
+}
+
+func TestReadOnlyLexicalParentSkipReason(t *testing.T) {
+	if got := readOnlyLexicalParentSkipReason(0); !strings.Contains(got, "0500") || !strings.Contains(got, "root") {
+		t.Fatalf("readOnlyLexicalParentSkipReason(0) = %q, want non-empty root skip reason", got)
+	}
+	if got := readOnlyLexicalParentSkipReason(1000); got != "" {
+		t.Fatalf("readOnlyLexicalParentSkipReason(1000) = %q, want empty", got)
+	}
+}
+
 func TestCLIJSONOutAtomicOverwriteAndPermissionsUnix(t *testing.T) {
-	t.Run("symlinked_parent_dotdot_resolves_through_kernel", func(t *testing.T) {
+	runSymlinkedParentDotDotCase := func(t *testing.T, readOnlyParent bool) {
+		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 
@@ -125,13 +142,21 @@ func TestCLIJSONOutAtomicOverwriteAndPermissionsUnix(t *testing.T) {
 		if err := os.Symlink(realSubDir, currentLink); err != nil {
 			t.Fatalf("os.Symlink(%s, %s): %v", realSubDir, currentLink, err)
 		}
-		if os.Geteuid() != 0 {
+		if readOnlyParent {
 			if err := os.Chmod(parentA, 0o500); err != nil {
 				t.Fatalf("Chmod(%s, 0500): %v", parentA, err)
 			}
 			t.Cleanup(func() {
 				_ = os.Chmod(parentA, 0o755)
 			})
+			// Confirm directory write denial is actually enforced before
+			// asserting that lexical parentA/report.json would fail.
+			if probe, probeErr := os.CreateTemp(parentA, ".ro-probe-*"); probeErr == nil {
+				probeName := probe.Name()
+				_ = probe.Close()
+				_ = os.Remove(probeName)
+				t.Skipf("environment permits writing into 0500 directory %q; skipping read-only lexical parent enforcement check", parentA)
+			}
 		}
 
 		// Preserve "current/.." so filepath.Join/Clean does not
@@ -187,6 +212,16 @@ func TestCLIJSONOutAtomicOverwriteAndPermissionsUnix(t *testing.T) {
 		} else if len(leftovers) > 0 {
 			t.Errorf("leftoverTempFiles(%q) = %v, want none", parentA, leftovers)
 		}
+	}
+
+	t.Run("symlinked_parent_dotdot_resolves_through_kernel", func(t *testing.T) {
+		runSymlinkedParentDotDotCase(t, false)
+		t.Run("read_only_lexical_parent_0500", func(t *testing.T) {
+			if reason := readOnlyLexicalParentSkipReason(os.Geteuid()); reason != "" {
+				t.Skip(reason)
+			}
+			runSymlinkedParentDotDotCase(t, true)
+		})
 	})
 
 	t.Run("error_paths_leave_no_temp_files/unwritable_parent", func(t *testing.T) {
