@@ -2827,6 +2827,7 @@ type collectorRuntimeHandle struct {
 	preRestartSubmitted        int64
 	carriedUniqueBound         int64
 	postRestartBatches         atomic.Int64
+	lastRestartErr             error
 }
 
 type collectorDrainSnapshot struct {
@@ -2842,6 +2843,7 @@ type collectorDrainSnapshot struct {
 	postRestartBatches         int64
 	postRestartUniqueBefore    int64
 	hasPostRestartSinkBaseline bool
+	lastRestartErr             error
 }
 
 func (h *collectorRuntimeHandle) ConfigureDrainContext(waitCfg collectorBatchWaitConfig, fakeSrv *bqfake.Server, targetTableKey string) {
@@ -3384,7 +3386,7 @@ func (h *collectorRuntimeHandle) waitInflightRPCs(ctx context.Context, timeout t
 	h.inflightMu.Unlock()
 }
 
-func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
+func (h *collectorRuntimeHandle) Restart(ctx context.Context) (restartErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -3425,6 +3427,9 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 			h.tracesClient = nil
 			h.logsClient = nil
 			h.metricsClient = nil
+			if restartErr != nil {
+				h.lastRestartErr = restartErr
+			}
 		}
 		h.inflightMu.Lock()
 		h.restarting.Store(false)
@@ -3666,6 +3671,7 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 		h.warmWg.Add(1)
 		startWarm = true
 	}
+	h.lastRestartErr = nil
 	restarted = true
 	h.mu.Unlock()
 
@@ -3697,7 +3703,15 @@ func (h *collectorRuntimeHandle) SnapshotForDrain() collectorDrainSnapshot {
 		postRestartBatches:         h.postRestartBatches.Load(),
 		postRestartUniqueBefore:    h.postRestartUniqueBefore,
 		hasPostRestartSinkBaseline: h.hasPostRestartSinkBaseline,
+		lastRestartErr:             h.lastRestartErr,
 	}
+}
+
+func collectorUnavailableDrainError(lastRestartErr error) error {
+	if lastRestartErr != nil {
+		return fmt.Errorf("collector process unavailable after failed rolling restart: %w", lastRestartErr)
+	}
+	return errors.New("collector process unavailable after failed rolling restart")
 }
 
 func buildCollectorDrainPlan(
@@ -5005,7 +5019,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 	switch {
 	case activeProc == nil:
 		afterMetrics = activeBaseMetrics
-		drainErr = errors.New("collector process unavailable after failed rolling restart")
+		drainErr = collectorUnavailableDrainError(drainSnap.lastRestartErr)
 		finalScrapeOK = false
 	case preSaturated:
 		mCtx, mCancel := context.WithTimeout(ctx, 2*time.Second)

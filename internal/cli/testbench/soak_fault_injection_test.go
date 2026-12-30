@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3916,7 +3917,7 @@ func init() {
 		_, _ = fmt.Fprintf(os.Stderr, "open fake collector GORACE record file: %v\n", err)
 		os.Exit(2)
 	}
-	_, wErr := fmt.Fprintf(f, "%s\n", os.Getenv("GORACE"))
+	_, wErr := fmt.Fprintf(f, "%s\n", strconv.Quote(os.Getenv("GORACE")))
 	cErr := f.Close()
 	if wErr != nil || cErr != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "write fake collector GORACE record file: write=%v close=%v\n", wErr, cErr)
@@ -3940,6 +3941,24 @@ func enableFakeCollectorFastRaceExit(t *testing.T) func(minChildren int) {
 	}
 }
 
+func decodeRecordedFakeCollectorGoRace(raw []byte) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	content := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	content = strings.TrimSuffix(content, "\n")
+	rawLines := strings.Split(content, "\n")
+	entries := make([]string, len(rawLines))
+	for i, rawLine := range rawLines {
+		val, err := strconv.Unquote(rawLine)
+		if err != nil {
+			return nil, fmt.Errorf("malformed recorded fake-collector GORACE line #%d (%q): %w", i+1, rawLine, err)
+		}
+		entries[i] = val
+	}
+	return entries, nil
+}
+
 func assertRecordedFakeCollectorGoRace(t *testing.T, recordFile, wantGoRace string, minChildren int) {
 	t.Helper()
 	if minChildren < 1 {
@@ -3949,16 +3968,14 @@ func assertRecordedFakeCollectorGoRace(t *testing.T, recordFile, wantGoRace stri
 	if err != nil {
 		t.Fatalf("read recorded fake-collector GORACE file %q: %v", recordFile, err)
 	}
-	var lines []string
-	if len(raw) > 0 {
-		content := strings.ReplaceAll(string(raw), "\r\n", "\n")
-		content = strings.TrimSuffix(content, "\n")
-		lines = strings.Split(content, "\n")
+	entries, err := decodeRecordedFakeCollectorGoRace(raw)
+	if err != nil {
+		t.Fatalf("decode recorded fake-collector GORACE file %q: %v", recordFile, err)
 	}
-	if len(lines) < minChildren {
-		t.Fatalf("recorded fake-collector GORACE entries = %d, want >= %d (entries=%q)", len(lines), minChildren, lines)
+	if len(entries) < minChildren {
+		t.Fatalf("recorded fake-collector GORACE entries = %d, want >= %d (entries=%q)", len(entries), minChildren, entries)
 	}
-	for i, got := range lines {
+	for i, got := range entries {
 		if got != wantGoRace {
 			t.Fatalf("fake collector child #%d received GORACE=%q, want %q", i+1, got, wantGoRace)
 		}
@@ -4174,24 +4191,79 @@ func TestGoRaceWithAtexitSleepZero(t *testing.T) {
 }
 
 func TestEnableFakeCollectorFastRaceExitPropagatesToChild(t *testing.T) {
-	t.Setenv("GORACE", "halt_on_error=1 atexit_sleep_ms=1000")
-	verifyGoRace := enableFakeCollectorFastRaceExit(t)
-	t.Setenv("GO_WANT_FAKE_COLLECTOR", "exit_immediately_code3")
-
 	binPath, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, binPath)
-	cmd.Env = buildCollectorEnv(0)
-	err = cmd.Run()
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 3 {
-		t.Fatalf("fake collector exit_immediately_code3 err = %v, want exit code 3", err)
+
+	cases := []struct {
+		name        string
+		ambient     string
+		wantLiteral string
+	}{
+		{
+			name:        "empty_ambient",
+			ambient:     "",
+			wantLiteral: "atexit_sleep_ms=0",
+		},
+		{
+			name:        "replaces_ambient_atexit_sleep_ms",
+			ambient:     "halt_on_error=1 atexit_sleep_ms=1000",
+			wantLiteral: "halt_on_error=1 atexit_sleep_ms=0",
+		},
+		{
+			name:        "quoted_newline_log_path",
+			ambient:     "log_path=\"a\nb\" atexit_sleep_ms=1000",
+			wantLiteral: "log_path=\"a\nb\" atexit_sleep_ms=0",
+		},
 	}
-	verifyGoRace(1)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GORACE", tc.ambient)
+			verifyGoRace := enableFakeCollectorFastRaceExit(t)
+			t.Setenv("GO_WANT_FAKE_COLLECTOR", "exit_immediately_code3")
+
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, binPath)
+			cmd.Env = buildCollectorEnv(0)
+			runErr := cmd.Run()
+			var exitErr *exec.ExitError
+			if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 3 {
+				t.Fatalf("fake collector exit_immediately_code3 err = %v, want exit code 3", runErr)
+			}
+
+			verifyGoRace(1)
+
+			// Assert the recorded child GORACE directly against the literal
+			// expected option string rather than only the helper's computed value.
+			recordFile := os.Getenv(fakeCollectorRecordGoRaceEnv)
+			raw, readErr := os.ReadFile(recordFile)
+			if readErr != nil {
+				t.Fatalf("read recorded GORACE file %q: %v", recordFile, readErr)
+			}
+			entries, decErr := decodeRecordedFakeCollectorGoRace(raw)
+			if decErr != nil {
+				t.Fatalf("decode recorded GORACE file %q: %v", recordFile, decErr)
+			}
+			if len(entries) != 1 || entries[0] != tc.wantLiteral {
+				t.Fatalf("recorded child GORACE entries = %q, want [%q]", entries, tc.wantLiteral)
+			}
+		})
+	}
+
+	t.Run("decode_rejects_malformed_record_lines", func(t *testing.T) {
+		for _, badRaw := range [][]byte{
+			[]byte("atexit_sleep_ms=0\n"),
+			[]byte("\"unterminated\n"),
+			[]byte("\n"),
+		} {
+			if got, decErr := decodeRecordedFakeCollectorGoRace(badRaw); decErr == nil {
+				t.Fatalf("decodeRecordedFakeCollectorGoRace(%q) = (%q, nil), want error", badRaw, got)
+			}
+		}
+	})
 }
 
 func TestFormatGenRunway(t *testing.T) {
@@ -4934,7 +5006,7 @@ func TestCollectorRollingRestartRealProcFDAndGoroutineBaseline(t *testing.T) {
 		targetRate int,
 		faultSchedule string,
 		leakSpec string,
-	) (SignalResult, realProcTimingStats, error) {
+	) (SignalResult, realProcTimingStats, error, error) {
 		t.Helper()
 		verifyGoRace := enableFakeCollectorFastRaceExit(t)
 		t.Setenv("GO_WANT_FAKE_COLLECTOR", "normal")
@@ -5071,7 +5143,7 @@ service:
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 		defer cancel()
-		res, _, hardErr := runCollectorSingleSignalWithProbes(ctx, cfg, "logs", nil, probes)
+		res, softErr, hardErr := runCollectorSingleSignalWithProbes(ctx, cfg, "logs", nil, probes)
 		minChildren := 1
 		if res.FaultScheduleSummary != nil && res.FaultScheduleSummary.RestartsCompleted > 0 {
 			minChildren = 1 + int(res.FaultScheduleSummary.RestartsCompleted)
@@ -5089,7 +5161,7 @@ service:
 			genFDReads:     maps.Clone(genFDReads),
 		}
 		probeMu.Unlock()
-		return res, stats, hardErr
+		return res, stats, softErr, hardErr
 	}
 
 	runRealProcCase := func(
@@ -5102,7 +5174,7 @@ service:
 		leakSpec string,
 	) (SignalResult, error) {
 		t.Helper()
-		res, _, err := runRealProcCaseWithStats(t, warmup, warmSettle, duration, targetRate, faultSchedule, leakSpec)
+		res, _, _, err := runRealProcCaseWithStats(t, warmup, warmSettle, duration, targetRate, faultSchedule, leakSpec)
 		return res, err
 	}
 
@@ -5250,15 +5322,15 @@ service:
 		for attempt, w := range windows {
 			sched := fmt.Sprintf("collector_restart@%dms", w.interval.Milliseconds())
 			leakSpec := fmt.Sprintf("1:%d:3", w.leakAfter.Milliseconds())
-			var err error
-			res, timing, err = runRealProcCaseWithStats(
+			var softErr, err error
+			res, timing, softErr, err = runRealProcCaseWithStats(
 				t, 200*time.Millisecond, 80*time.Millisecond, w.duration, 160, sched, leakSpec,
 			)
 			if err != nil {
-				t.Fatalf("hardErr = %v", err)
+				t.Fatalf("hardErr = %v (softErr=%v)", err, softErr)
 			}
-			if res.BatchesFailed != 0 {
-				t.Fatalf("unexpected collector export failure (batches_failed=%d)", res.BatchesFailed)
+			if softErr != nil || res.BatchesFailed != 0 {
+				t.Fatalf("unexpected collector export failure (batches_failed=%d soft_err=%v)", res.BatchesFailed, softErr)
 			}
 			restarts := int64(0)
 			if res.FaultScheduleSummary != nil {
@@ -5290,9 +5362,6 @@ service:
 		}
 		if !preconditionsMet {
 			t.Fatalf("post-warmup FD leak timing preconditions not met across %d attempts (%s)", len(windows), lastReason)
-		}
-		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted != 1 {
-			t.Fatalf("expected 1 restart, summary = %+v", res.FaultScheduleSummary)
 		}
 		if res.Memory.FDDelta == nil || *res.Memory.FDDelta < 6 {
 			t.Fatalf("leaking replacement Memory.FDDelta = %s, want >= 6 (3 leaked pipe pairs)", fmtIntPtr(res.Memory.FDDelta))
@@ -5414,9 +5483,15 @@ service:
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	res, _, _ := runCollectorSingleSignalWithProbes(ctx, cfg, "logs", nil, probes)
+	res, softErr, hardErr := runCollectorSingleSignalWithProbes(ctx, cfg, "logs", nil, probes)
+	if hardErr == nil || !strings.Contains(hardErr.Error(), "simulated startup failure on generation 1") {
+		t.Fatalf("hardErr = %v (softErr=%v), want simulated startup failure on generation 1", hardErr, softErr)
+	}
 	if !res.IncompleteDrain {
-		t.Fatalf("IncompleteDrain = false, want true after failed rolling restart")
+		t.Fatalf("IncompleteDrain = false, want true after failed rolling restart (softErr=%v hardErr=%v)", softErr, hardErr)
+	}
+	if !strings.Contains(res.DrainWarning, "simulated startup failure on generation 1") {
+		t.Fatalf("DrainWarning = %q, want simulated startup failure on generation 1", res.DrainWarning)
 	}
 	if res.Memory.Goroutines != 0 {
 		t.Fatalf("Memory.Goroutines = %d, want 0 when finalScrapeOK is false", res.Memory.Goroutines)
@@ -5433,6 +5508,242 @@ service:
 			res.Memory.PeakRSSMB, res.Memory.PeakRSSUnavailable)
 	}
 	verifyGoRace(2)
+}
+
+func TestFaultScheduleRunnerPreservesNonContextErrorOnCancel(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+
+	t.Run("preserves_non_context_error_when_ctx_canceled_during_handler", func(t *testing.T) {
+		t.Parallel()
+		sched, err := ParseFaultSchedule("collector_restart@10ms")
+		if err != nil {
+			t.Fatalf("ParseFaultSchedule: %v", err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sentinelErr := errors.New("simulated startup failure on generation 1")
+		runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+			onCollectorRestart: func(context.Context) (bool, error) {
+				cancel()
+				return false, sentinelErr
+			},
+		})
+		runner.AdvanceTo(ctx, start, start.Add(10*time.Millisecond))
+		got := runner.FirstError()
+		if got == nil || !errors.Is(got, sentinelErr) {
+			t.Fatalf("FirstError() = %v, want wrapped %q", got, sentinelErr)
+		}
+	})
+
+	t.Run("preserves_deadline_exceeded_when_ctx_canceled", func(t *testing.T) {
+		t.Parallel()
+		sched, err := ParseFaultSchedule("collector_restart@10ms")
+		if err != nil {
+			t.Fatalf("ParseFaultSchedule: %v", err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+			onCollectorRestart: func(context.Context) (bool, error) {
+				cancel()
+				return false, fmt.Errorf("replacement startup timed out: %w", context.DeadlineExceeded)
+			},
+		})
+		runner.AdvanceTo(ctx, start, start.Add(10*time.Millisecond))
+		got := runner.FirstError()
+		if got == nil || !errors.Is(got, context.DeadlineExceeded) {
+			t.Fatalf("FirstError() = %v, want wrapped context.DeadlineExceeded", got)
+		}
+	})
+
+	t.Run("suppresses_error_matching_canceled_ctx", func(t *testing.T) {
+		t.Parallel()
+		sched, err := ParseFaultSchedule("collector_restart@10ms")
+		if err != nil {
+			t.Fatalf("ParseFaultSchedule: %v", err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var sawCanceled bool
+		runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+			onCollectorRestart: func(rCtx context.Context) (bool, error) {
+				cancel()
+				sawCanceled = errors.Is(rCtx.Err(), context.Canceled)
+				return false, fmt.Errorf("phase shutdown: %w", rCtx.Err())
+			},
+		})
+		runner.AdvanceTo(ctx, start, start.Add(10*time.Millisecond))
+		if !sawCanceled {
+			t.Fatal("expected handler context Err() to unwrap to context.Canceled")
+		}
+		if got := runner.FirstError(); got != nil {
+			t.Fatalf("FirstError() = %v, want nil when error matches canceled ctx.Err()", got)
+		}
+	})
+
+	t.Run("suppresses_error_matching_expired_ctx_deadline", func(t *testing.T) {
+		t.Parallel()
+		sched, err := ParseFaultSchedule("collector_restart@10ms")
+		if err != nil {
+			t.Fatalf("ParseFaultSchedule: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+		defer cancel()
+		runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+			onCollectorRestart: func(rCtx context.Context) (bool, error) {
+				<-rCtx.Done()
+				return false, fmt.Errorf("phase deadline reached: %w", rCtx.Err())
+			},
+		})
+		runner.AdvanceTo(ctx, start, start.Add(10*time.Millisecond))
+		if got := runner.FirstError(); got != nil {
+			t.Fatalf("FirstError() = %v, want nil when error matches expired ctx.Err()", got)
+		}
+	})
+
+	t.Run("preserves_independent_deadline_exceeded_when_phase_ctx_times_out", func(t *testing.T) {
+		t.Parallel()
+		sched, err := ParseFaultSchedule("collector_restart@10ms")
+		if err != nil {
+			t.Fatalf("ParseFaultSchedule: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+			onCollectorRestart: func(rCtx context.Context) (bool, error) {
+				<-rCtx.Done()
+				indCtx, indCancel := context.WithTimeout(context.Background(), time.Nanosecond)
+				defer indCancel()
+				<-indCtx.Done()
+				return false, fmt.Errorf("metrics scrape: %w", indCtx.Err())
+			},
+		})
+		runner.AdvanceTo(ctx, start, start.Add(10*time.Millisecond))
+		got := runner.FirstError()
+		if got == nil || !errors.Is(got, context.DeadlineExceeded) || !strings.Contains(got.Error(), "metrics scrape") {
+			t.Fatalf("FirstError() = %v, want wrapped independent metrics scrape context.DeadlineExceeded", got)
+		}
+	})
+
+	t.Run("suppresses_derived_child_ctx_deadline_exceeded_on_phase_timeout", func(t *testing.T) {
+		t.Parallel()
+		sched, err := ParseFaultSchedule("collector_restart@10ms")
+		if err != nil {
+			t.Fatalf("ParseFaultSchedule: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		var childMatchedDeadline bool
+		runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+			onCollectorRestart: func(rCtx context.Context) (bool, error) {
+				childCtx, childCancel := context.WithTimeout(rCtx, time.Hour)
+				defer childCancel()
+				<-childCtx.Done()
+				childMatchedDeadline = errors.Is(childCtx.Err(), context.DeadlineExceeded)
+				return false, fmt.Errorf("wrapped: %w", childCtx.Err())
+			},
+		})
+		runner.AdvanceTo(ctx, start, start.Add(10*time.Millisecond))
+		if !childMatchedDeadline {
+			t.Fatal("expected derived child context Err() to unwrap to context.DeadlineExceeded")
+		}
+		if got := runner.FirstError(); got != nil {
+			t.Fatalf("FirstError() = %v, want nil when derived child context error came from phase timeout", got)
+		}
+	})
+}
+
+func TestCollectorRuntimeHandleFailedRestartRetainsDrainCause(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w,
+			"otelcol_exporter_bigquery_acknowledged_rows{exporter=\"bigquery\",signal=\"logs\"} 0\n"+
+				"otelcol_exporter_queue_size{exporter=\"bigquery\",data_type=\"logs\"} 0\n"+
+				"otelcol_exporter_bigquery_inflight_requests{exporter=\"bigquery\"} 0\n",
+		)
+	}))
+	defer srv.Close()
+
+	sentinelErr := errors.New("simulated startup failure on generation 1")
+	const minimalYAML = `extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+  file_storage:
+    directory: /tmp/unused
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project_id: test-project
+    dataset_id: test_dataset
+    logs_table: otel_logs
+    sending_queue:
+      enabled: true
+      storage: file_storage
+service:
+  extensions: [health_check, file_storage]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	cfg := RunnerConfig{Mode: ModeCollector}
+	h := &collectorRuntimeHandle{
+		procCtx:          t.Context(),
+		proc:             &startedCollectorProcess{metricsAddr: strings.TrimPrefix(srv.URL, "http://")},
+		metricsHTTP:      srv.Client(),
+		signal:           "logs",
+		exporterID:       "bigquery",
+		readFDs:          func(int) (int, bool) { return 0, false },
+		unexpectedExitCh: make(chan struct{}),
+		swapCh:           make(chan struct{}, 1),
+		stopWatchCh:      make(chan struct{}),
+		trafficCh:        make(chan struct{}, 1),
+		launchSpec: collectorLaunchSpec{
+			rawYAML:         []byte(minimalYAML),
+			cfg:             cfg,
+			signal:          "logs",
+			reuseStorageDir: t.TempDir(),
+			beforeStart: func(collectorRewriteMeta) error {
+				return sentinelErr
+			},
+		},
+	}
+	h.inflightCond = sync.NewCond(&h.inflightMu)
+
+	err := h.Restart(t.Context())
+	if err == nil || !errors.Is(err, sentinelErr) {
+		t.Fatalf("Restart() = %v, want wrapped %q", err, sentinelErr)
+	}
+	snap := h.SnapshotForDrain()
+	if snap.proc != nil {
+		t.Fatalf("SnapshotForDrain().proc = %v, want nil after failed rolling restart", snap.proc)
+	}
+	if snap.lastRestartErr == nil || !errors.Is(snap.lastRestartErr, sentinelErr) {
+		t.Fatalf("SnapshotForDrain().lastRestartErr = %v, want wrapped %q", snap.lastRestartErr, sentinelErr)
+	}
+	drainErr := collectorUnavailableDrainError(snap.lastRestartErr)
+	if !errors.Is(drainErr, sentinelErr) || !strings.Contains(drainErr.Error(), "collector process unavailable after failed rolling restart") {
+		t.Fatalf("collectorUnavailableDrainError(snap.lastRestartErr) = %v, want wrapped %q", drainErr, sentinelErr)
+	}
+	if bare := collectorUnavailableDrainError(nil); bare == nil || bare.Error() != "collector process unavailable after failed rolling restart" {
+		t.Fatalf("collectorUnavailableDrainError(nil) = %v, want bare unavailable message", bare)
+	}
 }
 
 type rpcBeginNotifyStatsHandler struct {
