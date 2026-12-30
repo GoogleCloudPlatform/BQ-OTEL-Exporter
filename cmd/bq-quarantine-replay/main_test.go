@@ -3815,6 +3815,7 @@ type mode0200ProbeTB interface {
 	Fatalf(format string, args ...any)
 }
 
+// requireMode0200Unreadable skips when a mode 0200 file remains readable (e.g. CAP_DAC_OVERRIDE) and fails on non-fs.ErrPermission errors.
 func requireMode0200Unreadable(t *testing.T, path string) {
 	t.Helper()
 	checkMode0200Unreadable(t, path, os.ReadFile)

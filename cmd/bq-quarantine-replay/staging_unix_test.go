@@ -1322,7 +1322,7 @@ func TestReopenPlatformOutputFileRejectsFIFOAndSymlinkAndClearsNonblock(t *testi
 		}
 	})
 
-	t.Run("regular_file_clears_o_nonblock", func(t *testing.T) {
+	t.Run("regular_file_enforces_open_flags_and_preserves_contents", func(t *testing.T) {
 		dir := t.TempDir()
 		regPath := filepath.Join(dir, "target.jsonl")
 		if err := os.WriteFile(regPath, []byte("untouched\n"), 0o600); err != nil {
