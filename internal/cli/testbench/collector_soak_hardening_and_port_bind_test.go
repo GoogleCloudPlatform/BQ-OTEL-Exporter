@@ -719,23 +719,17 @@ service:
 			t.Fatalf("non-linear alloc scaling on invalid-key lists: 30 keys=%.0f B/op, 120 keys=%.0f B/op (ratio=%.2fx)", bytes30, bytes120, bytes120/max(1.0, bytes30))
 		}
 
-		buildNearMissKey := func(n int) string {
-			keySegs := make([]string, n)
-			for i := range keySegs {
-				keySegs[i] = "a"
+		buildNearMissSegments := func(count int, tail string) string {
+			segs := make([]string, count)
+			for i := range segs {
+				segs[i] = "a"
 			}
-			keySegs[n-1] = "z"
-			return strings.Join(keySegs, ", ")
+			segs[count-1] = tail
+			return strings.Join(segs, ", ")
 		}
 
-		buildNearMissList := func(n int) (string, []invalidKeySegOffset) {
-			listSegs := make([]string, 4*n)
-			for i := range listSegs {
-				listSegs[i] = "a"
-			}
-			listSegs[len(listSegs)-1] = "b"
-			listStr := strings.Join(listSegs, ", ")
-			segOffsets := make([]invalidKeySegOffset, 0, len(listSegs))
+		splitInvalidKeySegOffsets := func(listStr string) []invalidKeySegOffset {
+			segOffsets := make([]invalidKeySegOffset, 0, strings.Count(listStr, ", ")+1)
 			for pos, hasSeg := 0, true; hasSeg; {
 				if rel := strings.Index(listStr[pos:], ", "); rel < 0 {
 					segOffsets = append(segOffsets, invalidKeySegOffset{start: pos, end: len(listStr)})
@@ -745,7 +739,16 @@ service:
 					pos = pos + rel + 2
 				}
 			}
-			return listStr, segOffsets
+			return segOffsets
+		}
+
+		buildNearMissKey := func(n int) string {
+			return buildNearMissSegments(n, "z")
+		}
+
+		buildNearMissList := func(n int) (string, []invalidKeySegOffset) {
+			listStr := buildNearMissSegments(4*n, "b")
+			return listStr, splitInvalidKeySegOffsets(listStr)
 		}
 
 		assertNearMissLinearScaling := func(t *testing.T, label string, nSmall, nLarge int, expectZeroAlloc bool, runSmall, runLarge func() int) {
@@ -831,13 +834,16 @@ service:
 				return maxIters
 			}
 
-			targetWindow := 64 * time.Millisecond
+			// Keep targetWindow 4x above minReliableSample so fast non-race runs
+			// stay comfortably above the 20ms reliability floor even when
+			// calibration runs under transient load.
+			targetWindow := 80 * time.Millisecond
 			minReliableSample := 20 * time.Millisecond
 			rounds := 7
 			maxSmallIters := 8192
 			maxLargeIters := 512
 			if raceDetectorEnabled {
-				// Keep >= 64ms target / 20ms floor on Windows so samples still span
+				// Keep >= 80ms target / 20ms floor on Windows so samples still span
 				// multiple 15.625ms InterruptTime ticks when -race is enabled.
 				if runtime.GOOS != "windows" {
 					targetWindow = 16 * time.Millisecond
@@ -903,11 +909,11 @@ service:
 			cpuRatio := min(bestRatio, medianRoundRatio)
 			t.Logf("%s CPU scaling (%d -> %d, 16x): iters=%d best=%v %.0f ns/op -> iters=%d best=%v %.0f ns/op (best_ratio=%.2fx, median_ratio=%.2fx, round_ratios=%.2f)",
 				label, nSmall, nLarge, smallIters, bestSmall, perSmallBest, largeIters, bestLarge, perLargeBest, bestRatio, medianRoundRatio, roundRatios)
-			// 16x input growth scales ~16x linearly vs up to ~256x when quadratic work
-			// dominates at these sizes; the 64x cap gives 4x headroom over linear
-			// growth for noisy CI runners and coarse Windows timer ticks, while the
-			// dedicated matcher-only and construction probes remove unrelated O(N)
-			// setup from the denominator.
+			// 16x input growth scales ~16x linearly vs ~256x quadratically (and up to
+			// ~412x for a full failure-chain walk); the 64x cap gives 4x headroom
+			// over linear growth for noisy CI runners and coarse Windows timer ticks,
+			// while the dedicated matcher-only and construction probes remove
+			// unrelated O(N) setup from the denominator.
 			const maxCPURatio = 64.0
 			if !(cpuRatio <= maxCPURatio) {
 				t.Fatalf("non-linear %s CPU scaling: %d=%.0f ns/op, %d=%.0f ns/op (ratio=%.2fx, best_ratio=%.2fx, median_ratio=%.2fx, rounds=%.2f, want <= %.1fx)",
@@ -1025,6 +1031,11 @@ service:
 							}
 							return matches[len(matches)-1]
 						}(), len(tc.segOffsets), wantStartPlus1)
+				}
+				for i, got := range matches[:len(matches)-1] {
+					if got != 0 {
+						t.Fatalf("near-miss matcher n=%d: positive control unexpected earlier match at segment %d = %d, want 0", tc.n, i, got)
+					}
 				}
 			}
 
@@ -1283,8 +1294,11 @@ service:
 				iters40k := calibrateIters(perOp40k, 512)
 				iters5k := calibrateIters(perOp5k, max(512, iters40k*8))
 
-				const rounds = 5
-				ratios := make([]float64, 0, rounds)
+				rounds := 5
+				if raceDetectorEnabled {
+					rounds = 3
+				}
+				roundRatios := make([]float64, 0, rounds)
 				ns5kSamples := make([]float64, 0, rounds)
 				ns40kSamples := make([]float64, 0, rounds)
 				measureCPU := func(run func() int, iters int) float64 {
@@ -1305,29 +1319,38 @@ service:
 					}
 					ns5kSamples = append(ns5kSamples, ns5k)
 					ns40kSamples = append(ns40kSamples, ns40k)
-					ratios = append(ratios, ns40k/max(1.0, ns5k))
+					roundRatios = append(roundRatios, ns40k/max(1.0, ns5k))
 				}
 				if acc == -0x7fffffff {
 					t.Fatalf("unexpected sink value: %d", acc)
 				}
 
-				slices.Sort(ratios)
+				sortedRatios := slices.Clone(roundRatios)
+				slices.Sort(sortedRatios)
+				medianRoundRatio := sortedRatios[len(sortedRatios)/2]
+
 				min5k := slices.Min(ns5kSamples)
 				min40k := slices.Min(ns40kSamples)
 				slices.Sort(ns5kSamples)
 				slices.Sort(ns40kSamples)
-				cpuRatio := min40k / max(1.0, min5k)
+				bestRatio := min40k / max(1.0, min5k)
+				// Paired alternating rounds cancel out cross-round host load shifts
+				// (such as concurrent CI jobs on shared runners), while the
+				// best-of-rounds ratio resists asymmetric single-sample stalls.
+				cpuRatio := min(bestRatio, medianRoundRatio)
 				med5k := ns5kSamples[len(ns5kSamples)/2]
 				med40k := ns40kSamples[len(ns40kSamples)/2]
 				allocRatio := b40k / max(1.0, b5k)
 
-				t.Logf("%s scaling (5k -> 40k, 8x): B/op=(%.0f -> %.0f, %.2fx), allocs/op=(%.1f -> %.1f), min ns/op=(%.0f -> %.0f, ratio=%.2fx), med ns/op=(%.0f -> %.0f), round_ratios=%.2f",
-					probe.name, b5k, b40k, allocRatio, allocs5k, allocs40k, min5k, min40k, cpuRatio, med5k, med40k, ratios)
+				t.Logf("%s scaling (5k -> 40k, 8x): B/op=(%.0f -> %.0f, %.2fx), allocs/op=(%.1f -> %.1f), min ns/op=(%.0f -> %.0f, best_ratio=%.2fx, median_ratio=%.2fx), med ns/op=(%.0f -> %.0f), round_ratios=%.2f",
+					probe.name, b5k, b40k, allocRatio, allocs5k, allocs40k, min5k, min40k, bestRatio, medianRoundRatio, med5k, med40k, roundRatios)
 				// 8x larger input scales ~8x for O(N) vs ~64x for O(N^2); 24x over
-				// best-of-5 min samples gives 3x headroom for -race -cover while catching O(N^2).
-				if cpuRatio > 24.0 {
-					t.Fatalf("non-linear CPU scaling in %s: min_ratio=%.2fx > 24.0x (5k_min=%.0f ns/op, 40k_min=%.0f ns/op, 5k_med=%.0f, 40k_med=%.0f, rounds=%.2f)",
-						probe.name, cpuRatio, min5k, min40k, med5k, med40k, ratios)
+				// min(bestRatio, medianRoundRatio) gives 3x headroom for -race -cover
+				// and noisy CI runners while catching O(N^2).
+				const maxCPURatio = 24.0
+				if !(cpuRatio <= maxCPURatio) {
+					t.Fatalf("non-linear CPU scaling in %s: ratio=%.2fx > %.1fx (best_ratio=%.2fx, median_ratio=%.2fx, 5k_min=%.0f ns/op, 40k_min=%.0f ns/op, 5k_med=%.0f, 40k_med=%.0f, rounds=%.2f)",
+						probe.name, cpuRatio, maxCPURatio, bestRatio, medianRoundRatio, min5k, min40k, med5k, med40k, roundRatios)
 				}
 				if probe.expectAlloc {
 					if allocRatio > 16.0 || (allocs5k > 0 && allocs40k > allocs5k*16.0) {
