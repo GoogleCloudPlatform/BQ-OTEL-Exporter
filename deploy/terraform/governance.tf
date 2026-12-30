@@ -167,7 +167,7 @@ resource "google_bigquery_table" "v_otel_spans_redacted" {
         ) AS instrumentation_scope,
         scope_schema_url,
         dropped_events_count,
-        dropped_links_count
+        dropped_links_count${var.schema_version == "1.1.0" ? ",\n  is_truncated" : ""}
       FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_spans_dedup.table_id}`
     EOT
   }
@@ -216,7 +216,7 @@ resource "google_bigquery_table" "v_otel_logs_redacted" {
         ) AS instrumentation_scope,
         scope_schema_url,
         log_name,
-        insert_id
+        insert_id${var.schema_version == "1.1.0" ? ",\n  is_truncated" : ""}
       FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs_dedup.table_id}`
     EOT
   }
