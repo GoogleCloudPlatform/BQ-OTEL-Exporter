@@ -264,15 +264,22 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 			t.Fatalf("activeBashCodeLinesChecked(multiline backtick cont) = %q, want final line set +e", lines)
 		}
 
-		if bashBin, err := exec.LookPath("bash"); err == nil {
+		t.Run("live_bash", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("POSIX bash reproducer check is Unix-only")
+			}
+			bashBin, err := exec.LookPath("bash")
+			if err != nil {
+				t.Skipf("bash not found in PATH: %v", err)
+			}
 			reproCtx, reproCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer reproCancel()
 			repro := "x=`echo 1\necho 2`\\\n; cat <<'EOF'\n\"\nEOF\nset +e\nfalse\necho BYPASSED"
-			out, runErr := newCleanBashCmd(reproCtx, bashBin, "-ec", repro).CombinedOutput()
+			out, runErr := newCleanBashCmd(reproCtx, bashBin, "--noprofile", "--norc", "-ec", repro).CombinedOutput()
 			if runErr != nil || !strings.Contains(string(out), "BYPASSED") {
 				t.Fatalf("bash -ec reproducer = (%q, %v), want BYPASSED output", out, runErr)
 			}
-		}
+		})
 	})
 
 	t.Run("arithMemo isolation and checkpoint top-level carry on continuations", func(t *testing.T) {
@@ -4492,28 +4499,6 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 				t.Fatalf("evalSyntaxProbe cached inconclusive launch error: %v", errSynCache)
 			}
 
-			if bashBin == "" {
-				return
-			}
-			if ok, err := evalSyntaxProbe(bashBin, make(map[string]bool), "if false; then fi"); err != nil || ok {
-				t.Fatalf("evalSyntaxProbe(invalid) = (%v, %v), want (false, nil)", ok, err)
-			}
-			if ok, err := runBashProbe(bashBin, false, "false"); err != nil || ok {
-				t.Fatalf("runBashProbe(false) = (%v, %v), want (false, nil)", ok, err)
-			}
-			if ok, err := runBashProbe(bashBin, false, "nonexistent_probe_cmd_xyz_123"); err == nil || ok {
-				t.Fatalf("runBashProbe(exit 127) = (%v, %v), want (false, non-nil error)", ok, err)
-			}
-			if ok, err := bashSupportsSyntax(redirArrShiftProbe("<(printf 1)")); err != nil || ok {
-				t.Fatalf("redirArrShiftProbe(procSubst) = (%v, %v), want (false, nil)", ok, err)
-			}
-			if ok, err := bashSupportsSyntax(redirArrShiftProbe(`echo >"out"`)); err != nil || ok {
-				t.Fatalf("redirArrShiftProbe(echo) = (%v, %v), want (false, nil)", ok, err)
-			}
-			if ok, err := runBashProbe(bashBin, false, `[ "$(LC_ALL=C type -t no_such_bash_kw_xyz)" = keyword ]`); err != nil || ok {
-				t.Fatalf("runtime missing keyword probe = (%v, %v), want (false, nil)", ok, err)
-			}
-
 			dedupEnv := cleanBashEnv("PATH=/custom/bin", "LC_ALL=en_US.UTF-8", "CUSTOM_FLAG=1")
 			var pathVals, lcVals, customVals []string
 			for _, kv := range dedupEnv {
@@ -4531,33 +4516,57 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 				t.Fatalf("cleanBashEnv did not deduplicate/replace keys cleanly: PATH=%v LC_ALL=%v CUSTOM_FLAG=%v env=%v", pathVals, lcVals, customVals, dedupEnv)
 			}
 
-			baselineSubshellOK, baselineSubshellErr := evalFeatureProbe(bashBin, make(map[bashFeature]bool), bashFeatCmdSubstSubshellParamParen)
-			if baselineSubshellErr != nil {
-				t.Fatalf("baseline bashFeatCmdSubstSubshellParamParen probe errored: %v", baselineSubshellErr)
-			}
+			t.Run("live_bash", func(t *testing.T) {
+				if bashBin == "" {
+					t.Skipf("skipping live bash probe checks: bash unavailable or unsupported OS (%s)", runtime.GOOS)
+				}
+				if ok, err := evalSyntaxProbe(bashBin, make(map[string]bool), "if false; then fi"); err != nil || ok {
+					t.Fatalf("evalSyntaxProbe(invalid) = (%v, %v), want (false, nil)", ok, err)
+				}
+				if ok, err := runBashProbe(bashBin, false, "false"); err != nil || ok {
+					t.Fatalf("runBashProbe(false) = (%v, %v), want (false, nil)", ok, err)
+				}
+				if ok, err := runBashProbe(bashBin, false, "nonexistent_probe_cmd_xyz_123"); err == nil || ok {
+					t.Fatalf("runBashProbe(exit 127) = (%v, %v), want (false, non-nil error)", ok, err)
+				}
+				if ok, err := bashSupportsSyntax(redirArrShiftProbe("<(printf 1)")); err != nil || ok {
+					t.Fatalf("redirArrShiftProbe(procSubst) = (%v, %v), want (false, nil)", ok, err)
+				}
+				if ok, err := bashSupportsSyntax(redirArrShiftProbe(`echo >"out"`)); err != nil || ok {
+					t.Fatalf("redirArrShiftProbe(echo) = (%v, %v), want (false, nil)", ok, err)
+				}
+				if ok, err := runBashProbe(bashBin, false, `[ "$(LC_ALL=C type -t no_such_bash_kw_xyz)" = keyword ]`); err != nil || ok {
+					t.Fatalf("runtime missing keyword probe = (%v, %v), want (false, nil)", ok, err)
+				}
 
-			poisonFile := filepath.Join(t.TempDir(), "poison.sh")
-			if err := os.WriteFile(poisonFile, []byte("echo POISON_BASH_ENV >&2\nexit 99\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("BASH_ENV", poisonFile)
-			t.Setenv("ENV", poisonFile)
-			t.Setenv("POSIXLY_CORRECT", "1")
-			t.Setenv("y", "POISON")
-			t.Setenv("seed", "POISON")
-			t.Setenv("x", "POISON")
-			envCtx, envCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer envCancel()
-			out, envErr := newCleanBashCmd(envCtx, bashBin, "--noprofile", "--norc", "-c", `printf '%s:%s:%s:%s' "${y:-clean}" "${seed:-clean}" "${POSIXLY_CORRECT:-clean}" "${BASH_ENV:-clean}"`).CombinedOutput()
-			if envErr != nil || string(out) != "clean:clean:clean:clean" {
-				t.Fatalf("newCleanBashCmd leaked caller environment: out=%q err=%v", out, envErr)
-			}
-			if ok, err := evalFeatureProbe(bashBin, make(map[bashFeature]bool), bashFeatCmdSubstSubshellParamParen); err != nil || ok != baselineSubshellOK {
-				t.Fatalf("poisoned env changed bashFeatCmdSubstSubshellParamParen: got (%v, %v), want baseline (%v, nil)", ok, err, baselineSubshellOK)
-			}
-			if ok, err := evalFeatureProbe(bashBin, make(map[bashFeature]bool), bashFeatArithParamBareLBrace); err != nil || !ok {
-				t.Fatalf("poisoned env broke Bash-3.2-compatible bashFeatArithParamBareLBrace: ok=%v err=%v", ok, err)
-			}
+				baselineSubshellOK, baselineSubshellErr := evalFeatureProbe(bashBin, make(map[bashFeature]bool), bashFeatCmdSubstSubshellParamParen)
+				if baselineSubshellErr != nil {
+					t.Fatalf("baseline bashFeatCmdSubstSubshellParamParen probe errored: %v", baselineSubshellErr)
+				}
+
+				poisonFile := filepath.Join(t.TempDir(), "poison.sh")
+				if err := os.WriteFile(poisonFile, []byte("echo POISON_BASH_ENV >&2\nexit 99\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("BASH_ENV", poisonFile)
+				t.Setenv("ENV", poisonFile)
+				t.Setenv("POSIXLY_CORRECT", "1")
+				t.Setenv("y", "POISON")
+				t.Setenv("seed", "POISON")
+				t.Setenv("x", "POISON")
+				envCtx, envCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer envCancel()
+				out, envErr := newCleanBashCmd(envCtx, bashBin, "--noprofile", "--norc", "-c", `printf '%s:%s:%s:%s' "${y:-clean}" "${seed:-clean}" "${POSIXLY_CORRECT:-clean}" "${BASH_ENV:-clean}"`).CombinedOutput()
+				if envErr != nil || string(out) != "clean:clean:clean:clean" {
+					t.Fatalf("newCleanBashCmd leaked caller environment: out=%q err=%v", out, envErr)
+				}
+				if ok, err := evalFeatureProbe(bashBin, make(map[bashFeature]bool), bashFeatCmdSubstSubshellParamParen); err != nil || ok != baselineSubshellOK {
+					t.Fatalf("poisoned env changed bashFeatCmdSubstSubshellParamParen: got (%v, %v), want baseline (%v, nil)", ok, err, baselineSubshellOK)
+				}
+				if ok, err := evalFeatureProbe(bashBin, make(map[bashFeature]bool), bashFeatArithParamBareLBrace); err != nil || !ok {
+					t.Fatalf("poisoned env broke Bash-3.2-compatible bashFeatArithParamBareLBrace: ok=%v err=%v", ok, err)
+				}
+			})
 		})
 
 		sim32Features := map[bashFeature]bool{
@@ -4798,45 +4807,44 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 						t.Fatalf("activeBashCodeLinesChecked(%q) unexpected error: %v", tc.script, err)
 					}
 				}
-				if bashBin == "" {
-					t.Logf("skipping live bash execution: bash unavailable or unsupported OS (%s)", runtime.GOOS)
-					return
-				}
-				for _, feat := range tc.reqBashFeatures {
-					ok, err := bashSupportsFeature(feat)
-					if err != nil {
-						t.Fatalf("bash feature probe %s failed: %v", feat, err)
+				t.Run("live_bash", func(t *testing.T) {
+					if bashBin == "" {
+						t.Skipf("skipping live bash execution: bash unavailable or unsupported OS (%s)", runtime.GOOS)
 					}
-					if !ok {
-						liveSkipped++
-						t.Logf("skipping live bash assertion on %s (%d.%d): unsupported feature %s", bashBin, bashMajor, bashMinor, feat)
-						return
+					for _, feat := range tc.reqBashFeatures {
+						ok, err := bashSupportsFeature(feat)
+						if err != nil {
+							t.Fatalf("bash feature probe %s failed: %v", feat, err)
+						}
+						if !ok {
+							liveSkipped++
+							t.Skipf("skipping live bash assertion on %s (%d.%d): unsupported feature %s", bashBin, bashMajor, bashMinor, feat)
+						}
 					}
-				}
-				for _, syn := range tc.reqBashSyntax {
-					ok, err := bashSupportsSyntax(syn)
-					if err != nil {
-						t.Fatalf("bash syntax probe %q failed: %v", syn, err)
+					for _, syn := range tc.reqBashSyntax {
+						ok, err := bashSupportsSyntax(syn)
+						if err != nil {
+							t.Fatalf("bash syntax probe %q failed: %v", syn, err)
+						}
+						if !ok {
+							liveSkipped++
+							t.Skipf("skipping live bash assertion on %s (%d.%d): unsupported syntax probe %q", bashBin, bashMajor, bashMinor, syn)
+						}
 					}
-					if !ok {
-						liveSkipped++
-						t.Logf("skipping live bash assertion on %s (%d.%d): unsupported syntax probe %q", bashBin, bashMajor, bashMinor, syn)
-						return
+					runCtx, runCancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer runCancel()
+					out, runErr := newCleanBashCmd(runCtx, bashBin, "--noprofile", "--norc", "-e", "-c", tc.script).CombinedOutput()
+					if tc.wantBashOK {
+						if runErr != nil {
+							t.Fatalf("bash failed unexpectedly: %v\n%s", runErr, out)
+						}
+						if got := string(out); got != tc.wantOut {
+							t.Fatalf("bash output = %q, want %q", got, tc.wantOut)
+						}
+					} else {
+						verifyBashNegativeExit(runCtx, t, "bash -e parity script", runErr, out)
 					}
-				}
-				runCtx, runCancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer runCancel()
-				out, runErr := newCleanBashCmd(runCtx, bashBin, "--noprofile", "--norc", "-e", "-c", tc.script).CombinedOutput()
-				if tc.wantBashOK {
-					if runErr != nil {
-						t.Fatalf("bash failed unexpectedly: %v\n%s", runErr, out)
-					}
-					if got := string(out); got != tc.wantOut {
-						t.Fatalf("bash output = %q, want %q", got, tc.wantOut)
-					}
-				} else {
-					verifyBashNegativeExit(runCtx, t, "bash -e parity script", runErr, out)
-				}
+				})
 			})
 		}
 		t.Run("bash_probe_ErrWaitDelay_and_negative_signal_exit_guards", func(t *testing.T) {
@@ -4855,52 +4863,57 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 					t.Fatalf("classifyBashProbeError(%s, ErrWaitDelay) = %q, want WaitDelay diagnostic aligned with failIfBoundedCommandTimedOut", kind, err.Error())
 				}
 			}
-			if runtime.GOOS == "windows" {
-				return
-			}
-			exe, err := os.Executable()
-			if err != nil {
-				t.Fatalf("os.Executable: %v", err)
-			}
-			advTmp := filepath.Join(t.TempDir(), "tmp$dollar `echo pwned` 'q' space")
-			if err := os.MkdirAll(advTmp, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			advExe := filepath.Join(advTmp, "repocheck$bin `echo pwned` 'q' space.exe")
-			if err := os.Symlink(exe, advExe); err != nil {
-				t.Fatal(err)
-			}
-			for _, tc := range []struct {
-				name       string
-				dir        string
-				helperExe  string
-				syntaxOnly bool
-			}{
-				{name: "standard_runtime", dir: t.TempDir(), helperExe: exe, syntaxOnly: false},
-				{name: "standard_syntax", dir: t.TempDir(), helperExe: exe, syntaxOnly: true},
-				{name: "adversarial_tmpdir_runtime", dir: filepath.Join(advTmp, "runtime"), helperExe: advExe, syntaxOnly: false},
-				{name: "adversarial_tmpdir_syntax", dir: filepath.Join(advTmp, "syntax"), helperExe: advExe, syntaxOnly: true},
-			} {
-				if err := os.MkdirAll(tc.dir, 0o755); err != nil {
+			t.Run("posix_waitdelay_shim", func(t *testing.T) {
+				if runtime.GOOS == "windows" {
+					t.Skip("POSIX shell shim and symlink ErrWaitDelay checks require a non-Windows host")
+				}
+				exe, err := os.Executable()
+				if err != nil {
+					t.Fatalf("os.Executable: %v", err)
+				}
+				advTmp := filepath.Join(t.TempDir(), "tmp$dollar `echo pwned` 'q' space")
+				if err := os.MkdirAll(advTmp, 0o755); err != nil {
 					t.Fatal(err)
 				}
-				pidFile := filepath.Join(tc.dir, "bash_probe_waitdelay.pid")
-				cleanupRecordedPID(t, pidFile)
-				shim := filepath.Join(tc.dir, "bash")
-				shimBody := buildBoundedHelperShimBody("spawner_holding_pipe", pidFile, tc.helperExe, true)
-				if err := os.WriteFile(shim, []byte(shimBody), 0o700); err != nil {
+				advExe := filepath.Join(advTmp, "repocheck$bin `echo pwned` 'q' space.exe")
+				if err := os.Symlink(exe, advExe); err != nil {
 					t.Fatal(err)
 				}
-				ok, probeErr := runBashProbeWithTimeouts(shim, tc.syntaxOnly, ":", 10*time.Second, 100*time.Millisecond)
-				if ok || !errors.Is(probeErr, exec.ErrWaitDelay) {
-					t.Fatalf("%s: runBashProbeWithTimeouts(syntaxOnly=%v) = (%v, %v), want (false, ErrWaitDelay)", tc.name, tc.syntaxOnly, ok, probeErr)
+				for _, tc := range []struct {
+					name       string
+					dir        string
+					helperExe  string
+					syntaxOnly bool
+				}{
+					{name: "standard_runtime", dir: t.TempDir(), helperExe: exe, syntaxOnly: false},
+					{name: "standard_syntax", dir: t.TempDir(), helperExe: exe, syntaxOnly: true},
+					{name: "adversarial_tmpdir_runtime", dir: filepath.Join(advTmp, "runtime"), helperExe: advExe, syntaxOnly: false},
+					{name: "adversarial_tmpdir_syntax", dir: filepath.Join(advTmp, "syntax"), helperExe: advExe, syntaxOnly: true},
+				} {
+					if err := os.MkdirAll(tc.dir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					pidFile := filepath.Join(tc.dir, "bash_probe_waitdelay.pid")
+					cleanupRecordedPID(t, pidFile)
+					shim := filepath.Join(tc.dir, "bash")
+					shimBody := buildBoundedHelperShimBody("spawner_holding_pipe", pidFile, tc.helperExe, true)
+					if err := os.WriteFile(shim, []byte(shimBody), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					ok, probeErr := runBashProbeWithTimeouts(shim, tc.syntaxOnly, ":", 10*time.Second, 100*time.Millisecond)
+					if ok || !errors.Is(probeErr, exec.ErrWaitDelay) {
+						t.Fatalf("%s: runBashProbeWithTimeouts(syntaxOnly=%v) = (%v, %v), want (false, ErrWaitDelay)", tc.name, tc.syntaxOnly, ok, probeErr)
+					}
+					if !strings.Contains(probeErr.Error(), "exited while a background process held stdout/stderr pipes open") ||
+						!strings.Contains(probeErr.Error(), "exec.ErrWaitDelay") {
+						t.Fatalf("%s: runBashProbeWithTimeouts(syntaxOnly=%v) err = %q, want WaitDelay diagnostic", tc.name, tc.syntaxOnly, probeErr.Error())
+					}
 				}
-				if !strings.Contains(probeErr.Error(), "exited while a background process held stdout/stderr pipes open") ||
-					!strings.Contains(probeErr.Error(), "exec.ErrWaitDelay") {
-					t.Fatalf("%s: runBashProbeWithTimeouts(syntaxOnly=%v) err = %q, want WaitDelay diagnostic", tc.name, tc.syntaxOnly, probeErr.Error())
+			})
+			t.Run("live_bash_signal_and_exit", func(t *testing.T) {
+				if bashBin == "" {
+					t.Skipf("skipping live bash signal/exit checks: bash unavailable or unsupported OS (%s)", runtime.GOOS)
 				}
-			}
-			if bashBin != "" {
 				sigCtx, sigCancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer sigCancel()
 				sigOut, sigErr := newCleanBashCmd(sigCtx, bashBin, "--noprofile", "--norc", "-c", "kill -TERM $$").CombinedOutput()
@@ -4920,7 +4933,7 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 				if fatalledExit {
 					t.Fatalf("positive non-zero exit unexpectedly triggered Fatalf: %s", msgExit)
 				}
-			}
+			})
 		})
 		t.Run("sim32_features_live_bash32_match", func(t *testing.T) {
 			if !shouldRunSim32LiveBash32(bashBin, bashHasVer, bashMajor, bashMinor) {
