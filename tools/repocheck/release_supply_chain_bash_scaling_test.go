@@ -264,15 +264,22 @@ func TestBashCmdSubstAndContinuationLinearScaling(t *testing.T) {
 			t.Fatalf("activeBashCodeLinesChecked(multiline backtick cont) = %q, want final line set +e", lines)
 		}
 
-		if bashBin, err := exec.LookPath("bash"); err == nil {
+		t.Run("live_bash", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("POSIX bash reproducer check is Unix-only")
+			}
+			bashBin, err := exec.LookPath("bash")
+			if err != nil {
+				t.Skipf("bash not found in PATH: %v", err)
+			}
 			reproCtx, reproCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer reproCancel()
 			repro := "x=`echo 1\necho 2`\\\n; cat <<'EOF'\n\"\nEOF\nset +e\nfalse\necho BYPASSED"
-			out, runErr := newCleanBashCmd(reproCtx, bashBin, "-ec", repro).CombinedOutput()
+			out, runErr := newCleanBashCmd(reproCtx, bashBin, "--noprofile", "--norc", "-ec", repro).CombinedOutput()
 			if runErr != nil || !strings.Contains(string(out), "BYPASSED") {
 				t.Fatalf("bash -ec reproducer = (%q, %v), want BYPASSED output", out, runErr)
 			}
-		}
+		})
 	})
 
 	t.Run("arithMemo isolation and checkpoint top-level carry on continuations", func(t *testing.T) {
