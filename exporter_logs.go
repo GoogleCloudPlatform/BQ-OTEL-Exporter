@@ -85,25 +85,16 @@ func (e *logsExporter) pushLogBatch(ctx context.Context, ld plog.Logs, appender 
 
 	transformStart := time.Now()
 	var (
-		encoded       [][]byte
-		recordIndex   []int
-		rejects       []transform.Rejection
-		drops         []transform.QuarantineEntry
-		rowToRecord   []int
-		candidateRows []int
+		encoded     [][]byte
+		recordIndex []int
+		rejects     []transform.Rejection
+		drops       []transform.QuarantineEntry
+		rowToRecord []int
 	)
 	if wireEnc, ok := e.enc.(*protoenc.Encoder); ok && wireEnc.SupportsStreaming(schema.SignalLogs) {
 		encoded, recordIndex, rejects, drops = transform.StreamLogRows(ld, opts, e.cfg.Write.MaxRowBytes, wireEnc)
 		e.recordRejections(ctx, destID, rejects, opID)
 		e.recordEncodeDrops(ctx, destID, drops, opID)
-		candidateRows = recordIndex
-		if len(drops) > 0 {
-			dropIdx := make([]int, len(drops))
-			for i, d := range drops {
-				dropIdx[i] = d.Index
-			}
-			candidateRows = mergeSortedIndices(recordIndex, dropIdx)
-		}
 	} else {
 		rows, rj := transform.LogRows(ld, opts)
 		rejects = rj
@@ -117,7 +108,11 @@ func (e *logsExporter) pushLogBatch(ctx context.Context, ld plog.Logs, appender 
 		for i, ri := range keptIndex {
 			recordIndex[i] = rowToRecord[ri]
 		}
-		candidateRows = rowToRecord
+		if len(drops) > 0 && len(keptIndex) > 0 && opts.SynthesizeInsertID {
+			encoded, recordIndex, drops = e.reconcileLogDropOrdinals(
+				ctx, destID, opID, ld, opts, rows, encoded, keptIndex, recordIndex, drops,
+			)
+		}
 	}
 	e.tel.RecordTransformDuration(ctx, schema.SignalLogs, time.Since(transformStart))
 
@@ -144,6 +139,10 @@ func (e *logsExporter) pushLogBatch(ctx context.Context, ld plog.Logs, appender 
 	// and with it its insert_id, only if the identical records ahead of it
 	// travel along.
 	//
+	// Permanently dropped ReasonRowBytes / ReasonSerialization rows never
+	// advance intra_batch_ordinal and stay out of candidates so they are never
+	// resurrected into consumererror.NewLogs retry payloads.
+	//
 	// When synthesize_insert_id is false or every retried record carries an
 	// explicit upstream insert_id, no retried record uses an ordinal hash, so
 	// both the redacted batch and peer widening are skipped.
@@ -154,7 +153,7 @@ func (e *logsExporter) pushLogBatch(ctx context.Context, ld plog.Logs, appender 
 	case transform.AllLogsHaveExplicitInsertIDWithLimits(ld, decision.retryableIndices, e.opts.InsertIDAttribute, e.opts.Limits):
 		retry = decision.retryableIndices
 	default:
-		candidates := validRecordIndices(candidateRows, decision.rowErrors)
+		candidates := validRecordIndices(recordIndex, decision.rowErrors)
 		if len(retryableOffloadIndices) > 0 {
 			candidates = mergeSortedIndices(candidates, retryableOffloadIndices)
 		}
@@ -169,4 +168,78 @@ func (e *logsExporter) pushLogBatch(ctx context.Context, ld plog.Logs, appender 
 		retry = transform.PreserveLogOrdinalPeersForContract(ldForPeers, candidates, decision.retryableIndices, e.opts)
 	}
 	return consumererror.NewLogs(decision.err, transform.SelectLogsWithMaxDepth(ld, retry, e.opts.Limits.MaxNestingDepth))
+}
+
+// reconcileLogDropOrdinals recomputes synthesized insert_id values across only
+// the surviving rows when encodeRows dropped one or more rows on the
+// non-streaming path, re-encoding only rows whose ordinal shifted.
+func (e *logsExporter) reconcileLogDropOrdinals(
+	ctx context.Context,
+	destID, opID string,
+	ld plog.Logs,
+	opts transform.Options,
+	rows []transform.Row,
+	encoded [][]byte,
+	keptIndex, recordIndex []int,
+	drops []transform.QuarantineEntry,
+) ([][]byte, []int, []transform.QuarantineEntry) {
+	ldForID := ld
+	if opts.Redactor != nil {
+		ldForID = opts.Redactor.CloneLogs(ld)
+	}
+	idOpts := e.opts
+	idOpts.Redactor = nil
+
+	for len(keptIndex) > 0 {
+		ids := transform.ResolveLogInsertIDsForIndices(ldForID, recordIndex, idOpts)
+		var extraDropped bool
+		nextEncoded := encoded[:0]
+		nextKept := keptIndex[:0]
+		nextRecord := recordIndex[:0]
+		for i, ri := range keptIndex {
+			newID := ids[i]
+			oldID, _ := rows[ri]["insert_id"].(string)
+			if newID == oldID {
+				nextEncoded = append(nextEncoded, encoded[i])
+				nextKept = append(nextKept, ri)
+				nextRecord = append(nextRecord, recordIndex[i])
+				continue
+			}
+			rows[ri]["insert_id"] = newID
+			b, err := e.enc.Encode(rows[ri])
+			if err != nil {
+				e.tel.RecordRejected(ctx, schema.SignalLogs, string(transform.ReasonSerialization), 1, e.routeMode())
+				e.logger.Debug("dropping row that failed serialization",
+					diag.Rejection(destID, opID, ri, string(transform.ReasonSerialization), "unknown", 0, 0)...)
+				drops = append(drops, transform.QuarantineEntry{
+					Rejection: transform.Rejection{Index: ri, Reason: transform.ReasonSerialization},
+					Detail:    err.Error(),
+				})
+				extraDropped = true
+				continue
+			}
+			if len(b) > e.cfg.Write.MaxRowBytes {
+				e.tel.RecordRejected(ctx, schema.SignalLogs, string(transform.ReasonRowBytes), 1, e.routeMode())
+				e.logger.Debug("dropping oversized row",
+					diag.Rejection(destID, opID, ri, string(transform.ReasonRowBytes), "unknown",
+						e.cfg.Write.MaxRowBytes, len(b))...)
+				drops = append(drops, transform.QuarantineEntry{
+					Rejection: transform.Rejection{
+						Index: ri, Reason: transform.ReasonRowBytes,
+						Limit: e.cfg.Write.MaxRowBytes, Actual: len(b),
+					},
+				})
+				extraDropped = true
+				continue
+			}
+			nextEncoded = append(nextEncoded, b)
+			nextKept = append(nextKept, ri)
+			nextRecord = append(nextRecord, recordIndex[i])
+		}
+		encoded, keptIndex, recordIndex = nextEncoded, nextKept, nextRecord
+		if !extraDropped {
+			break
+		}
+	}
+	return encoded, recordIndex, drops
 }

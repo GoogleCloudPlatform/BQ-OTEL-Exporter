@@ -310,32 +310,51 @@ func formatInsertIDV1(sum [32]byte) string {
 
 type fingerprinterV1 map[[32]byte]int
 
+func (f fingerprinterV1) peekLogInsertID(
+	h hash.Hash,
+	lr plog.LogRecord,
+	originDigest [32]byte,
+	onSHA256 func(),
+) (string, [32]byte) {
+	first := hashLogRecordDigestV1(h, lr, originDigest, 0, onSHA256)
+	ordinal := f[first]
+	if ordinal == 0 {
+		return formatInsertIDV1(first), first
+	}
+	return formatInsertIDV1(hashLogRecordDigestV1(h, lr, originDigest, ordinal, onSHA256)), first
+}
+
 func (f fingerprinterV1) nextLogInsertID(
 	h hash.Hash,
 	lr plog.LogRecord,
 	originDigest [32]byte,
 	onSHA256 func(),
 ) string {
-	first := hashLogRecordDigestV1(h, lr, originDigest, 0, onSHA256)
-	ordinal := f[first]
-	f[first] = ordinal + 1
-	if ordinal == 0 {
-		return formatInsertIDV1(first)
-	}
-	return formatInsertIDV1(hashLogRecordDigestV1(h, lr, originDigest, ordinal, onSHA256))
+	id, key := f.peekLogInsertID(h, lr, originDigest, onSHA256)
+	f.commit(key)
+	return id
 }
 
-func (f fingerprinterV1) nextMetricFingerprint(hashOrdinal func(int) [32]byte) string {
+func (f fingerprinterV1) peekMetricFingerprint(hashOrdinal func(int) [32]byte) (string, [32]byte) {
 	first := hashOrdinal(0)
 	ordinal := f[first]
-	f[first] = ordinal + 1
 	var sum [32]byte
 	if ordinal == 0 {
 		sum = first
 	} else {
 		sum = hashOrdinal(ordinal)
 	}
-	return schema.FingerprintPrefix + hex.EncodeToString(sum[:])
+	return schema.FingerprintPrefix + hex.EncodeToString(sum[:]), first
+}
+
+func (f fingerprinterV1) nextMetricFingerprint(hashOrdinal func(int) [32]byte) string {
+	fp, key := f.peekMetricFingerprint(hashOrdinal)
+	f.commit(key)
+	return fp
+}
+
+func (f fingerprinterV1) commit(key [32]byte) {
+	f[key]++
 }
 
 // AllLogsHaveExplicitInsertID reports whether every log record at indices in ld
@@ -462,17 +481,36 @@ func PreserveLogOrdinalPeersForContract(
 // sanitized string; ID-less records resolve to their synthesized "id1:..."
 // fingerprint when opts.SynthesizeInsertID is true, or "" when false.
 func ResolveLogInsertIDs(ld plog.Logs, opts Options) []string {
+	return resolveLogInsertIDs(ld, nil, opts)
+}
+
+// ResolveLogInsertIDsForIndices returns the insert_id for only the log records
+// at indices in ld, in flattened batch order, advancing intra-batch ordinals
+// solely across those surviving records.
+func ResolveLogInsertIDsForIndices(ld plog.Logs, indices []int, opts Options) []string {
+	if len(indices) == 0 {
+		return nil
+	}
+	return resolveLogInsertIDs(ld, indexSet(indices), opts)
+}
+
+func resolveLogInsertIDs(ld plog.Logs, only map[int]bool, opts Options) []string {
 	// Redact first so explicit insert_ids and synthesized digests match LogRows
 	// without mutating caller-owned ld.
 	ld = opts.Redactor.Logs(ld)
-	out := make([]string, 0, ld.LogRecordCount())
-	if cap(out) == 0 {
+	capOut := ld.LogRecordCount()
+	if only != nil && len(only) < capOut {
+		capOut = len(only)
+	}
+	out := make([]string, 0, capOut)
+	if capOut == 0 {
 		return out
 	}
 
 	var v1Fingerprints fingerprinterV1
 	var v1Hash hash.Hash
 
+	idx := -1
 	for _, rl := range ld.ResourceLogs().All() {
 		resource := rl.Resource()
 		resSchemaURL := rl.SchemaUrl()
@@ -482,6 +520,10 @@ func ResolveLogInsertIDs(ld plog.Logs, opts Options) []string {
 			var originDigest [32]byte
 			hasOrigin := false
 			for _, lr := range sl.LogRecords().All() {
+				idx++
+				if only != nil && !only[idx] {
+					continue
+				}
 				resolved, _ := resolveExplicitInsertID(lr.Attributes(), opts.InsertIDAttribute, opts.Limits)
 				if resolved == "" && opts.SynthesizeInsertID {
 					if v1Hash == nil {
