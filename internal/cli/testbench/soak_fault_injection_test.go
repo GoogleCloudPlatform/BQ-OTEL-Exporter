@@ -5510,6 +5510,33 @@ service:
 	verifyGoRace(2)
 }
 
+// deterministicDeadlineContext wraps a cancelable context whose Err() reports
+// context.DeadlineExceeded once trigger() is called, avoiding wall-clock sleep
+// timers in unit tests.
+type deterministicDeadlineContext struct {
+	context.Context
+	values context.Context
+}
+
+func newDeterministicDeadlineContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	return &deterministicDeadlineContext{
+		Context: ctx,
+		values:  context.WithoutCancel(ctx),
+	}, cancel
+}
+
+func (c *deterministicDeadlineContext) Err() error {
+	if c.Context.Err() != nil {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (c *deterministicDeadlineContext) Value(key any) any {
+	return c.values.Value(key)
+}
+
 func TestFaultScheduleRunnerPreservesNonContextErrorOnCancel(t *testing.T) {
 	t.Parallel()
 
@@ -5524,13 +5551,18 @@ func TestFaultScheduleRunnerPreservesNonContextErrorOnCancel(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		sentinelErr := errors.New("simulated startup failure on generation 1")
+		var called bool
 		runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
 			onCollectorRestart: func(context.Context) (bool, error) {
+				called = true
 				cancel()
 				return false, sentinelErr
 			},
 		})
 		runner.AdvanceTo(ctx, start, start.Add(10*time.Millisecond))
+		if !called {
+			t.Fatal("expected onCollectorRestart handler to be called")
+		}
 		got := runner.FirstError()
 		if got == nil || !errors.Is(got, sentinelErr) {
 			t.Fatalf("FirstError() = %v, want wrapped %q", got, sentinelErr)
@@ -5545,13 +5577,18 @@ func TestFaultScheduleRunnerPreservesNonContextErrorOnCancel(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
+		var called bool
 		runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
 			onCollectorRestart: func(context.Context) (bool, error) {
+				called = true
 				cancel()
 				return false, fmt.Errorf("replacement startup timed out: %w", context.DeadlineExceeded)
 			},
 		})
 		runner.AdvanceTo(ctx, start, start.Add(10*time.Millisecond))
+		if !called {
+			t.Fatal("expected onCollectorRestart handler to be called")
+		}
 		got := runner.FirstError()
 		if got == nil || !errors.Is(got, context.DeadlineExceeded) {
 			t.Fatalf("FirstError() = %v, want wrapped context.DeadlineExceeded", got)
@@ -5566,15 +5603,20 @@ func TestFaultScheduleRunnerPreservesNonContextErrorOnCancel(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		var sawCanceled bool
+		var called, sawCanceled bool
 		runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
 			onCollectorRestart: func(rCtx context.Context) (bool, error) {
+				called = true
 				cancel()
+				<-rCtx.Done()
 				sawCanceled = errors.Is(rCtx.Err(), context.Canceled)
 				return false, fmt.Errorf("phase shutdown: %w", rCtx.Err())
 			},
 		})
 		runner.AdvanceTo(ctx, start, start.Add(10*time.Millisecond))
+		if !called {
+			t.Fatal("expected onCollectorRestart handler to be called")
+		}
 		if !sawCanceled {
 			t.Fatal("expected handler context Err() to unwrap to context.Canceled")
 		}
@@ -5589,15 +5631,25 @@ func TestFaultScheduleRunnerPreservesNonContextErrorOnCancel(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseFaultSchedule: %v", err)
 		}
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
-		defer cancel()
+		ctx, expire := newDeterministicDeadlineContext(t.Context())
+		defer expire()
+		var called, sawDeadline bool
 		runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
 			onCollectorRestart: func(rCtx context.Context) (bool, error) {
+				called = true
+				expire()
 				<-rCtx.Done()
+				sawDeadline = errors.Is(rCtx.Err(), context.DeadlineExceeded)
 				return false, fmt.Errorf("phase deadline reached: %w", rCtx.Err())
 			},
 		})
 		runner.AdvanceTo(ctx, start, start.Add(10*time.Millisecond))
+		if !called {
+			t.Fatal("expected onCollectorRestart handler to be called")
+		}
+		if !sawDeadline {
+			t.Fatal("expected handler context Err() to unwrap to context.DeadlineExceeded")
+		}
 		if got := runner.FirstError(); got != nil {
 			t.Fatalf("FirstError() = %v, want nil when error matches expired ctx.Err()", got)
 		}
@@ -5609,18 +5661,24 @@ func TestFaultScheduleRunnerPreservesNonContextErrorOnCancel(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseFaultSchedule: %v", err)
 		}
-		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-		defer cancel()
+		ctx, expire := newDeterministicDeadlineContext(t.Context())
+		defer expire()
+		var called bool
 		runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
 			onCollectorRestart: func(rCtx context.Context) (bool, error) {
+				called = true
+				expire()
 				<-rCtx.Done()
-				indCtx, indCancel := context.WithTimeout(context.Background(), time.Nanosecond)
-				defer indCancel()
+				indCtx, indExpire := newDeterministicDeadlineContext(context.Background())
+				indExpire()
 				<-indCtx.Done()
 				return false, fmt.Errorf("metrics scrape: %w", indCtx.Err())
 			},
 		})
 		runner.AdvanceTo(ctx, start, start.Add(10*time.Millisecond))
+		if !called {
+			t.Fatal("expected onCollectorRestart handler to be called")
+		}
 		got := runner.FirstError()
 		if got == nil || !errors.Is(got, context.DeadlineExceeded) || !strings.Contains(got.Error(), "metrics scrape") {
 			t.Fatalf("FirstError() = %v, want wrapped independent metrics scrape context.DeadlineExceeded", got)
@@ -5633,24 +5691,263 @@ func TestFaultScheduleRunnerPreservesNonContextErrorOnCancel(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseFaultSchedule: %v", err)
 		}
-		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-		defer cancel()
-		var childMatchedDeadline bool
+		ctx, expire := newDeterministicDeadlineContext(t.Context())
+		defer expire()
+		var called, childMatchedDeadline bool
 		runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
 			onCollectorRestart: func(rCtx context.Context) (bool, error) {
+				called = true
 				childCtx, childCancel := context.WithTimeout(rCtx, time.Hour)
 				defer childCancel()
+				expire()
 				<-childCtx.Done()
 				childMatchedDeadline = errors.Is(childCtx.Err(), context.DeadlineExceeded)
 				return false, fmt.Errorf("wrapped: %w", childCtx.Err())
 			},
 		})
 		runner.AdvanceTo(ctx, start, start.Add(10*time.Millisecond))
+		if !called {
+			t.Fatal("expected onCollectorRestart handler to be called")
+		}
 		if !childMatchedDeadline {
 			t.Fatal("expected derived child context Err() to unwrap to context.DeadlineExceeded")
 		}
 		if got := runner.FirstError(); got != nil {
 			t.Fatalf("FirstError() = %v, want nil when derived child context error came from phase timeout", got)
+		}
+	})
+}
+
+func TestFaultHandlerContext(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cause_returns_phase_sentinel_and_preserves_user_values", func(t *testing.T) {
+		t.Parallel()
+		type ctxKey struct{}
+		parent, cancel := context.WithCancel(context.WithValue(t.Context(), ctxKey{}, "trace-42"))
+		defer cancel()
+
+		hCtx, stop := newFaultHandlerContext(parent)
+		defer stop()
+
+		if got := hCtx.Value(ctxKey{}); got != "trace-42" {
+			t.Fatalf("Value(ctxKey{}) = %v, want %q", got, "trace-42")
+		}
+		childCtx, childCancel := context.WithTimeout(hCtx, time.Hour)
+		defer childCancel()
+
+		cancel()
+		<-hCtx.Done()
+		<-childCtx.Done()
+
+		phaseErr := hCtx.phaseErr()
+		if phaseErr == nil {
+			t.Fatal("phaseErr() = nil after parent cancel")
+		}
+		if got := context.Cause(hCtx); !errors.Is(got, phaseErr) || !errors.Is(got, context.Canceled) {
+			t.Fatalf("context.Cause(hCtx) = %T(%v), want *faultPhaseContextError wrapping context.Canceled", got, got)
+		}
+		if got := context.Cause(childCtx); !errors.Is(got, phaseErr) || !errors.Is(got, context.Canceled) {
+			t.Fatalf("context.Cause(childCtx) = %T(%v), want *faultPhaseContextError wrapping context.Canceled", got, got)
+		}
+	})
+
+	t.Run("http_request_phase_cancel_suppressed_and_independent_timeout_preserved", func(t *testing.T) {
+		t.Parallel()
+		start := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+
+		t.Run("phase_cancel_via_http_transport_suppressed", func(t *testing.T) {
+			t.Parallel()
+			reqStarted := make(chan struct{})
+			var startedOnce sync.Once
+			srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				startedOnce.Do(func() { close(reqStarted) })
+				<-r.Context().Done()
+			}))
+			defer srv.Close()
+
+			sched, err := ParseFaultSchedule("collector_restart@10ms")
+			if err != nil {
+				t.Fatalf("ParseFaultSchedule: %v", err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			var called bool
+			runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+				onCollectorRestart: func(rCtx context.Context) (bool, error) {
+					called = true
+					var cancelWg sync.WaitGroup
+					cancelWg.Add(1)
+					go func() {
+						defer cancelWg.Done()
+						select {
+						case <-reqStarted:
+							cancel()
+						case <-rCtx.Done():
+						}
+					}()
+					req, reqErr := http.NewRequestWithContext(rCtx, http.MethodGet, srv.URL, nil)
+					if reqErr != nil {
+						cancel()
+						cancelWg.Wait()
+						return false, reqErr
+					}
+					resp, doErr := srv.Client().Do(req)
+					cancelWg.Wait()
+					if resp != nil {
+						_ = resp.Body.Close()
+					}
+					return false, doErr
+				},
+			})
+			runner.AdvanceTo(ctx, start, start.Add(10*time.Millisecond))
+			if !called {
+				t.Fatal("expected onCollectorRestart handler to be called")
+			}
+			if got := runner.FirstError(); got != nil {
+				t.Fatalf("FirstError() = %v, want nil when http.Transport cancels due to phase shutdown", got)
+			}
+		})
+
+		t.Run("independent_http_timeout_preserved_on_phase_timeout", func(t *testing.T) {
+			t.Parallel()
+			reqStarted := make(chan struct{})
+			var startedOnce sync.Once
+			srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				startedOnce.Do(func() { close(reqStarted) })
+				<-r.Context().Done()
+			}))
+			defer srv.Close()
+
+			sched, err := ParseFaultSchedule("collector_restart@10ms")
+			if err != nil {
+				t.Fatalf("ParseFaultSchedule: %v", err)
+			}
+			phaseCtx, expirePhase := newDeterministicDeadlineContext(t.Context())
+			defer expirePhase()
+
+			var called bool
+			runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+				onCollectorRestart: func(rCtx context.Context) (bool, error) {
+					called = true
+					indCtx, expireInd := newDeterministicDeadlineContext(context.Background())
+					defer expireInd()
+					var cancelWg sync.WaitGroup
+					cancelWg.Add(1)
+					go func() {
+						defer cancelWg.Done()
+						select {
+						case <-reqStarted:
+							expirePhase()
+							<-rCtx.Done()
+							expireInd()
+						case <-indCtx.Done():
+						}
+					}()
+					req, reqErr := http.NewRequestWithContext(indCtx, http.MethodGet, srv.URL, nil)
+					if reqErr != nil {
+						expireInd()
+						cancelWg.Wait()
+						return false, reqErr
+					}
+					resp, doErr := srv.Client().Do(req)
+					cancelWg.Wait()
+					if resp != nil {
+						_ = resp.Body.Close()
+					}
+					return false, doErr
+				},
+			})
+			runner.AdvanceTo(phaseCtx, start, start.Add(10*time.Millisecond))
+			if !called {
+				t.Fatal("expected onCollectorRestart handler to be called")
+			}
+			got := runner.FirstError()
+			if got == nil || !errors.Is(got, context.DeadlineExceeded) {
+				t.Fatalf("FirstError() = %v, want wrapped independent HTTP context.DeadlineExceeded", got)
+			}
+		})
+	})
+
+	t.Run("done_and_err_contract_already_canceled_parent", func(t *testing.T) {
+		t.Parallel()
+		parent, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		hCtx, stop := newFaultHandlerContext(parent)
+		defer stop()
+
+		select {
+		case <-hCtx.Done():
+		default:
+			t.Fatal("Done() must already be closed for an already-canceled parent")
+		}
+		if err := hCtx.Err(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Err() = %v, want wrapped context.Canceled", err)
+		}
+		if cause := context.Cause(hCtx); !errors.Is(cause, hCtx.phaseErr()) {
+			t.Fatalf("context.Cause(hCtx) = %T(%v), want *faultPhaseContextError", cause, cause)
+		}
+	})
+
+	t.Run("done_and_err_contract_concurrent_cancel_storm", func(t *testing.T) {
+		t.Parallel()
+		const iterations = 256
+		for i := range iterations {
+			parent, cancel := context.WithCancel(t.Context())
+			hCtx, stop := newFaultHandlerContext(parent)
+
+			var (
+				wg        sync.WaitGroup
+				violation atomic.Bool
+			)
+			for range 4 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for range 64 {
+						if hCtx.Err() != nil {
+							select {
+							case <-hCtx.Done():
+							default:
+								violation.Store(true)
+							}
+							return
+						}
+					}
+				}()
+			}
+			cancel()
+			<-hCtx.Done()
+			wg.Wait()
+			if violation.Load() {
+				stop()
+				t.Fatalf("iter %d: observed hCtx.Err() != nil while hCtx.Done() was still open", i)
+			}
+			if err := hCtx.Err(); err == nil || !errors.Is(err, hCtx.phaseErr()) {
+				stop()
+				t.Fatalf("iter %d: hCtx.Err() = %v after Done() closed, want phaseErr", i, err)
+			}
+			stop()
+		}
+	})
+
+	t.Run("stop_prevents_post_stop_cancellation", func(t *testing.T) {
+		t.Parallel()
+		parent, cancel := context.WithCancel(t.Context())
+		hCtx, stop := newFaultHandlerContext(parent)
+
+		stop()
+		cancel()
+
+		if err := hCtx.Err(); err != nil {
+			t.Fatalf("Err() = %v after stop(), want nil", err)
+		}
+		select {
+		case <-hCtx.Done():
+			t.Fatal("Done() closed after stop() was called before parent cancel")
+		default:
 		}
 	})
 }

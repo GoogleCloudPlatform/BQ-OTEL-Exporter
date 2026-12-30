@@ -418,54 +418,99 @@ func (e *faultPhaseContextError) Unwrap() error {
 }
 
 // faultHandlerContext wraps a fault-phase context with a per-invocation done
-// channel and unique *faultPhaseContextError pointer. Because Done() returns a
-// distinct channel from parent.Done(), derived child contexts propagate this
-// wrapper's Err() value rather than the parent's bare context.Canceled or
-// context.DeadlineExceeded singleton, allowing fireEvent to distinguish
-// phase-context termination from independent handler timeouts.
+// channel, a unique *faultPhaseContextError pointer, and a cancel-stripped value
+// lookup (context.WithoutCancel(parent)). Because Done() returns a distinct
+// channel from parent.Done() and Value() does not expose the parent's internal
+// cancelCtxKey, both derived child contexts and context.Cause (including
+// net/http.Transport) propagate this wrapper's *faultPhaseContextError rather
+// than the parent's bare context.Canceled or context.DeadlineExceeded
+// singleton.
 type faultHandlerContext struct {
-	parent context.Context
-	done   chan struct{}
-	err    atomic.Pointer[faultPhaseContextError]
+	parent  context.Context
+	values  context.Context
+	done    chan struct{}
+	err     atomic.Pointer[faultPhaseContextError]
+	mu      sync.Mutex
+	stopped bool
+	closed  bool
 }
 
 var _ context.Context = (*faultHandlerContext)(nil)
 
 func newFaultHandlerContext(parent context.Context) (*faultHandlerContext, func()) {
+	values := context.WithoutCancel(parent)
 	if parent.Done() == nil {
-		return &faultHandlerContext{parent: parent}, func() {}
+		return &faultHandlerContext{parent: parent, values: values}, func() {}
+	}
+	if parentErr := parent.Err(); parentErr != nil {
+		done := make(chan struct{})
+		c := &faultHandlerContext{
+			parent: parent,
+			values: values,
+			done:   done,
+			closed: true,
+		}
+		c.err.Store(&faultPhaseContextError{cause: parentErr})
+		close(done)
+		return c, func() {}
 	}
 	c := &faultHandlerContext{
 		parent: parent,
+		values: values,
 		done:   make(chan struct{}),
 	}
+	cbDone := make(chan struct{})
 	stop := context.AfterFunc(parent, func() {
-		_ = c.phaseErr()
-		close(c.done)
+		defer close(cbDone)
+		_ = c.cancelIfParentDone()
 	})
 	var stopOnce sync.Once
 	return c, func() {
 		stopOnce.Do(func() {
-			if !stop() {
-				<-c.done
+			stopped := stop()
+			c.mu.Lock()
+			c.stopped = true
+			c.mu.Unlock()
+			if !stopped {
+				<-cbDone
 			}
 		})
 	}
 }
 
-func (c *faultHandlerContext) phaseErr() *faultPhaseContextError {
-	if existing := c.err.Load(); existing != nil {
-		return existing
+func (c *faultHandlerContext) cancelIfParentDone() *faultPhaseContextError {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return c.err.Load()
+	}
+	if c.stopped {
+		return nil
 	}
 	cause := c.parent.Err()
 	if cause == nil {
 		return nil
 	}
 	wrapped := &faultPhaseContextError{cause: cause}
-	if c.err.CompareAndSwap(nil, wrapped) {
-		return wrapped
+	c.err.Store(wrapped)
+	c.closed = true
+	close(c.done)
+	return wrapped
+}
+
+func (c *faultHandlerContext) phaseErr() *faultPhaseContextError {
+	if c.done == nil {
+		return nil
 	}
-	return c.err.Load()
+	select {
+	case <-c.done:
+		return c.err.Load()
+	default:
+	}
+	if c.parent.Err() == nil {
+		return nil
+	}
+	return c.cancelIfParentDone()
 }
 
 func (c *faultHandlerContext) Deadline() (time.Time, bool) {
@@ -484,7 +529,7 @@ func (c *faultHandlerContext) Err() error {
 }
 
 func (c *faultHandlerContext) Value(key any) any {
-	return c.parent.Value(key)
+	return c.values.Value(key)
 }
 
 func (r *faultScheduleRunner) fireEvent(ctx context.Context, ruleIdx int, kind FaultEventKind, _ bool) {
