@@ -77,6 +77,7 @@ WITH
         OR JSON_VALUE(attributes, '$."gen_ai.system"') IS NOT NULL
         OR JSON_VALUE(attributes, '$."gen_ai.provider.name"') IS NOT NULL
         OR JSON_VALUE(attributes, '$."gcp.vertex.agent.invocation_id"') IS NOT NULL
+        OR JSON_VALUE(attributes, '$."gen_ai.evaluation.name"') IS NOT NULL
       )
   ),
   resolved AS (

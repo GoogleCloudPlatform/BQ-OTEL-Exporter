@@ -25,7 +25,10 @@
  * The time predicate sits in the same SELECT as the ROW_NUMBER window and
  * before it, so the time filter reaches the partitioned base table (including a
  * table that requires a partition filter) and cannot be crossed by the dedup
- * window. A span is assumed to keep the same start_time across redeliveries.
+ * window. On an incremental run, candidates whose (trace_id, service_name,
+ * span_id) already exists in stg_spans_dedup before window_start are skipped
+ * because ORDER BY start_time ASC guarantees the earlier staged row strictly
+ * dominates any later redelivery.
  */
 config {
   type: "incremental",
@@ -88,8 +91,16 @@ SELECT
   ) AS agent_path_name,
   gen_ai_usage_cache_read_input_tokens,
   gen_ai_usage_cache_creation_input_tokens
-FROM ${ref("v_gen_ai_spans")}
-WHERE start_time >= window_start
+FROM ${ref("v_gen_ai_spans")} AS s
+WHERE s.start_time >= window_start
+  ${when(incremental(), `AND NOT EXISTS (
+    SELECT 1
+    FROM ${self()} AS existing
+    WHERE existing.start_time < window_start
+      AND existing.trace_id = s.trace_id
+      AND existing.service_name IS NOT DISTINCT FROM s.service_name
+      AND existing.span_id = s.span_id
+  )`)}
 QUALIFY ROW_NUMBER() OVER (
   PARTITION BY trace_id, service_name, span_id
   ORDER BY start_time ASC, end_time DESC, span_name ASC, duration_nano DESC
