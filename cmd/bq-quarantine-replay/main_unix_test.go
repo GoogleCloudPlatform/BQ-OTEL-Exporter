@@ -158,9 +158,7 @@ func TestCLIUnixOutputBehavior(t *testing.T) {
 		if err := os.Chmod(outPath, 0o200); err != nil {
 			t.Fatal(err)
 		}
-		if _, readErr := os.ReadFile(outPath); !errors.Is(readErr, fs.ErrPermission) {
-			t.Fatalf("precondition ReadFile(0200 %s) = %v, want fs.ErrPermission", outPath, readErr)
-		}
+		requireMode0200Unreadable(t, outPath)
 		if err := os.WriteFile(inPath, []byte(filteredRec+matchingRec), 0o600); err != nil {
 			t.Fatal(err)
 		}
