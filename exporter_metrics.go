@@ -75,25 +75,16 @@ func (e *metricsExporter) pushMetricBatch(ctx context.Context, md pmetric.Metric
 
 	transformStart := time.Now()
 	var (
-		encoded        [][]byte
-		pointIndex     []int
-		rejects        []transform.Rejection
-		drops          []transform.QuarantineEntry
-		rowToPoint     []int
-		candidateCells []int
+		encoded    [][]byte
+		pointIndex []int
+		rejects    []transform.Rejection
+		drops      []transform.QuarantineEntry
+		rowToPoint []int
 	)
 	if wireEnc, ok := e.enc.(*protoenc.Encoder); ok && wireEnc.SupportsStreaming(schema.SignalMetrics) {
 		encoded, pointIndex, rejects, drops = transform.StreamMetricRows(md, opts, e.cfg.Write.MaxRowBytes, wireEnc)
 		e.recordRejections(ctx, destID, rejects, opID)
 		e.recordEncodeDrops(ctx, destID, drops, opID)
-		candidateCells = pointIndex
-		if len(drops) > 0 {
-			dropIdx := make([]int, len(drops))
-			for i, d := range drops {
-				dropIdx[i] = d.Index
-			}
-			candidateCells = mergeSortedIndices(pointIndex, dropIdx)
-		}
 	} else {
 		rows, rj := transform.MetricRows(md, opts)
 		rejects = rj
@@ -107,7 +98,11 @@ func (e *metricsExporter) pushMetricBatch(ctx context.Context, md pmetric.Metric
 		for i, ri := range keptIndex {
 			pointIndex[i] = rowToPoint[ri]
 		}
-		candidateCells = rowToPoint
+		if len(drops) > 0 && len(keptIndex) > 0 {
+			encoded, pointIndex, drops = e.reconcileMetricDropOrdinals(
+				ctx, destID, opID, md, opts, rows, encoded, keptIndex, pointIndex, drops,
+			)
+		}
 	}
 	e.tel.RecordTransformDuration(ctx, schema.SignalMetrics, time.Since(transformStart))
 
@@ -127,7 +122,10 @@ func (e *metricsExporter) pushMetricBatch(ctx context.Context, md pmetric.Metric
 	if len(decision.retryableIndices) == 0 {
 		return decision.err
 	}
-	candidates := validRecordIndices(candidateCells, decision.rowErrors)
+	// Permanently dropped ReasonRowBytes / ReasonSerialization rows never
+	// advance intra_batch_ordinal and must stay out of candidateCells so they
+	// are never resurrected into consumererror.NewMetrics retry payloads.
+	candidates := validRecordIndices(pointIndex, decision.rowErrors)
 	mdForPeers := md
 	if opts.Redactor != nil {
 		// Peer fingerprints must see the post-redaction content that MetricRows
@@ -138,4 +136,78 @@ func (e *metricsExporter) pushMetricBatch(ctx context.Context, md pmetric.Metric
 	}
 	retry := transform.PreserveMetricOrdinalPeersForContract(mdForPeers, candidates, decision.retryableIndices, e.opts)
 	return consumererror.NewMetrics(decision.err, transform.SelectMetricsWithMaxDepth(md, retry, e.opts.Limits.MaxNestingDepth))
+}
+
+// reconcileMetricDropOrdinals recomputes point_fingerprint across only the
+// surviving rows when encodeRows dropped one or more rows on the non-streaming
+// path, re-encoding only rows whose ordinal shifted.
+func (e *metricsExporter) reconcileMetricDropOrdinals(
+	ctx context.Context,
+	destID, opID string,
+	md pmetric.Metrics,
+	opts transform.Options,
+	rows []transform.Row,
+	encoded [][]byte,
+	keptIndex, pointIndex []int,
+	drops []transform.QuarantineEntry,
+) ([][]byte, []int, []transform.QuarantineEntry) {
+	mdForFP := md
+	if opts.Redactor != nil {
+		mdForFP = opts.Redactor.CloneMetrics(md)
+	}
+	fpOpts := e.opts
+	fpOpts.Redactor = nil
+
+	for len(keptIndex) > 0 {
+		fps := transform.ResolveMetricPointFingerprintsForIndices(mdForFP, pointIndex, fpOpts)
+		var extraDropped bool
+		nextEncoded := encoded[:0]
+		nextKept := keptIndex[:0]
+		nextPoint := pointIndex[:0]
+		for i, ri := range keptIndex {
+			newFP := fps[i]
+			oldFP, _ := rows[ri]["point_fingerprint"].(string)
+			if newFP == "" || newFP == oldFP {
+				nextEncoded = append(nextEncoded, encoded[i])
+				nextKept = append(nextKept, ri)
+				nextPoint = append(nextPoint, pointIndex[i])
+				continue
+			}
+			rows[ri]["point_fingerprint"] = newFP
+			b, err := e.enc.Encode(rows[ri])
+			if err != nil {
+				e.tel.RecordRejected(ctx, schema.SignalMetrics, string(transform.ReasonSerialization), 1, e.routeMode())
+				e.logger.Debug("dropping row that failed serialization",
+					diag.Rejection(destID, opID, ri, string(transform.ReasonSerialization), "unknown", 0, 0)...)
+				drops = append(drops, transform.QuarantineEntry{
+					Rejection: transform.Rejection{Index: ri, Reason: transform.ReasonSerialization},
+					Detail:    err.Error(),
+				})
+				extraDropped = true
+				continue
+			}
+			if len(b) > e.cfg.Write.MaxRowBytes {
+				e.tel.RecordRejected(ctx, schema.SignalMetrics, string(transform.ReasonRowBytes), 1, e.routeMode())
+				e.logger.Debug("dropping oversized row",
+					diag.Rejection(destID, opID, ri, string(transform.ReasonRowBytes), "unknown",
+						e.cfg.Write.MaxRowBytes, len(b))...)
+				drops = append(drops, transform.QuarantineEntry{
+					Rejection: transform.Rejection{
+						Index: ri, Reason: transform.ReasonRowBytes,
+						Limit: e.cfg.Write.MaxRowBytes, Actual: len(b),
+					},
+				})
+				extraDropped = true
+				continue
+			}
+			nextEncoded = append(nextEncoded, b)
+			nextKept = append(nextKept, ri)
+			nextPoint = append(nextPoint, pointIndex[i])
+		}
+		encoded, keptIndex, pointIndex = nextEncoded, nextKept, nextPoint
+		if !extraDropped {
+			break
+		}
+	}
+	return encoded, pointIndex, drops
 }
