@@ -133,8 +133,14 @@ const (
 	// attempt in List lets high retry counts complete across backoff sleeps
 	// without hiding the last completed HTTP error behind a shared page
 	// deadline, while streaming Open downloads remain governed by the caller's
-	// context.
+	// context once response headers arrive.
 	defaultGCSListPageTimeout = 60 * time.Second
+
+	// defaultGCSOpenResponseHeaderTimeout bounds how long each Cloud Storage
+	// object Open attempt waits for response headers (and any non-2xx error
+	// body) before aborting the attempt and retrying. Once 2xx response headers
+	// arrive, streaming body reads remain governed by the caller's context.
+	defaultGCSOpenResponseHeaderTimeout = 60 * time.Second
 
 	// maxListedFailures caps Report.Failures; Report.FailureCount keeps
 	// the total.
@@ -881,6 +887,11 @@ type sink struct {
 // observe the client options openSinks passes.
 var newWriteClient = managedwriter.NewClient
 
+// newWriteCredentials builds default Storage Write API credentials when
+// Config.WriteClientOptions is nil. Tests replace it to observe the detection
+// options and universe domain passed by openSinks.
+var newWriteCredentials = googlehttp.CredentialsForUniverse
+
 // sinkCloseTimeout bounds how long the deferred writer-close teardown returned
 // by openSinks waits for Storage Write API writers to close (after worker
 // shutdown) before canceling lifetimeCtx and closing the shared client. Tests
@@ -1012,15 +1023,22 @@ func openSinks(cfg Config) (map[string]*sink, func(), error) {
 	opts := cfg.WriteClientOptions
 	closeCreds := func() {}
 	if opts == nil {
-		creds, cleanup, err := googlehttp.Credentials(credentials.DetectOptions{
+		universe := strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN"))
+		// Leave DetectOptions.UniverseDomain empty so ADC keeps its declared
+		// universe_domain and fails closed on mismatch; pass universe as
+		// clientUniverse so metadata-server credentials verify it too.
+		creds, cleanup, err := newWriteCredentials(credentials.DetectOptions{
 			Scopes:           []string{bigqueryapi.BigqueryInsertdataScope},
 			UseSelfSignedJWT: true,
-		}, nil)
+		}, nil, nil, universe)
 		if err != nil {
 			return nil, nil, fmt.Errorf("loading credentials for the Storage Write API: %w", err)
 		}
 		closeCreds = cleanup
 		opts = []option.ClientOption{option.WithAuthCredentials(creds)}
+		if universe != "" {
+			opts = append(opts, option.WithUniverseDomain(universe))
+		}
 	}
 	opts = writeClientOptions(cfg.StreamPoolSize, opts)
 	// managedwriter keeps the constructor context for background work, so
@@ -1657,13 +1675,17 @@ func (b *batcher) preview(ctx context.Context, signal string, rows [][]byte) err
 // A request refused for some of its rows appended none of them, so the
 // valid rest is sent again at once. Transient failures are retried with
 // backoff up to MaxAttempts. A failure that tells the writer to rebuild its
-// stream gets one more attempt on a new stream; a permanent failure returns
-// a *PermanentError.
+// stream gets up to StreamPoolSize consecutive retries without progress so
+// every expired slot in the pool can be retired and replaced by a fresh
+// stream, stopping early once a freshly opened stream in the active failure
+// streak also fails (before tripping the writer's recreation cooldown); a
+// permanent failure returns a *PermanentError.
 func (r *run) appendRows(ctx context.Context, sk *sink, rows [][]byte) (acked, refused int, err error) {
 	pending := rows
 	backoff := r.cfg.RetryBackoff
 	attempts := 0
-	rebuilt := false
+	rebuilds := 0
+	maxRebuilds := max(r.cfg.StreamPoolSize, 1)
 	for {
 		out := sk.writer.Append(ctx, pending)
 		invalid := make(map[int]bool, len(out.RowErrors))
@@ -1674,19 +1696,27 @@ func (r *run) appendRows(ctx context.Context, sk *sink, rows [][]byte) (acked, r
 		}
 		refused += len(invalid)
 		var rest [][]byte
+		ackedNow := 0
 		for i, row := range pending {
 			switch {
 			case invalid[i]:
 			case out.IsAcked(i):
 				acked++
+				ackedNow++
 			default:
 				rest = append(rest, row)
 			}
 		}
 		pending = rest
+		if ackedNow > 0 {
+			rebuilds = 0
+		}
 		if v := out.Verdict; out.Err != nil && v.Class == bqi.Permanent {
-			if v.StreamRecreate && !rebuilt && len(pending) > 0 {
-				rebuilt = true
+			if v.StreamRecreate && rebuilds < maxRebuilds && len(pending) > 0 && !sk.writer.ImmediateStreamRecreatesExhausted() {
+				if cerr := ctx.Err(); cerr != nil {
+					return acked, refused, cerr
+				}
+				rebuilds++
 				continue
 			}
 			return acked, refused, &PermanentError{Table: sk.table, Label: v.Label, Err: out.Err}
@@ -1736,6 +1766,7 @@ type gcsStore struct {
 	maxBackoff           time.Duration
 	listMaxResponseBytes int64
 	listPageTimeout      time.Duration
+	openHeaderTimeout    time.Duration
 }
 
 type gcsListPage struct {
@@ -1747,9 +1778,25 @@ type gcsListPage struct {
 	NextPageToken string `json:"nextPageToken"`
 }
 
+func hasHTTPClientOption(opts []option.ClientOption) bool {
+	for _, opt := range opts {
+		if typ := reflect.TypeOf(opt); typ != nil && typ.Name() == "withHTTPClient" {
+			return true
+		}
+	}
+	return false
+}
+
 func newGCSStore(ctx context.Context, cfg Config, opts ...option.ClientOption) (*gcsStore, error) {
-	allOpts := make([]option.ClientOption, 0, len(opts)+1)
+	openHeaderTimeout := defaultGCSOpenResponseHeaderTimeout
+	if d := googlehttp.ConfiguredResponseHeaderTimeout(opts); d > 0 {
+		openHeaderTimeout = d
+	}
+	allOpts := make([]option.ClientOption, 0, len(opts)+2)
 	allOpts = append(allOpts, option.WithUserAgent(backfillClientAgent()))
+	if !hasHTTPClientOption(opts) {
+		allOpts = append(allOpts, googlehttp.WithResponseHeaderTimeout(defaultGCSOpenResponseHeaderTimeout))
+	}
 	allOpts = append(allOpts, opts...)
 	client, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{gcsReadOnlyScope}, allOpts...)
 	if err != nil {
@@ -1771,6 +1818,7 @@ func newGCSStore(ctx context.Context, cfg Config, opts ...option.ClientOption) (
 		maxBackoff:           cfg.RetryMaxBackoff,
 		listMaxResponseBytes: defaultGCSListMaxResponseBytes,
 		listPageTimeout:      defaultGCSListPageTimeout,
+		openHeaderTimeout:    openHeaderTimeout,
 	}, nil
 }
 
@@ -1810,6 +1858,13 @@ func (s *gcsStore) pageListTimeout() time.Duration {
 	return defaultGCSListPageTimeout
 }
 
+func (s *gcsStore) openResponseHeaderTimeout() time.Duration {
+	if s.openHeaderTimeout > 0 {
+		return s.openHeaderTimeout
+	}
+	return defaultGCSOpenResponseHeaderTimeout
+}
+
 func (s *gcsStore) List(ctx context.Context, bucket, prefix string, fn func(Object) error) error {
 	token := ""
 	for {
@@ -1841,7 +1896,7 @@ func (s *gcsStore) listPage(ctx context.Context, bucket, prefix, token string) (
 	}
 	u := fmt.Sprintf("%s/storage/v1/b/%s/o?%s", s.baseURL, url.PathEscape(bucket), q.Encode())
 	pageTimeout := s.pageListTimeout()
-	res, err := s.getWithAttemptTimeout(ctx, u, pageTimeout)
+	res, err := s.getWithAttemptTimeout(ctx, u, pageTimeout, false)
 	if err != nil {
 		return gcsListPage{}, err
 	}
@@ -1892,16 +1947,32 @@ func (s *gcsStore) listPage(ctx context.Context, bucket, prefix, token string) (
 	return page, nil
 }
 
+type cancelOnCloseReadCloser struct {
+	io.ReadCloser
+	cancel func()
+}
+
+func (c *cancelOnCloseReadCloser) Close() error {
+	err := c.ReadCloser.Close()
+	if c.cancel != nil {
+		c.cancel()
+	}
+	return err
+}
+
 func (s *gcsStore) Open(ctx context.Context, bucket string, obj Object) (io.ReadCloser, error) {
 	u := fmt.Sprintf("%s/storage/v1/b/%s/o/%s?alt=media", s.baseURL, url.PathEscape(bucket), url.PathEscape(obj.Name))
 	if obj.Generation != "" {
 		u += "&generation=" + url.QueryEscape(obj.Generation)
 	}
-	resp, err := s.get(ctx, u)
+	res, err := s.getWithAttemptTimeout(ctx, u, s.openResponseHeaderTimeout(), true)
 	if err != nil {
 		return nil, err
 	}
-	return resp.Body, nil
+	return &cancelOnCloseReadCloser{
+		ReadCloser: res.resp.Body,
+		cancel:     res.cancel,
+	}, nil
 }
 
 // gcsAttemptResponse carries a successful 2xx response together with the
@@ -1918,33 +1989,28 @@ type gcsAttemptResponse struct {
 	lastStatusErr error
 }
 
-// get sends a GET and retries throttling, server errors, and transport
-// failures.
-func (s *gcsStore) get(ctx context.Context, u string) (*http.Response, error) {
-	res, err := s.getWithAttemptTimeout(ctx, u, 0)
-	if err != nil {
-		return nil, err
-	}
-	// attemptTimeout == 0 returns a no-op cancel, leaving resp.Body governed by ctx.
-	res.cancel()
-	return res.resp, nil
-}
-
 // getWithAttemptTimeout sends a GET and retries transport failures,
 // per-attempt timeouts (except when a non-retryable HTTP status has already
 // been received, where definite 4xx responses fail immediately), and retryable
 // HTTP statuses until a 2xx response arrives or attempts are exhausted. When
-// attemptTimeout > 0, each HTTP attempt gets its own child timeout context
-// while backoff sleeps remain governed by ctx. Each call tracks the latest
-// retryable raw HTTP status locally in lastStatusErr (reset per call) and
-// surfaces it on the returned gcsAttemptResponse so post-header body-read or
-// decode failures can report prior retryable statuses. On 2xx success, the
-// caller performs the single-attempt body read outside the retry loop under the
-// returned attempt context, and must close resp.Body and invoke cancel.
+// attemptTimeout > 0 and headersOnly is false, each HTTP attempt gets its own
+// child timeout context covering both response headers and body read while
+// backoff sleeps remain governed by ctx. When attemptTimeout > 0 and
+// headersOnly is true, the per-attempt timer cancels attemptCtx only if
+// response headers (or a non-2xx error body) fail to arrive within
+// attemptTimeout; once 2xx response headers arrive, the timer is disarmed so
+// streaming body reads remain governed by ctx until cancel runs on body Close.
+// Each call tracks the latest retryable raw HTTP status locally in
+// lastStatusErr (reset per call) and surfaces it on the returned
+// gcsAttemptResponse so post-header body-read or decode failures can report
+// prior retryable statuses. On 2xx success, the caller performs the
+// single-attempt body read outside the retry loop under the returned attempt
+// context, and must close resp.Body and invoke cancel.
 func (s *gcsStore) getWithAttemptTimeout(
 	ctx context.Context,
 	u string,
 	attemptTimeout time.Duration,
+	headersOnly bool,
 ) (gcsAttemptResponse, error) {
 	totalAttempts := max(s.attempts, 1)
 	backoff := s.backoff
@@ -1952,23 +2018,54 @@ func (s *gcsStore) getWithAttemptTimeout(
 	for attempt := 1; ; attempt++ {
 		attemptCtx := ctx
 		attemptCancel := func() {}
+		disarmHeaderTimer := func() bool { return false }
 		if attemptTimeout > 0 {
-			attemptCtx, attemptCancel = context.WithTimeout(ctx, attemptTimeout)
+			if headersOnly {
+				attemptCtx, attemptCancel = context.WithCancel(ctx)
+				var (
+					headerMu       sync.Mutex
+					headersDone    bool
+					headerTimedOut bool
+				)
+				headerTimer := time.AfterFunc(attemptTimeout, func() {
+					headerMu.Lock()
+					if !headersDone {
+						headerTimedOut = true
+						attemptCancel()
+					}
+					headerMu.Unlock()
+				})
+				disarmHeaderTimer = func() bool {
+					headerMu.Lock()
+					headersDone = true
+					timedOut := headerTimedOut
+					headerMu.Unlock()
+					headerTimer.Stop()
+					return timedOut
+				}
+			} else {
+				attemptCtx, attemptCancel = context.WithTimeout(ctx, attemptTimeout)
+			}
 		}
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, u, nil)
 		if err != nil {
+			disarmHeaderTimer()
 			attemptCancel()
 			return gcsAttemptResponse{}, err
 		}
 		resp, err := s.client.Do(req)
 		switch {
 		case err != nil:
+			headerTimedOut := disarmHeaderTimer()
 			attemptErr := attemptCtx.Err()
 			attemptCancel()
 			if cerr := ctx.Err(); cerr != nil {
 				return gcsAttemptResponse{}, cerr
 			}
-			if attemptErr != nil {
+			switch {
+			case headerTimedOut:
+				err = formatHeaderTimeoutError(attempt, totalAttempts, attemptTimeout, context.DeadlineExceeded, lastStatusErr)
+			case attemptErr != nil:
 				if attempt >= totalAttempts && lastStatusErr != nil {
 					err = fmt.Errorf(
 						"attempt %d/%d timed out after %v: %w (last HTTP error: %w)",
@@ -1980,8 +2077,20 @@ func (s *gcsStore) getWithAttemptTimeout(
 						attempt, totalAttempts, attemptTimeout, attemptErr,
 					)
 				}
+			case errors.Is(err, context.DeadlineExceeded):
+				timeout := s.effectiveTransportHeaderTimeout(attemptTimeout, headersOnly)
+				err = formatHeaderTimeoutError(attempt, totalAttempts, timeout, err, lastStatusErr)
 			}
 		case resp.StatusCode >= 200 && resp.StatusCode < 300:
+			if disarmHeaderTimer() {
+				_ = resp.Body.Close()
+				attemptCancel()
+				if cerr := ctx.Err(); cerr != nil {
+					return gcsAttemptResponse{}, cerr
+				}
+				err = formatHeaderTimeoutError(attempt, totalAttempts, attemptTimeout, context.DeadlineExceeded, lastStatusErr)
+				break
+			}
 			return gcsAttemptResponse{
 				resp:          resp,
 				ctx:           attemptCtx,
@@ -1993,15 +2102,20 @@ func (s *gcsStore) getWithAttemptTimeout(
 		default:
 			statusErr, readErr := statusError(resp)
 			err = statusErr
+			headerTimedOut := disarmHeaderTimer()
 			attemptErr := attemptCtx.Err()
 			attemptCancel()
 			if cerr := ctx.Err(); cerr != nil {
 				return gcsAttemptResponse{}, cerr
 			}
-			if readErr != nil && attemptErr != nil {
+			if readErr != nil && (headerTimedOut || attemptErr != nil) {
+				timeoutCause := attemptErr
+				if headerTimedOut {
+					timeoutCause = context.DeadlineExceeded
+				}
 				err = fmt.Errorf(
 					"%w (error body read timed out on attempt %d/%d after %v: %w)",
-					err, attempt, totalAttempts, attemptTimeout, attemptErr,
+					err, attempt, totalAttempts, attemptTimeout, timeoutCause,
 				)
 			}
 			if !retryableStatus(resp.StatusCode) {
@@ -2026,6 +2140,48 @@ func retryableStatus(code int) bool {
 		return true
 	}
 	return false
+}
+
+func (s *gcsStore) effectiveTransportHeaderTimeout(attemptTimeout time.Duration, headersOnly bool) time.Duration {
+	timeout := attemptTimeout
+	if !headersOnly && s.openHeaderTimeout > 0 && (timeout == 0 || s.openHeaderTimeout < timeout) {
+		timeout = s.openHeaderTimeout
+	}
+	if s.client != nil {
+		if tr, ok := s.client.Transport.(*http.Transport); ok && tr.ResponseHeaderTimeout > 0 &&
+			(timeout == 0 || tr.ResponseHeaderTimeout < timeout) {
+			timeout = tr.ResponseHeaderTimeout
+		}
+		if s.client.Timeout > 0 && (timeout == 0 || s.client.Timeout < timeout) {
+			timeout = s.client.Timeout
+		}
+	}
+	return timeout
+}
+
+func formatHeaderTimeoutError(attempt, totalAttempts int, timeout time.Duration, cause, lastStatusErr error) error {
+	if timeout > 0 {
+		if attempt >= totalAttempts && lastStatusErr != nil {
+			return fmt.Errorf(
+				"attempt %d/%d timed out awaiting response headers after %v: %w (last HTTP error: %w)",
+				attempt, totalAttempts, timeout, cause, lastStatusErr,
+			)
+		}
+		return fmt.Errorf(
+			"attempt %d/%d timed out awaiting response headers after %v: %w",
+			attempt, totalAttempts, timeout, cause,
+		)
+	}
+	if attempt >= totalAttempts && lastStatusErr != nil {
+		return fmt.Errorf(
+			"attempt %d/%d timed out awaiting response headers: %w (last HTTP error: %w)",
+			attempt, totalAttempts, cause, lastStatusErr,
+		)
+	}
+	return fmt.Errorf(
+		"attempt %d/%d timed out awaiting response headers: %w",
+		attempt, totalAttempts, cause,
+	)
 }
 
 // statusError reads and closes an error response, keeping the service's

@@ -1153,6 +1153,41 @@ func hasWithoutAmbientClientCert(opts []option.ClientOption) bool {
 	return false
 }
 
+type withResponseHeaderTimeout struct {
+	internaloption.EmbeddableAdapter
+	timeout time.Duration
+}
+
+// WithResponseHeaderTimeout configures ResponseHeaderTimeout on the owned base
+// *http.Transport created by NewClient and NewImpersonationClient. It bounds
+// how long the transport waits for response headers after writing a request
+// without setting a whole-request http.Client.Timeout, so streaming response
+// bodies remain governed by the request context. A non-positive duration is a
+// no-op. If specified more than once, the last positive duration wins. Cannot
+// be combined with option.WithHTTPClient.
+func WithResponseHeaderTimeout(d time.Duration) option.ClientOption {
+	if d <= 0 {
+		return &withResponseHeaderTimeout{}
+	}
+	return &withResponseHeaderTimeout{timeout: d}
+}
+
+// ConfiguredResponseHeaderTimeout returns the last positive duration supplied
+// via WithResponseHeaderTimeout in opts, or 0 when unset.
+func ConfiguredResponseHeaderTimeout(opts []option.ClientOption) time.Duration {
+	return extractResponseHeaderTimeout(opts)
+}
+
+func extractResponseHeaderTimeout(opts []option.ClientOption) time.Duration {
+	var timeout time.Duration
+	for _, opt := range opts {
+		if w, ok := opt.(*withResponseHeaderTimeout); ok && w != nil && w.timeout > 0 {
+			timeout = w.timeout
+		}
+	}
+	return timeout
+}
+
 type withTLSConfig struct {
 	internaloption.EmbeddableAdapter
 	cfg *tls.Config
@@ -1275,6 +1310,9 @@ func newClientWithOptions(
 			if extractTLSConfig(opts) != nil {
 				return nil, "", nil, errors.New("googlehttp: WithTLSConfig cannot be combined with option.WithHTTPClient")
 			}
+			if extractResponseHeaderTimeout(opts) > 0 {
+				return nil, "", nil, errors.New("googlehttp: WithResponseHeaderTimeout cannot be combined with option.WithHTTPClient")
+			}
 			// A supplied client and its pools belong to the caller.
 			client, endpoint, err := htransport.NewClient(ctx, opts...)
 			if err == nil && clientTimeout > 0 {
@@ -1328,7 +1366,9 @@ func newClientWithOptions(
 		closeAuth()
 		return nil, "", nil, err
 	}
-	if responseHeaderTimeout > 0 && base.ResponseHeaderTimeout <= 0 {
+	if explicitHeaderTimeout := extractResponseHeaderTimeout(opts); explicitHeaderTimeout > 0 {
+		base.ResponseHeaderTimeout = explicitHeaderTimeout
+	} else if responseHeaderTimeout > 0 && base.ResponseHeaderTimeout <= 0 {
 		base.ResponseHeaderTimeout = responseHeaderTimeout
 	}
 	cleanup := func() {

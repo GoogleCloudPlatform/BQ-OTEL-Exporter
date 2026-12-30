@@ -3625,3 +3625,181 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 		})
 	})
 }
+
+func TestWithResponseHeaderTimeout(t *testing.T) {
+	resetAmbientAuthEnv(t)
+
+	t.Run("sets_transport_header_timeout_without_whole_request_timeout_and_last_positive_wins", func(t *testing.T) {
+		origNewAPITransport := newAPITransport
+		t.Cleanup(func() { newAPITransport = origNewAPITransport })
+
+		var capturedBase *http.Transport
+		newAPITransport = func(ctx context.Context, base http.RoundTripper, opts ...option.ClientOption) (http.RoundTripper, error) {
+			capturedBase = base.(*http.Transport)
+			return origNewAPITransport(ctx, base, opts...)
+		}
+
+		swapped := swapDefaultTransportForTest(t, func(tr *http.Transport) {
+			tr.ResponseHeaderTimeout = 0
+		})
+
+		opts := []option.ClientOption{
+			option.WithoutAuthentication(),
+			WithResponseHeaderTimeout(5 * time.Second),
+			WithResponseHeaderTimeout(0),
+			WithResponseHeaderTimeout(-time.Second),
+			WithResponseHeaderTimeout(12 * time.Second),
+		}
+		if got := ConfiguredResponseHeaderTimeout(opts); got != 12*time.Second {
+			t.Fatalf("ConfiguredResponseHeaderTimeout(opts) = %v, want 12s", got)
+		}
+		client, _, cleanup, err := NewClient(context.Background(), nil, opts...)
+		if err != nil {
+			t.Fatalf("NewClient() error = %v", err)
+		}
+		defer cleanup()
+
+		if client.Timeout != 0 {
+			t.Fatalf("client.Timeout = %v, want 0", client.Timeout)
+		}
+		if capturedBase == nil {
+			t.Fatal("expected base *http.Transport to be passed to newAPITransport")
+		}
+		if capturedBase.ResponseHeaderTimeout != 12*time.Second {
+			t.Fatalf("base.ResponseHeaderTimeout = %v, want 12s", capturedBase.ResponseHeaderTimeout)
+		}
+		if swapped.ResponseHeaderTimeout != 0 {
+			t.Fatalf("DefaultTransport.ResponseHeaderTimeout mutated to %v, want 0", swapped.ResponseHeaderTimeout)
+		}
+	})
+
+	t.Run("non_positive_duration_is_noop", func(t *testing.T) {
+		origNewAPITransport := newAPITransport
+		t.Cleanup(func() { newAPITransport = origNewAPITransport })
+
+		var capturedBase *http.Transport
+		newAPITransport = func(ctx context.Context, base http.RoundTripper, opts ...option.ClientOption) (http.RoundTripper, error) {
+			capturedBase = base.(*http.Transport)
+			return origNewAPITransport(ctx, base, opts...)
+		}
+
+		swapDefaultTransportForTest(t, func(tr *http.Transport) {
+			tr.ResponseHeaderTimeout = 0
+		})
+
+		opts := []option.ClientOption{
+			option.WithoutAuthentication(),
+			WithResponseHeaderTimeout(0),
+			WithResponseHeaderTimeout(-5 * time.Second),
+		}
+		if got := ConfiguredResponseHeaderTimeout(opts); got != 0 {
+			t.Fatalf("ConfiguredResponseHeaderTimeout(non-positive) = %v, want 0", got)
+		}
+		_, _, cleanup, err := NewClient(context.Background(), nil, opts...)
+		if err != nil {
+			t.Fatalf("NewClient() error = %v", err)
+		}
+		defer cleanup()
+
+		if capturedBase.ResponseHeaderTimeout != 0 {
+			t.Fatalf("base.ResponseHeaderTimeout = %v, want 0", capturedBase.ResponseHeaderTimeout)
+		}
+	})
+
+	t.Run("rejects_combination_with_WithHTTPClient", func(t *testing.T) {
+		_, _, cleanup, err := NewClient(
+			context.Background(),
+			nil,
+			option.WithHTTPClient(&http.Client{}),
+			WithResponseHeaderTimeout(5*time.Second),
+		)
+		if cleanup != nil {
+			cleanup()
+		}
+		if err == nil || !strings.Contains(err.Error(), "WithResponseHeaderTimeout cannot be combined with option.WithHTTPClient") {
+			t.Fatalf("NewClient(WithHTTPClient + WithResponseHeaderTimeout) err = %v, want rejection", err)
+		}
+	})
+
+	t.Run("times_out_stalled_headers_while_allowing_long_streaming_body", func(t *testing.T) {
+		releaseStall := make(chan struct{})
+		t.Cleanup(func() { close(releaseStall) })
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/stall" {
+				select {
+				case <-releaseStall:
+				case <-r.Context().Done():
+				}
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			for i := range 4 {
+				if i > 0 {
+					timer := time.NewTimer(45 * time.Millisecond)
+					select {
+					case <-timer.C:
+					case <-r.Context().Done():
+						timer.Stop()
+						return
+					}
+					timer.Stop()
+				}
+				_, _ = io.WriteString(w, "chunk-")
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		client, _, cleanup, err := NewClient(
+			context.Background(),
+			nil,
+			option.WithoutAuthentication(),
+			option.WithEndpoint(srv.URL),
+			WithResponseHeaderTimeout(50*time.Millisecond),
+		)
+		if err != nil {
+			t.Fatalf("NewClient() error = %v", err)
+		}
+		defer cleanup()
+
+		stallCtx, cancelStall := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelStall()
+		reqStall, err := http.NewRequestWithContext(stallCtx, http.MethodGet, srv.URL+"/stall", nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext(stall): %v", err)
+		}
+		start := time.Now()
+		respStall, err := client.Do(reqStall)
+		if respStall != nil {
+			_ = respStall.Body.Close()
+		}
+		if err == nil {
+			t.Fatal("stalled-header request succeeded, want timeout error")
+		}
+		if stallCtx.Err() != nil {
+			t.Fatalf("stalled-header request hit outer context deadline (%v) instead of ResponseHeaderTimeout: %v", time.Since(start), err)
+		}
+
+		streamCtx, cancelStream := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancelStream()
+		reqStream, err := http.NewRequestWithContext(streamCtx, http.MethodGet, srv.URL+"/stream", nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext(stream): %v", err)
+		}
+		respStream, err := client.Do(reqStream)
+		if err != nil {
+			t.Fatalf("streaming request failed: %v", err)
+		}
+		defer func() { _ = respStream.Body.Close() }()
+		got, err := io.ReadAll(respStream.Body)
+		if err != nil {
+			t.Fatalf("reading streaming body: %v", err)
+		}
+		if want := "chunk-chunk-chunk-chunk-"; string(got) != want {
+			t.Fatalf("streaming body = %q, want %q", string(got), want)
+		}
+	})
+}

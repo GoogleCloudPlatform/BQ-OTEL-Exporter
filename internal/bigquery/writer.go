@@ -2418,6 +2418,25 @@ func (w *Writer) creationsRefused() bool {
 	return refused
 }
 
+// ImmediateStreamRecreatesExhausted reports whether the active stream
+// recreation failure streak has already exhausted its immediate recreation
+// allowance (for example, a freshly created stream opened after the streak
+// began also failed with a stream-recreation verdict). Retiring any number of
+// pre-existing streams opened before the streak started keeps this false; a
+// subsequent failure on a newly created stream turns it true before the next
+// creation would enter governor cooldown. A clean acknowledgement ends the
+// streak so it returns false again.
+func (w *Writer) ImmediateStreamRecreatesExhausted() bool {
+	g := w.gov()
+	if !g.recreateStreak.Load() {
+		return false
+	}
+	g.recreateMu.Lock()
+	exhausted := g.consecutiveRecreateFailures >= immediateStreamRecreates
+	g.recreateMu.Unlock()
+	return exhausted
+}
+
 // creationRefusalWait reports whether the governor refuses stream creation now
 // and, when a cooldown alone is holding creations back (no probe in flight),
 // how long remains until that cooldown expires.
