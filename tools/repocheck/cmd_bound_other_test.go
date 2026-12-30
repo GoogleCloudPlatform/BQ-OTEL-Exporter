@@ -24,3 +24,7 @@ func configureBoundedCommand(cmd *exec.Cmd, waitDelay time.Duration) {
 func detachSessionIfSupported() error {
 	return nil
 }
+
+func verifyEscapedSessionLeader(int) error {
+	return nil
+}
