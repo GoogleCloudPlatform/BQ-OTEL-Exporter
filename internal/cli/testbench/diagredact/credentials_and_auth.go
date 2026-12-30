@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"net/netip"
 	"net/url"
 	"os"
@@ -4118,8 +4119,13 @@ func unwrapHTTPAuthQuoteToken(tok string) (inner string, quoted bool) {
 	if bs > 0 && bs%2 == 1 && bs < len(tok) && tok[bs] == '"' {
 		qLen := bs + 1
 		if len(tok) >= 2*qLen && tok[len(tok)-1] == '"' {
-			delim := tok[:qLen]
-			if strings.HasSuffix(tok, delim) && (len(tok) == 2*qLen || tok[len(tok)-qLen-1] != '\\') {
+			trailEnd := len(tok) - 1
+			trailStart := trailEnd
+			for trailStart > qLen && tok[trailStart-1] == '\\' {
+				trailStart--
+			}
+			trailBS := trailEnd - trailStart
+			if trailBS == bs || (isJSONEscapedQuoteBS(bs) && classifyJSONEscapedQuoteBS(trailBS, bs) == jsonEscapedQuoteClose) {
 				return tok[qLen : len(tok)-qLen], true
 			}
 		}
@@ -5426,7 +5432,7 @@ func isDirectColonClosingOuterQuoteDelim(line string, afterIdx int, quoteByte by
 		return true
 	}
 	b := line[afterIdx]
-	if b == ' ' || b == '\t' || b == ',' || b == '}' || b == ']' || b == ')' || b == ';' || b == ':' {
+	if b == ' ' || b == '\t' || b == '\r' || b == ',' || b == '}' || b == ']' || b == ')' || b == ';' || b == ':' {
 		return true
 	}
 	if escaped {
@@ -5450,7 +5456,227 @@ func endsWithLogfmtKeyEq(s string) bool {
 	return !inc && kEnd > tokStart && kEnd == len(s)-1
 }
 
+const (
+	safeEscapedLogfmtStateUnknown    uint8 = 0
+	safeEscapedLogfmtStateFraming    uint8 = 1
+	safeEscapedLogfmtStateBenignOnly uint8 = 2
+	safeEscapedLogfmtStateUnsafe     uint8 = 3
+)
+
+func isDirectColonEscapedQuoteStart(line string, pos, eol int) bool {
+	if pos >= eol || line[pos] != '\\' {
+		return false
+	}
+	k := pos
+	for k < eol && line[k] == '\\' {
+		k++
+	}
+	bs := k - pos
+	return bs > 0 && bs%2 == 1 && k < eol && line[k] == '"' && isJSONEscapedQuoteBS(bs)
+}
+
+func isShallowerClosingEscapedOuterQuoteAt(line string, idx, baseBS int, jsonState *colonJSONContainerScanState) bool {
+	if idx >= len(line) || line[idx] != '\\' {
+		return false
+	}
+	m := idx
+	for m < len(line) && line[m] == '\\' {
+		m++
+	}
+	bs := m - idx
+	if m >= len(line) || line[m] != '"' || bs%2 != 1 {
+		return false
+	}
+	candBaseBS := ((bs + 1) & -(bs + 1)) - 1
+	return isJSONEscapedQuoteBS(candBaseBS) && candBaseBS < baseBS &&
+		isClosingEscapedOuterQuoteOrControlAtWithState(line, idx, candBaseBS, jsonState)
+}
+
+func isValidDirectColonQuotedCloseDelim(line string, endIdx, eol int) bool {
+	if endIdx >= eol {
+		return true
+	}
+	b := line[endIdx]
+	if isHardIAPTokenDelim(b) || isEscapedJSONIAPDelim(line, endIdx) {
+		return true
+	}
+	if b == '.' || b == ':' {
+		return endIdx+1 >= eol ||
+			isHardIAPTokenDelim(line[endIdx+1]) ||
+			isEscapedJSONIAPDelim(line, endIdx+1)
+	}
+	return false
+}
+
+func isSafeFollowingEscapedLogfmtKVChain(line string, start, eol, baseBS int, jsonState *colonJSONContainerScanState) bool {
+	type safeLogfmtStep struct {
+		key       uint64
+		isFraming bool
+	}
+	useMemo := jsonState != nil && isJSONEscapedQuoteBS(baseBS)
+	var visited []safeLogfmtStep
+	storeResult := func(tailState uint8) bool {
+		if useMemo && len(visited) > 0 {
+			if jsonState.safeLogfmtChain == nil {
+				jsonState.safeLogfmtChain = make(map[uint64]uint8)
+			}
+		}
+		curState := tailState
+		for i := len(visited) - 1; i >= 0; i-- {
+			if curState == safeEscapedLogfmtStateUnsafe {
+				if useMemo {
+					jsonState.safeLogfmtChain[visited[i].key] = safeEscapedLogfmtStateUnsafe
+				}
+				continue
+			}
+			if visited[i].isFraming || curState == safeEscapedLogfmtStateFraming {
+				curState = safeEscapedLogfmtStateFraming
+			} else {
+				curState = safeEscapedLogfmtStateBenignOnly
+			}
+			if useMemo {
+				jsonState.safeLogfmtChain[visited[i].key] = curState
+			}
+		}
+		return curState == safeEscapedLogfmtStateFraming
+	}
+	failAt := func(key uint64, hasKey bool) bool {
+		if useMemo && hasKey {
+			if jsonState.safeLogfmtChain == nil {
+				jsonState.safeLogfmtChain = make(map[uint64]uint8)
+			}
+			jsonState.safeLogfmtChain[key] = safeEscapedLogfmtStateUnsafe
+		}
+		return storeResult(safeEscapedLogfmtStateUnsafe)
+	}
+
+	p := start
+	for p < eol {
+		p, _ = skipEscapedJSONWhitespace(line[:eol], p, baseBS)
+		if p >= eol || line[p] == '"' || isShallowerClosingEscapedOuterQuoteAt(line[:eol], p, baseBS, jsonState) {
+			if len(visited) == 0 {
+				return false
+			}
+			return storeResult(safeEscapedLogfmtStateBenignOnly)
+		}
+		var memoKey uint64
+		if useMemo {
+			memoKey = escapedJSONContainerKey(p, baseBS)
+			if jsonState.safeLogfmtChain != nil {
+				if cached := jsonState.safeLogfmtChain[memoKey]; cached != safeEscapedLogfmtStateUnknown {
+					return storeResult(cached)
+				}
+			}
+		}
+		if line[p] == '\\' {
+			return failAt(memoKey, true)
+		}
+		kEnd, inc := scanLogfmtKeyEnd(line[:eol], p, eol)
+		if inc || kEnd <= p || kEnd >= eol || line[kEnd] != '=' || isTrailingBase64PaddingEqAt(line, kEnd) {
+			return failAt(memoKey, true)
+		}
+		keyPart := line[p:kEnd]
+		isFramingKey := isLogfmtFramingOrSafeKey("", strings.ToLower(keyPart))
+		isBenignTagKey := !isFramingKey && isBenignSingleSpaceDirectColonLogfmtKey(keyPart)
+		if !isFramingKey && !isBenignTagKey {
+			return failAt(memoKey, true)
+		}
+		valStart := kEnd + 1
+		if valStart >= eol {
+			return failAt(memoKey, true)
+		}
+		var valStr string
+		var nextPos int
+		switch line[valStart] {
+		case '\\':
+			endPos, ok := scanEscapedJSONStringEnd(line, valStart, baseBS, eol)
+			if !ok {
+				return failAt(memoKey, true)
+			}
+			openEnd := valStart + baseBS + 1
+			closeStart := endPos - 1 - baseBS
+			if closeStart < openEnd {
+				return failAt(memoKey, true)
+			}
+			valStr = line[openEnd:closeStart]
+			nextPos = endPos
+		case '\'':
+			closePos := -1
+			for q := valStart + 1; q < eol; q++ {
+				if line[q] == '\\' || line[q] == '"' {
+					return failAt(memoKey, true)
+				}
+				if line[q] == '\'' {
+					closePos = q
+					break
+				}
+			}
+			if closePos < 0 {
+				return failAt(memoKey, true)
+			}
+			valStr = line[valStart+1 : closePos]
+			nextPos = closePos + 1
+		case '"':
+			return failAt(memoKey, true)
+		default:
+			valEnd := valStart
+			for valEnd < eol && line[valEnd] != ' ' && line[valEnd] != '\t' &&
+				line[valEnd] != ',' && line[valEnd] != ';' && line[valEnd] != '"' &&
+				line[valEnd] != '\'' && line[valEnd] != '\\' &&
+				line[valEnd] != ')' && line[valEnd] != '}' && line[valEnd] != ']' {
+				valEnd++
+			}
+			if valEnd == valStart {
+				return failAt(memoKey, true)
+			}
+			valStr = line[valStart:valEnd]
+			nextPos = valEnd
+		}
+		if isFramingKey {
+			if !isSafeDirectColonTrailingLogfmtValue(keyPart, valStr, false) {
+				return failAt(memoKey, true)
+			}
+		} else if !isBenignSingleSpaceDirectColonLogfmtValue(valStr) {
+			return failAt(memoKey, true)
+		}
+		if nextPos < eol {
+			afterSep, _ := skipEscapedJSONWhitespace(line[:eol], nextPos, baseBS)
+			if afterSep == nextPos && line[nextPos] != '"' && line[nextPos] != '\\' {
+				return failAt(memoKey, true)
+			}
+		}
+		visited = append(visited, safeLogfmtStep{key: memoKey, isFraming: isFramingKey})
+		p = nextPos
+	}
+	if len(visited) == 0 {
+		return false
+	}
+	return storeResult(safeEscapedLogfmtStateBenignOnly)
+}
+
+func isBareEscapedJSONSeparatorBeforeValue(line string, start, quotePos, endIdx, eol, baseBS int, allowWhitespaceOnly bool, jsonState *colonJSONContainerScanState) bool {
+	if baseBS <= 0 {
+		return false
+	}
+	if !isEscapedJSONSeparatorBetween(line, start, quotePos, baseBS) &&
+		(!allowWhitespaceOnly || !isEscapedJSONWhitespaceOnlyBetween(line, start, quotePos, baseBS)) {
+		return false
+	}
+	next, _ := skipEscapedJSONWhitespace(line[:eol], endIdx, baseBS)
+	if next > endIdx && next < eol && isSafeFollowingEscapedLogfmtKVChain(line, next, eol, baseBS, jsonState) {
+		return false
+	}
+	if _, ok := scanEscapedJSONStringEnd(line, quotePos, baseBS, eol); ok {
+		return true
+	}
+	return next < eol && line[next] != '"' && !isShallowerClosingEscapedOuterQuoteAt(line[:eol], next, baseBS, jsonState)
+}
+
 func matchDirectColonQuotedValueEnd(line string, afterIdx int, quoteByte byte, escBS int, inOuterDoubleQuote bool) (int, bool) {
+	return matchDirectColonQuotedValueEndWithState(line, afterIdx, quoteByte, escBS, inOuterDoubleQuote, 0, nil)
+}
+
+func matchDirectColonQuotedValueEndWithState(line string, afterIdx int, quoteByte byte, escBS int, inOuterDoubleQuote bool, outerEscBS int, jsonState *colonJSONContainerScanState) (int, bool) {
 	eol := stripSingleTrailingCR(line, len(line))
 	if afterIdx >= eol {
 		return 0, false
@@ -5460,7 +5686,17 @@ func matchDirectColonQuotedValueEnd(line string, afterIdx int, quoteByte byte, e
 	switch {
 	case escBS > 0:
 		rel = findClosingJSONEscapedQuoteWithBS(line[afterIdx:eol], escBS)
-		closeLen = escBS + 1
+		if rel >= 0 {
+			qEnd := afterIdx + rel
+			for qEnd < eol && line[qEnd] == '\\' {
+				qEnd++
+			}
+			if qEnd < eol && line[qEnd] == '"' {
+				closeLen = qEnd + 1 - (afterIdx + rel)
+			} else {
+				rel = -1
+			}
+		}
 	case quoteByte == '"':
 		rel = findClosingDoubleQuoteOnLine(line[afterIdx:eol])
 		closeLen = 1
@@ -5468,8 +5704,27 @@ func matchDirectColonQuotedValueEnd(line string, afterIdx int, quoteByte byte, e
 		if inOuterDoubleQuote {
 			rel = -1
 			for p := afterIdx; p < eol; {
-				if line[p] == '\\' && p+1 < eol {
-					p += 2
+				if line[p] == '\\' {
+					m := p
+					for m < eol && line[m] == '\\' {
+						m++
+					}
+					candBS := m - p
+					if m < eol && line[m] == '"' {
+						if candBS%2 == 0 {
+							break
+						}
+						if outerEscBS > 0 && isClosingEscapedOuterQuoteOrControlAtWithState(line[:eol], p, outerEscBS, jsonState) {
+							break
+						}
+						p = m + 1
+						continue
+					}
+					if candBS%2 == 1 && m < eol {
+						p = m + 1
+					} else {
+						p = m
+					}
 					continue
 				}
 				if line[p] == '"' {
@@ -5494,11 +5749,16 @@ func matchDirectColonQuotedValueEnd(line string, afterIdx int, quoteByte byte, e
 		return 0, false
 	}
 	endIdx := afterIdx + rel + closeLen
-	validClose := endIdx >= eol ||
-		isHardIAPTokenDelim(line[endIdx]) ||
-		isEscapedJSONIAPDelim(line, endIdx) ||
-		line[endIdx] == '.' || line[endIdx] == ':'
-	if !validClose {
+	if escBS > 0 {
+		escBaseBS := ((escBS + 1) & -(escBS + 1)) - 1
+		if isEscapedJSONWhitespaceOnlyBetween(line, afterIdx, afterIdx+rel, escBaseBS) {
+			return 0, false
+		}
+		if isBareEscapedJSONSeparatorBeforeValue(line, afterIdx, afterIdx+rel, endIdx, eol, escBaseBS, false, jsonState) {
+			return 0, false
+		}
+	}
+	if !isValidDirectColonQuotedCloseDelim(line, endIdx, eol) {
 		return 0, false
 	}
 	if looksLikeFollowingLogfmtKV(innerTrim, 0) || endsWithLogfmtKeyEq(innerTrim) {
@@ -5507,31 +5767,64 @@ func matchDirectColonQuotedValueEnd(line string, afterIdx int, quoteByte byte, e
 	return endIdx, true
 }
 
-func scanDirectColonAuthHeaderTokenEndWithOuterQuote(line string, valStart int, inOuterDoubleQuote bool) int {
+func scanDirectColonAuthHeaderTokenEndWithOuterQuote(line string, valStart int, inOuterDoubleQuote bool, outerEscBS int) int {
+	return scanDirectColonAuthHeaderTokenEndWithOuterQuoteState(line, valStart, inOuterDoubleQuote, outerEscBS, nil)
+}
+
+func scanDirectColonAuthHeaderTokenEndWithOuterQuoteState(line string, valStart int, inOuterDoubleQuote bool, outerEscBS int, jsonState *colonJSONContainerScanState) int {
 	if valStart >= len(line) || isTrailingLineCR(line, valStart) {
 		return valStart
 	}
 	if line[valStart] == '"' || line[valStart] == '\'' {
+		eol := stripSingleTrailingCR(line, len(line))
 		q := line[valStart]
 		if isDirectColonClosingOuterQuoteDelim(line, valStart+1, q, false) {
 			if q == '"' && inOuterDoubleQuote {
+				if outerEscBS == 0 {
+					if endIdx, ok := matchRawDepth0BridgedQuoteEnd(line, valStart, eol, jsonState); ok {
+						return endIdx
+					}
+				}
 				return valStart
 			}
-			if q == '\'' && inOuterDoubleQuote && valStart+1 < len(line) && line[valStart+1] == '"' {
+			if q == '\'' && inOuterDoubleQuote && valStart+1 < eol && line[valStart+1] == '"' {
 				return valStart
 			}
-			if valStart+1 < len(line) && (line[valStart+1] == ' ' || line[valStart+1] == '\t' || line[valStart+1] == ':' || line[valStart+1] == ',' ||
+			if valStart+1 < eol && (line[valStart+1] == ' ' || line[valStart+1] == '\t' || line[valStart+1] == ':' || line[valStart+1] == ',' ||
 				(q == '\'' && (line[valStart+1] == '"' || isEscapedJSONIAPDelim(line, valStart+1)))) {
-				if endIdx, ok := matchDirectColonQuotedValueEnd(line, valStart+1, q, 0, inOuterDoubleQuote); ok {
+				if endIdx, ok := matchDirectColonQuotedValueEndWithState(line, valStart+1, q, 0, inOuterDoubleQuote, outerEscBS, jsonState); ok {
 					return endIdx
 				}
 			}
 			return valStart
 		}
 		j := valStart + 1
-		for j < len(line) && !isTrailingLineCR(line, j) {
-			if (q == '"' || (q == '\'' && inOuterDoubleQuote)) && line[j] == '\\' && j+1 < len(line) {
+		for j < eol {
+			if q == '"' && line[j] == '\\' && j+1 < eol {
 				j += 2
+				continue
+			}
+			if q == '\'' && inOuterDoubleQuote && line[j] == '\\' {
+				m := j
+				for m < eol && line[m] == '\\' {
+					m++
+				}
+				candBS := m - j
+				if m < eol && line[m] == '"' {
+					if candBS%2 == 0 {
+						return m
+					}
+					if outerEscBS > 0 && isClosingEscapedOuterQuoteOrControlAtWithState(line[:eol], j, outerEscBS, jsonState) {
+						return j
+					}
+					j = m + 1
+					continue
+				}
+				if candBS%2 == 1 && m < eol {
+					j = m + 1
+				} else {
+					j = m
+				}
 				continue
 			}
 			if q == '\'' && inOuterDoubleQuote && line[j] == '"' {
@@ -5551,30 +5844,118 @@ func scanDirectColonAuthHeaderTokenEndWithOuterQuote(line string, valStart int, 
 		}
 		bsCount := k - valStart
 		if bsCount%2 == 1 && k < len(line) && line[k] == '"' {
+			eol := stripSingleTrailingCR(line, len(line))
+			bsBaseBS := ((bsCount + 1) & -(bsCount + 1)) - 1
+			valStartClosesOuter := inOuterDoubleQuote && outerEscBS > 0 && bsBaseBS <= outerEscBS
 			if isDirectColonClosingOuterQuoteDelim(line, k+1, '"', true) {
-				if k+1 < len(line) && (line[k+1] == ' ' || line[k+1] == '\t' || line[k+1] == ':' || line[k+1] == ',' || line[k+1] == '\\') {
-					if endIdx, ok := matchDirectColonQuotedValueEnd(line, k+1, '"', bsCount, inOuterDoubleQuote); ok {
+				if inOuterDoubleQuote && isClosingEscapedOuterQuoteOrControlAtWithState(line[:eol], valStart, outerEscBS, jsonState) {
+					return valStart
+				}
+				if (!inOuterDoubleQuote || outerEscBS <= 0) &&
+					k+1 < eol && (line[k+1] == ' ' || line[k+1] == '\t' || line[k+1] == ':' || line[k+1] == ',' || line[k+1] == '\\') {
+					if endIdx, ok := matchDirectColonQuotedValueEndWithState(line, k+1, '"', bsCount, inOuterDoubleQuote, outerEscBS, jsonState); ok {
 						return endIdx
 					}
 				}
-				return valStart
+				if !inOuterDoubleQuote || k+1 >= eol || line[k+1] == '"' {
+					return valStart
+				}
+				afterWS, _ := skipEscapedJSONWhitespace(line[:eol], k+1, bsBaseBS)
+				if afterWS >= eol || line[afterWS] == '"' ||
+					(valStartClosesOuter && isShallowerClosingEscapedOuterQuoteAt(line[:eol], afterWS, bsBaseBS, jsonState)) {
+					return valStart
+				}
+				if valStartClosesOuter && afterWS > k+1 &&
+					isSafeFollowingEscapedLogfmtKVChain(line, afterWS, eol, bsBaseBS, jsonState) {
+					return valStart
+				}
 			}
+			var openInnerMask uint32
+			insideSameDepth := !valStartClosesOuter
+			bridgedQuote := valStartClosesOuter
+			lastSameDepthEnd := k + 1
 			j := k + 1
-			for j < len(line) && !isTrailingLineCR(line, j) {
+			for j < eol {
 				if line[j] == '\\' {
 					m := j
-					for m < len(line) && line[m] == '\\' {
+					for m < eol && line[m] == '\\' {
 						m++
 					}
-					if m < len(line) && line[m] == '"' {
-						if m-j == bsCount {
-							return m + 1
+					if m < eol && line[m] == '"' {
+						candBS := m - j
+						if candBS%2 == 0 && inOuterDoubleQuote {
+							return m
+						}
+						isSameLevelClose := candBS == bsCount ||
+							(isJSONEscapedQuoteBS(bsBaseBS) && classifyJSONEscapedQuoteBS(candBS, bsBaseBS) == jsonEscapedQuoteClose)
+						if isSameLevelClose {
+							endIdx := m + 1
+							if !insideSameDepth {
+								insideSameDepth = true
+								lastSameDepthEnd = endIdx
+								j = endIdx
+								continue
+							}
+							if isValidDirectColonQuotedCloseDelim(line, endIdx, eol) {
+								switch {
+								case isBareEscapedJSONSeparatorBeforeValue(line, lastSameDepthEnd, j, endIdx, eol, bsBaseBS, true, jsonState):
+									bridgedQuote = true
+								case valStartClosesOuter:
+									next, _ := skipEscapedJSONWhitespace(line[:eol], endIdx, bsBaseBS)
+									if next >= eol || line[next] == '"' ||
+										isShallowerClosingEscapedOuterQuoteAt(line[:eol], next, bsBaseBS, jsonState) {
+										return endIdx
+									}
+									if next > endIdx &&
+										isSafeFollowingEscapedLogfmtKVChain(line, next, eol, bsBaseBS, jsonState) {
+										return endIdx
+									}
+								default:
+									unsafeFollowKV := false
+									if bridgedQuote {
+										next, _ := skipEscapedJSONWhitespace(line[:eol], endIdx, bsBaseBS)
+										if next > endIdx && next < eol &&
+											looksLikeFollowingLogfmtKV(line[:eol], next) &&
+											!isSafeFollowingEscapedLogfmtKVChain(line, next, eol, bsBaseBS, jsonState) {
+											unsafeFollowKV = true
+										}
+									}
+									if !unsafeFollowKV {
+										return endIdx
+									}
+								}
+							}
+							insideSameDepth = false
+							lastSameDepthEnd = endIdx
+							j = endIdx
+							continue
+						}
+						if candBS%2 == 1 {
+							candBaseBS := ((candBS + 1) & -(candBS + 1)) - 1
+							if isJSONEscapedQuoteBS(candBaseBS) && candBaseBS < bsBaseBS {
+								bitPos := bits.TrailingZeros(uint(candBaseBS + 1))
+								var bit uint32
+								if bitPos < 32 {
+									bit = uint32(1) << bitPos
+								}
+								if bit != 0 && (openInnerMask&bit) != 0 {
+									openInnerMask &^= bit
+									j = m + 1
+									continue
+								}
+								if inOuterDoubleQuote && candBaseBS <= outerEscBS && isClosingEscapedOuterQuoteOrControlAtWithState(line[:eol], j, outerEscBS, jsonState) {
+									return j
+								}
+								if bit != 0 {
+									openInnerMask |= bit
+								}
+							}
 						}
 						j = m + 1
 						continue
 					}
 					j = m
-					if j < len(line) {
+					if j < eol {
 						j++
 					}
 					continue
@@ -5714,7 +6095,15 @@ func isEscapedJSONIAPDelim(line string, idx int) bool {
 			k++
 		}
 		bs := k - idx
-		return k < len(line) && line[k] == '"' && bs%2 == 1
+		if k >= len(line) {
+			return false
+		}
+		if line[k] == '"' && bs%2 == 1 {
+			return true
+		}
+		if (line[k] == 'n' || line[k] == 'r' || line[k] == 't') && bs > 0 && (bs&(bs-1)) == 0 {
+			return true
+		}
 	}
 	return false
 }
@@ -5880,26 +6269,8 @@ func findNextCloseParenCached(line string, start, eol int, nextCloseParen *int) 
 	return res
 }
 
-func advanceOuterDoubleQuoteState(line string, scanPos, target int, inQuote bool) (int, bool) {
-	for scanPos < target {
-		b := line[scanPos]
-		if inQuote && b == '\\' && scanPos+1 < target {
-			scanPos += 2
-			continue
-		}
-		if b == '"' {
-			inQuote = !inQuote
-		}
-		scanPos++
-	}
-	return scanPos, inQuote
-}
-
 func hasFollowingKnownLogfmtFramingKV(line string, afterPos, eol int) bool {
-	p := afterPos
-	for p < eol && (line[p] == ' ' || line[p] == '\t') {
-		p++
-	}
+	p := skipDirectColonTrailingLogfmtSep(line, afterPos, eol)
 	if p == afterPos || p >= eol {
 		return false
 	}
@@ -5995,6 +6366,26 @@ func isSafeTraceCorrelationIDKeyLow(kLow string) bool {
 	}
 }
 
+func containsUnescapedDoubleQuoteOrEq(word string) bool {
+	bs := 0
+	for i := 0; i < len(word); i++ {
+		switch word[i] {
+		case '=':
+			return true
+		case '\\':
+			bs++
+		case '"':
+			if bs%2 == 0 {
+				return true
+			}
+			bs = 0
+		default:
+			bs = 0
+		}
+	}
+	return false
+}
+
 func isSafeDirectColonTrailingLogfmtValue(keyPart, val string, multiSpaceAfterColon bool) bool {
 	if val == "" || val == "[REDACTED]" || val == "[REDACTED_PRIVATE_KEY]" {
 		return true
@@ -6017,7 +6408,13 @@ func isSafeDirectColonTrailingLogfmtValue(keyPart, val string, multiSpaceAfterCo
 		return false
 	}
 	for word := range strings.FieldsSeq(val) {
-		trimmed := strings.TrimRight(word, ".,;!?")
+		if containsUnescapedDoubleQuoteOrEq(word) {
+			return false
+		}
+		trimmed := strings.TrimRight(word, ".,;!?\\")
+		if innerWord, ok := unwrapHTTPAuthQuoteToken(trimmed); ok {
+			trimmed = strings.TrimRight(innerWord, ".,;!?\\")
+		}
 		if trimmed == "" {
 			continue
 		}
@@ -6035,12 +6432,10 @@ func isSafeDirectColonTrailingLogfmtValue(keyPart, val string, multiSpaceAfterCo
 // broke out on a benign first tag (e.g. `X-Api-Key: custom_tag=foo note=<jwt>
 // component=bq`), redacting any trailing value that looks like a JWT/hex/secret
 // while preserving genuinely benign framing and tag fields.
-func collectUnsafeTrailingLogfmtSpansAfterEmptyDirectColon(line string, lineOffset, startPos, eol int, enclosingMasks []diagSpan, inOuterDoubleQuote bool) []diagSpan {
+func collectUnsafeTrailingLogfmtSpansAfterEmptyDirectColon(line string, lineOffset, startPos, eol int, enclosingMasks []diagSpan, inOuterDoubleQuote bool, outerEscBS int, jsonState *colonJSONContainerScanState) []diagSpan {
 	var out []diagSpan
 	for p := startPos; p < eol; {
-		for p < eol && (line[p] == ' ' || line[p] == '\t' || line[p] == ',') {
-			p++
-		}
+		p = skipDirectColonTrailingLogfmtSep(line, p, eol)
 		if p >= eol || isPosCoveredBySortedMasks(lineOffset+p, enclosingMasks) {
 			break
 		}
@@ -6055,21 +6450,23 @@ func collectUnsafeTrailingLogfmtSpansAfterEmptyDirectColon(line string, lineOffs
 		}
 		var valEnd, redactStart, redactEnd int
 		var valStr string
-		if line[valStart] == '"' || line[valStart] == '\'' {
-			qEnd := scanDirectColonAuthHeaderTokenEndWithOuterQuote(line[:eol], valStart, inOuterDoubleQuote)
+		valClosed := true
+		switch {
+		case line[valStart] == '"' || line[valStart] == '\'' || isDirectColonEscapedQuoteStart(line, valStart, eol):
+			qEnd := scanDirectColonQuotedLogfmtValueEnd(line, valStart, eol, inOuterDoubleQuote, outerEscBS, jsonState)
 			if qEnd <= valStart {
-				break
+				return out
 			}
 			valEnd = qEnd
-			redactStart = valStart + 1
-			redactEnd = qEnd - 1
-			if redactEnd > redactStart {
-				valStr = line[redactStart:redactEnd]
-			}
-		} else {
+			valStr, redactStart, redactEnd, valClosed = unwrapDirectColonQuotedLogfmtValue(line, valStart, qEnd, eol)
+		default:
 			valEnd = valStart
 			for valEnd < eol && line[valEnd] != ' ' && line[valEnd] != '\t' && line[valEnd] != ',' &&
 				line[valEnd] != '"' && line[valEnd] != '\'' && line[valEnd] != ')' && line[valEnd] != '}' && line[valEnd] != ']' {
+				if line[valEnd] == '\\' && (isEscapedJSONIAPDelim(line[:eol], valEnd) ||
+					(inOuterDoubleQuote && isClosingEscapedOuterQuoteOrControlAtWithState(line[:eol], valEnd, outerEscBS, jsonState))) {
+					break
+				}
 				valEnd++
 			}
 			redactStart = valStart
@@ -6078,7 +6475,7 @@ func collectUnsafeTrailingLogfmtSpansAfterEmptyDirectColon(line string, lineOffs
 		}
 		if redactEnd > redactStart && valStr != "[REDACTED]" && valStr != "[REDACTED_PRIVATE_KEY]" &&
 			!isExplicitStandaloneCredentialLogfmtKey(keyPart) &&
-			!isSafeDirectColonTrailingLogfmtValue(keyPart, valStr, true) {
+			(!valClosed || !isSafeDirectColonTrailingLogfmtValue(keyPart, valStr, true)) {
 			out = append(out, diagSpan{
 				start: lineOffset + redactStart,
 				end:   lineOffset + redactEnd,
@@ -6160,7 +6557,7 @@ func looksLikeJSONObjectKeyAt(line string, start int) bool {
 	return afterClose < eol && line[afterClose] == ':'
 }
 
-func matchEmptyQuotedDirectColonTokenLen(line string, start, eol int, inOuterDoubleQuote bool) int {
+func matchEmptyQuotedDirectColonTokenLen(line string, start, eol int, inOuterDoubleQuote bool, outerEscBS int, jsonState *colonJSONContainerScanState) int {
 	if start >= eol {
 		return 0
 	}
@@ -6179,8 +6576,20 @@ func matchEmptyQuotedDirectColonTokenLen(line string, start, eol int, inOuterDou
 			bs++
 		}
 		if bs%2 == 1 && start+bs < eol && line[start+bs] == '"' {
+			baseBS := ((bs + 1) & -(bs + 1)) - 1
+			if inOuterDoubleQuote && outerEscBS > 0 && baseBS <= outerEscBS {
+				return 0
+			}
 			qLen := bs + 1
 			if start+2*qLen <= eol && line[start:start+qLen] == line[start+qLen:start+2*qLen] {
+				endIdx := start + 2*qLen
+				if endIdx < eol {
+					_, opensSameDepth := scanEscapedJSONStringEnd(line, start+qLen, baseBS, eol)
+					if (opensSameDepth || (line[endIdx] != ',' && line[endIdx] != '"' && line[endIdx] != '}' && line[endIdx] != ']' && line[endIdx] != ')' && line[endIdx] != ';')) &&
+						isBareEscapedJSONSeparatorBeforeValue(line, start+qLen, start+qLen, endIdx, eol, baseBS, true, jsonState) {
+						return 0
+					}
+				}
 				return 2 * qLen
 			}
 		}
@@ -6206,6 +6615,8 @@ type colonJSONContainerScanState struct {
 	lastCloseBracket  int // -2 = unchecked, -1 = none, >= 0 = last ']' index
 	plainFailBudget   int
 	inQuoteFailBudget int
+	tailScan          escapedJSONTailScanState
+	safeLogfmtChain   map[uint64]uint8
 }
 
 func newColonJSONContainerScanState(eol int) colonJSONContainerScanState {
@@ -6215,6 +6626,7 @@ func newColonJSONContainerScanState(eol int) colonJSONContainerScanState {
 		lastCloseBracket:  -2,
 		plainFailBudget:   budget,
 		inQuoteFailBudget: budget,
+		tailScan:          newEscapedJSONTailScanState(eol),
 	}
 }
 
@@ -6841,11 +7253,11 @@ func collectDirectColonAuthTokenSpansAtWithState(line string, lineOffset, scheme
 }
 
 func collectDirectColonAuthTokenSpansAtWithJSONState(line string, lineOffset, schemeStart int, enclosingMasks []diagSpan, nextCloseParen *int, jsonState *colonJSONContainerScanState, inOuterDoubleQuote, multiSpaceAfterColon bool) []diagSpan {
-	spans, _ := collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line, lineOffset, schemeStart, enclosingMasks, nextCloseParen, jsonState, inOuterDoubleQuote, multiSpaceAfterColon)
+	spans, _ := collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line, lineOffset, schemeStart, enclosingMasks, nextCloseParen, jsonState, inOuterDoubleQuote, 0, multiSpaceAfterColon)
 	return spans
 }
 
-func collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line string, lineOffset, schemeStart int, enclosingMasks []diagSpan, nextCloseParen *int, jsonState *colonJSONContainerScanState, inOuterDoubleQuote, multiSpaceAfterColon bool) ([]diagSpan, bool) {
+func collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line string, lineOffset, schemeStart int, enclosingMasks []diagSpan, nextCloseParen *int, jsonState *colonJSONContainerScanState, inOuterDoubleQuote bool, outerEscBS int, multiSpaceAfterColon bool) ([]diagSpan, bool) {
 	if schemeStart >= len(line) || isTrailingLineCR(line, schemeStart) {
 		return nil, false
 	}
@@ -6860,7 +7272,7 @@ func collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line string, lineOffset
 		if closeParen := findNextCloseParenCached(line, valStart, eol, nextCloseParen); closeParen >= 0 {
 			valEnd = closeParen
 			if valStart < valEnd && (line[valStart] == '"' || line[valStart] == '\'' || line[valStart] == '\\') {
-				qEnd := scanDirectColonAuthHeaderTokenEndWithOuterQuote(line[:eol], valStart, inOuterDoubleQuote)
+				qEnd := scanDirectColonAuthHeaderTokenEndWithOuterQuoteState(line[:eol], valStart, inOuterDoubleQuote, outerEscBS, jsonState)
 				if qEnd > valEnd {
 					if nextCP := findNextCloseParenCached(line, qEnd, eol, nextCloseParen); nextCP >= 0 {
 						valEnd = nextCP
@@ -6921,10 +7333,10 @@ func collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line string, lineOffset
 			out = append(out, collectDirectColonJSONContainerInnerSpans(line[:eol], lineOffset, schemeStart, cEnd, 0, enclosingMasks)...)
 		}
 		after := cEnd
-		for after < eol && (line[after] == ' ' || line[after] == '\t') {
+		for after < eol && (line[after] == ' ' || line[after] == '\t' || line[after] == '\r') {
 			after++
 		}
-		if after >= eol || (inOuterDoubleQuote && line[after] == '"') {
+		if after >= eol || (inOuterDoubleQuote && ((line[after] == '"' && isDirectColonClosingOuterQuoteDelim(line[:eol], after+1, '"', false)) || isClosingEscapedOuterQuoteAfterContainerWithState(line[:eol], after, outerEscBS, jsonState))) {
 			return out, true
 		}
 		cur = after
@@ -6941,6 +7353,18 @@ func collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line string, lineOffset
 		if cur >= eol {
 			break
 		}
+		if inOuterDoubleQuote {
+			if line[cur] == '"' && isDirectColonClosingOuterQuoteDelim(line[:eol], cur+1, '"', false) {
+				if outerEscBS > 0 {
+					break
+				}
+				if _, ok := matchRawDepth0BridgedQuoteEnd(line, cur, eol, jsonState); !ok {
+					break
+				}
+			} else if isClosingEscapedOuterQuoteOrControlAtWithState(line[:eol], cur, outerEscBS, jsonState) {
+				break
+			}
+		}
 		if isPosCoveredBySortedMasks(lineOffset+cur, enclosingMasks) {
 			break
 		}
@@ -6952,7 +7376,7 @@ func collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line string, lineOffset
 			if p >= eol || line[p] != ',' {
 				return 0, false
 			}
-			if hasValidLogfmtKeyAfterComma(line[:eol], p) {
+			if hasDirectColonLogfmtKeyAfterComma(line, p, eol) {
 				return 0, false
 			}
 			next := p + 1
@@ -6972,7 +7396,7 @@ func collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line string, lineOffset
 			cur = next
 			continue
 		}
-		if emptyQLen := matchEmptyQuotedDirectColonTokenLen(line, cur, eol, inOuterDoubleQuote); emptyQLen > 0 {
+		if emptyQLen := matchEmptyQuotedDirectColonTokenLen(line, cur, eol, inOuterDoubleQuote, outerEscBS, jsonState); emptyQLen > 0 {
 			next, ok := advanceToNextComma(cur + emptyQLen)
 			if !ok {
 				break
@@ -7045,7 +7469,7 @@ func collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line string, lineOffset
 			}
 			vEnd = j
 		default:
-			vEnd = scanDirectColonAuthHeaderTokenEndWithOuterQuote(line, cur, inOuterDoubleQuote)
+			vEnd = scanDirectColonAuthHeaderTokenEndWithOuterQuoteState(line[:eol], cur, inOuterDoubleQuote, outerEscBS, jsonState)
 		}
 		if vEnd <= cur {
 			break
@@ -7060,6 +7484,7 @@ func collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line string, lineOffset
 			cur = next
 			continue
 		}
+		matchedFirstLogfmtKV := false
 		if !quoted {
 			if isSafeHTTPAuthSingleTokenProseWord(strings.ToLower(inner)) {
 				break
@@ -7068,35 +7493,38 @@ func collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line string, lineOffset
 			// (e.g. "X-Goog-Iap-Jwt-Assertion:  component=bq", "X-Api-Key:  duration_ms=18",
 			// or "X-Api-Key: custom_tag=foo component=bq"), while failing closed on
 			// quoted or unquoted secrets like `X-Api-Key: v1="9f8e..." component=bq`.
-			if vEnd < eol && (line[vEnd] == '"' || line[vEnd] == '\'') && len(tok) > 1 && tok[len(tok)-1] == '=' {
-				qEnd := scanDirectColonAuthHeaderTokenEndWithOuterQuote(line[:eol], vEnd, inOuterDoubleQuote)
-				keyPart := tok[:len(tok)-1]
-				quotedInner := ""
-				if qEnd > vEnd+1 {
-					quotedInner, _ = unwrapHTTPAuthQuoteToken(line[vEnd:qEnd])
-				}
-				allowBySingleSpace := qEnd > vEnd &&
-					hasFollowingKnownLogfmtFramingKV(line, qEnd, eol) &&
-					isBenignSingleSpaceDirectColonLogfmtKey(keyPart) &&
-					isBenignSingleSpaceDirectColonLogfmtValue(quotedInner)
-				if (isDirectColonTrailingLogfmtKey(keyPart, multiSpaceAfterColon) && isSafeDirectColonTrailingLogfmtValue(keyPart, quotedInner, multiSpaceAfterColon)) || allowBySingleSpace {
-					afterFirst := max(vEnd, qEnd)
-					out = append(out, collectUnsafeTrailingLogfmtSpansAfterEmptyDirectColon(line, lineOffset, afterFirst, eol, enclosingMasks, inOuterDoubleQuote)...)
-					break
-				}
-				if qEnd > vEnd {
-					vEnd = qEnd
+			if vEnd < eol && (line[vEnd] == '"' || line[vEnd] == '\'' || isDirectColonEscapedQuoteStart(line, vEnd, eol)) && len(tok) > 1 && tok[len(tok)-1] == '=' {
+				if kEnd, inc := scanLogfmtKeyEnd(tok, 0, len(tok)); !inc && kEnd == len(tok)-1 {
+					matchedFirstLogfmtKV = true
+					qEnd := scanDirectColonQuotedLogfmtValueEnd(line, vEnd, eol, inOuterDoubleQuote, outerEscBS, jsonState)
+					keyPart := tok[:kEnd]
+					quotedInner, _, _, quotedClosed := unwrapDirectColonQuotedLogfmtValue(line, vEnd, qEnd, eol)
+					allowBySingleSpace := quotedClosed &&
+						hasFollowingKnownLogfmtFramingKV(line, qEnd, eol) &&
+						isBenignSingleSpaceDirectColonLogfmtKey(keyPart) &&
+						isBenignSingleSpaceDirectColonLogfmtValue(quotedInner)
+					if quotedClosed && ((isDirectColonTrailingLogfmtKey(keyPart, multiSpaceAfterColon) && isSafeDirectColonTrailingLogfmtValue(keyPart, quotedInner, multiSpaceAfterColon)) || allowBySingleSpace) {
+						afterFirst := max(vEnd, qEnd)
+						out = append(out, collectUnsafeTrailingLogfmtSpansAfterEmptyDirectColon(line, lineOffset, afterFirst, eol, enclosingMasks, inOuterDoubleQuote, outerEscBS, jsonState)...)
+						break
+					}
+					if qEnd > vEnd {
+						vEnd = qEnd
+					}
 				}
 			}
-			if eq := strings.IndexByte(tok, '='); eq > 0 && eq+1 < len(tok) && tok[eq+1] != '=' {
-				keyPart := tok[:eq]
-				valPart := tok[eq+1:]
-				allowBySingleSpace := hasFollowingKnownLogfmtFramingKV(line, vEnd, eol) &&
-					isBenignSingleSpaceDirectColonLogfmtKey(keyPart) &&
-					isBenignSingleSpaceDirectColonLogfmtValue(valPart)
-				if (isDirectColonTrailingLogfmtKey(keyPart, multiSpaceAfterColon) && isSafeDirectColonTrailingLogfmtValue(keyPart, valPart, multiSpaceAfterColon)) || allowBySingleSpace {
-					out = append(out, collectUnsafeTrailingLogfmtSpansAfterEmptyDirectColon(line, lineOffset, vEnd, eol, enclosingMasks, inOuterDoubleQuote)...)
-					break
+			if !matchedFirstLogfmtKV {
+				if kEnd, inc := scanLogfmtKeyEnd(tok, 0, len(tok)); !inc && kEnd > 0 && kEnd < len(tok) && tok[kEnd] == '=' && kEnd+1 < len(tok) && tok[kEnd+1] != '=' {
+					matchedFirstLogfmtKV = true
+					keyPart := tok[:kEnd]
+					valPart := tok[kEnd+1:]
+					allowBySingleSpace := hasFollowingKnownLogfmtFramingKV(line, vEnd, eol) &&
+						isBenignSingleSpaceDirectColonLogfmtKey(keyPart) &&
+						isBenignSingleSpaceDirectColonLogfmtValue(valPart)
+					if (isDirectColonTrailingLogfmtKey(keyPart, multiSpaceAfterColon) && isSafeDirectColonTrailingLogfmtValue(keyPart, valPart, multiSpaceAfterColon)) || allowBySingleSpace {
+						out = append(out, collectUnsafeTrailingLogfmtSpansAfterEmptyDirectColon(line, lineOffset, vEnd, eol, enclosingMasks, inOuterDoubleQuote, outerEscBS, jsonState)...)
+						break
+					}
 				}
 			}
 		}
@@ -7108,6 +7536,9 @@ func collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line string, lineOffset
 		})
 		next, ok := advanceToNextComma(vEnd)
 		if !ok {
+			if matchedFirstLogfmtKV && skipDirectColonTrailingLogfmtSep(line, vEnd, eol) > vEnd {
+				out = append(out, collectUnsafeTrailingLogfmtSpansAfterEmptyDirectColon(line, lineOffset, vEnd, eol, enclosingMasks, inOuterDoubleQuote, outerEscBS, jsonState)...)
+			}
 			break
 		}
 		cur = next
