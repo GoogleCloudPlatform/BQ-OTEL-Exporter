@@ -169,6 +169,7 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 	eol := stripSingleTrailingCR(line, len(line))
 	var spans []diagSpan
 	nextCloseParen := -2
+	jsonScanState := newColonJSONContainerScanState(eol)
 	quoteScanPos := 0
 	inOuterDoubleQuote := false
 	pos := 0
@@ -233,7 +234,7 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 		if directToken {
 			quoteScanPos, inOuterDoubleQuote = advanceOuterDoubleQuoteState(line, quoteScanPos, schemeStart, inOuterDoubleQuote)
 			multiSpaceAfterColon := schemeStart >= colonIdx+3
-			dtSpans := collectDirectColonAuthTokenSpansAtWithState(line, lineOffset, schemeStart, enclosingMasks, &nextCloseParen, inOuterDoubleQuote, multiSpaceAfterColon)
+			dtSpans := collectDirectColonAuthTokenSpansAtWithJSONState(line, lineOffset, schemeStart, enclosingMasks, &nextCloseParen, &jsonScanState, inOuterDoubleQuote, multiSpaceAfterColon)
 			if len(dtSpans) > 0 {
 				spans = append(spans, dtSpans...)
 				pos = max(pos, dtSpans[len(dtSpans)-1].end-lineOffset)

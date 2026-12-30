@@ -2861,28 +2861,29 @@ func TestPushMetricsPreservesRetryIdentityWhenEarlierOrdinalPeerDroppedByEncodeR
 		dp.SetIntValue(val)
 	}
 
-	// 3 identical delta-sum points (same timestamp, value, metric name, scope, resource).
-	// Because metric description is excluded from canonicalMetricPoint, all 3 points share
-	// the same fingerprint group and consume ordinals 0, 1, 2.
-	addDeltaSum(strings.Repeat("X", 2048), 7) // Point 0: oversized, will be dropped by encodeRows
+	// Metric description is excluded from point_fingerprint, so all 3 points share
+	// the same base hash. Dropped Point 0 must not consume ordinal 0, so Point 1
+	// and Point 2 receive ordinals 0 and 1 (fp0, fp1) on Attempt 1 and keep them on retry.
+	addDeltaSum(strings.Repeat("X", 2048), 7) // Point 0: oversized, dropped permanently
 	addDeltaSum("short", 7)                   // Point 1: kept in request 0 (fails)
 	addDeltaSum("short", 7)                   // Point 2: kept in request 1 (acknowledged)
 
-	// Verify original row fingerprints: ordinals 0, 1, 2
 	rows, rejects := transform.MetricRows(md, transform.Options{Limits: transform.DefaultLimits()})
 	if len(rejects) != 0 || len(rows) != 3 {
 		t.Fatalf("MetricRows got %d rows, %d rejects; want 3 rows, 0 rejects", len(rows), len(rejects))
 	}
 	fp0 := rows[0]["point_fingerprint"].(string)
 	fp1 := rows[1]["point_fingerprint"].(string)
-	fp2 := rows[2]["point_fingerprint"].(string)
-	if fp0 == fp1 || fp1 == fp2 || fp0 == fp2 {
-		t.Fatalf("expected distinct ordinals/fingerprints; got fps: %s, %s, %s", fp0, fp1, fp2)
+	if fp0 == fp1 {
+		t.Fatalf("expected distinct ordinal 0/1 fingerprints; got %s", fp0)
 	}
 
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 	cfg := validConfig()
 	cfg.Write.MaxRowBytes = 1024 // point 0 exceeds 1024, points 1 and 2 fit
-	tel, err := metadata.NewTelemetry(noop.NewMeterProvider())
+	tel, err := metadata.NewTelemetry(mp)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2890,22 +2891,24 @@ func TestPushMetricsPreservesRetryIdentityWhenEarlierOrdinalPeerDroppedByEncodeR
 	if err != nil {
 		t.Fatal(err)
 	}
+	metMD := testMessageDescriptorForSignal(t, "otel_metrics_encode_drop_retry", enc.Descriptor())
 
-	// Configure fakeAppender:
-	// Points 1 and 2 are passed to Append (2 rows).
-	// Request for row 0 (Point 1) fails with retryable error.
-	// Request for row 1 (Point 2) is acknowledged: AckedRanges = [][2]int{{1, 2}}, AcknowledgedRows = 1.
+	// Points 1 and 2 are passed to Append (2 rows): row 0 fails transiently, row 1 is acked.
 	tempErr := status.Error(codes.Unavailable, "request 0 temporary error")
+	var firstPushRows [][]byte
 	app := &fakeAppender{
-		outcome: bqi.AppendOutcome{
-			AcknowledgedRows: 1,
-			AckedRanges:      [][2]int{{1, 2}},
-			Verdict:          bqi.Classify(tempErr),
-			Err:              tempErr,
+		appendFn: func(_ context.Context, rows [][]byte) bqi.AppendOutcome {
+			firstPushRows = rows
+			return bqi.AppendOutcome{
+				AcknowledgedRows: 1,
+				AckedRanges:      [][2]int{{1, 2}},
+				Verdict:          bqi.Classify(tempErr),
+				Err:              tempErr,
+			}
 		},
 	}
 
-	se := &signalExporter{
+	e := &metricsExporter{&signalExporter{
 		cfg:    cfg,
 		table:  cfg.Metrics.Table,
 		logger: zap.NewNop(),
@@ -2914,8 +2917,7 @@ func TestPushMetricsPreservesRetryIdentityWhenEarlierOrdinalPeerDroppedByEncodeR
 		enc:    enc,
 		schema: schema.MetricsTableSchema(),
 		opts:   transform.Options{Limits: cfg.Limits.toTransform()},
-	}
-	e := &metricsExporter{se}
+	}}
 
 	pushErr := e.pushMetricsData(context.Background(), md)
 	if pushErr == nil || consumererror.IsPermanent(pushErr) {
@@ -2925,26 +2927,20 @@ func TestPushMetricsPreservesRetryIdentityWhenEarlierOrdinalPeerDroppedByEncodeR
 	if !errors.As(pushErr, &mdErr) {
 		t.Fatalf("error %T does not carry pmetric.Metrics", pushErr)
 	}
+	if got := decodeWireStringField(t, metMD, firstPushRows, "point_fingerprint"); !slices.Equal(got, []string{fp0, fp1}) {
+		t.Fatalf("attempt 1 fingerprints = %v, want [%s %s]", got, fp0, fp1)
+	}
 
-	// On retry, the payload must include Point 0 so that Point 1 reproduces its original ordinal 1 and fingerprint!
+	// Retry payload carries only surviving peers [Point 1, Point 2], never dropped Point 0.
 	retryRows, _ := transform.MetricRows(mdErr.Data(), e.opts)
-	if len(retryRows) != 3 {
-		t.Fatalf("expected 3 retry rows (peer 0, point 1, point 2), got %d", len(retryRows))
+	if len(retryRows) != 2 {
+		t.Fatalf("expected 2 retry rows (point 1, point 2), got %d", len(retryRows))
 	}
-	if retryRows[0]["point_fingerprint"].(string) != fp0 {
-		t.Errorf("retried point 0 fingerprint = %s, want %s", retryRows[0]["point_fingerprint"], fp0)
-	}
-	if retryRows[1]["point_fingerprint"].(string) != fp1 {
-		t.Errorf("retried point 1 fingerprint = %s, want %s (original ordinal 1 preserved)",
-			retryRows[1]["point_fingerprint"], fp1)
-	}
-	if retryRows[2]["point_fingerprint"].(string) != fp2 {
-		t.Errorf("retried point 2 fingerprint = %s, want %s (original ordinal 2 preserved)",
-			retryRows[2]["point_fingerprint"], fp2)
+	if retryRows[0]["point_fingerprint"].(string) != fp0 || retryRows[1]["point_fingerprint"].(string) != fp1 {
+		t.Fatalf("retry fingerprints = [%s %s], want [%s %s]",
+			retryRows[0]["point_fingerprint"], retryRows[1]["point_fingerprint"], fp0, fp1)
 	}
 
-	// When pushMetricsData is retried with mdErr.Data(), point 0 is dropped by encodeRows again,
-	// and point 1 is sent with its original identity to BigQuery.
 	var secondPushRows [][]byte
 	app.appendFn = func(_ context.Context, rows [][]byte) bqi.AppendOutcome {
 		secondPushRows = rows
@@ -2953,8 +2949,11 @@ func TestPushMetricsPreservesRetryIdentityWhenEarlierOrdinalPeerDroppedByEncodeR
 	if err := e.pushMetricsData(context.Background(), mdErr.Data()); err != nil {
 		t.Fatalf("retry pushMetricsData failed: %v", err)
 	}
-	if len(secondPushRows) != 2 {
-		t.Fatalf("second push sent %d rows, want 2 (points 1 and 2; point 0 dropped by encoder)", len(secondPushRows))
+	if got := decodeWireStringField(t, metMD, secondPushRows, "point_fingerprint"); !slices.Equal(got, []string{fp0, fp1}) {
+		t.Fatalf("attempt 2 fingerprints = %v, want [%s %s]", got, fp0, fp1)
+	}
+	if got := metricInt64SumWithAttr(t, reader, "otelcol_exporter_bigquery_rejected_rows", "reason", string(transform.ReasonRowBytes)); got != 1 {
+		t.Fatalf("rejected_rows{reason=row_bytes} = %d, want 1 (0 additional drops on retry)", got)
 	}
 }
 
