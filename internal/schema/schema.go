@@ -876,10 +876,33 @@ CREATE OR REPLACE VIEW ` + "`%[1]s.%[2]s." + GenAILogsViewName + "`" + ` AS
 // span scan should join the log dedup view to a start_time-bounded span dedup
 // subquery directly. A span outside that window (a span that began more than a
 // day before one of its log records, or more than an hour after it) does not
-// enrich the record, whose own attributes are still projected. The LIKE
-// pattern's percent sign is doubled because every template here goes through
-// fmt.Sprintf.
+// enrich the record, whose own attributes are still projected. When multiple
+// span deduplication rows match a log record in that window (for example
+// Zipkin/B3 shared span_id or renamed/re-emitted spans), each surviving log
+// record is numbered in the logs CTE (without insert_id in PARTITION BY so both
+// insert_id IS NULL records and distinct non-null insert_id records at the same
+// timestamp keep distinct ordinals) and the outer QUALIFY selects the latest
+// span (by end_time, start_time, receive_time, then name) without duplicating
+// log rows or inflating token/evaluation aggregates. Keeping timestamp,
+// service_name, trace_id, span_id, and severity_number in both PARTITION BY
+// clauses preserves BigQuery partition and cluster pushdown (otel_logs clusters
+// by service_name, trace_id, severity_number). The LIKE pattern's percent sign
+// is doubled because every template here goes through fmt.Sprintf.
 const GenAILogsViewQuery = `
+WITH logs AS (
+  SELECT
+    l.*,
+    ROW_NUMBER() OVER (
+      PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number
+      ORDER BY l.receive_time_unix_nano ASC, l.receive_time ASC, l.log_name ASC, l.insert_id ASC
+    ) AS log_ordinal
+  FROM ` + "`%[1]s.%[2]s.%[3]s_dedup`" + ` AS l
+  WHERE COALESCE(NULLIF(l.event_name, ''), JSON_VALUE(l.attributes, '$."event.name"')) LIKE 'gen_ai.%%'
+     OR JSON_VALUE(l.attributes, '$."gen_ai.system"') IS NOT NULL
+     OR JSON_VALUE(l.attributes, '$."gen_ai.provider.name"') IS NOT NULL
+     OR JSON_VALUE(l.attributes, '$."gcp.vertex.agent.invocation_id"') IS NOT NULL
+     OR JSON_VALUE(l.attributes, '$."gen_ai.evaluation.name"') IS NOT NULL
+)
 SELECT
   l.timestamp,
   l.receive_time,
@@ -949,17 +972,16 @@ SELECT
     LAX_FLOAT64(l.attributes['gen_ai.evaluation.score.value']),
     LAX_FLOAT64(l.attributes['gen_ai.evaluation.score'])
   ) AS gen_ai_evaluation_score
-FROM ` + "`%[1]s.%[2]s.%[3]s_dedup`" + ` l
-LEFT JOIN ` + "`%[1]s.%[2]s.%[4]s_dedup`" + ` s
+FROM logs AS l
+LEFT JOIN ` + "`%[1]s.%[2]s.%[4]s_dedup`" + ` AS s
   ON l.trace_id = s.trace_id
   AND l.span_id = s.span_id
   AND l.service_name IS NOT DISTINCT FROM s.service_name
   AND s.start_time BETWEEN TIMESTAMP_SUB(l.timestamp, INTERVAL 24 HOUR) AND TIMESTAMP_ADD(l.timestamp, INTERVAL 1 HOUR)
-WHERE COALESCE(NULLIF(l.event_name, ''), JSON_VALUE(l.attributes, '$."event.name"')) LIKE 'gen_ai.%%'
-   OR JSON_VALUE(l.attributes, '$."gen_ai.system"') IS NOT NULL
-   OR JSON_VALUE(l.attributes, '$."gen_ai.provider.name"') IS NOT NULL
-   OR JSON_VALUE(l.attributes, '$."gcp.vertex.agent.invocation_id"') IS NOT NULL
-   OR JSON_VALUE(l.attributes, '$."gen_ai.evaluation.name"') IS NOT NULL
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number, log_ordinal
+  ORDER BY s.end_time DESC, s.start_time DESC, s.receive_time DESC, s.name ASC
+) = 1
 `
 
 // GenAIMetricsViewDDL creates v_gen_ai_metrics: the metric points whose name

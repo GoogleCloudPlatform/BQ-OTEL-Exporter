@@ -63,10 +63,12 @@ const (
 
 // A dedup view keeps, from each group of rows that agree on the partition
 // columns, the one row that comes first when the group is ordered by the newest
-// columns, each descending.
+// columns, each descending. When preserveIfNull is set, rows where that column
+// is NULL bypass deduplication (matching QUALIFY <col> IS NULL OR ROW_NUMBER() ... = 1).
 type dedupSpec struct {
-	partition []string
-	newest    []string
+	partition      []string
+	newest         []string
+	preserveIfNull string
 }
 
 var (
@@ -75,8 +77,9 @@ var (
 		newest:    []string{"end_time_unix_nano", "receive_time_unix_nano"},
 	}
 	logsDedup = dedupSpec{
-		partition: []string{"timestamp", "time_unix_nano", "service_name", "trace_id", "span_id", "severity_number", "log_name", "insert_id"},
-		newest:    []string{"receive_time_unix_nano"},
+		partition:      []string{"timestamp", "time_unix_nano", "service_name", "trace_id", "span_id", "severity_number", "log_name", "insert_id"},
+		newest:         []string{"receive_time_unix_nano"},
+		preserveIfNull: "insert_id",
 	}
 	metricsDedup = dedupSpec{
 		partition: []string{"timestamp", "time_unix_nano", "service_name", "metric_name", "metric_type", "point_fingerprint"},
@@ -529,7 +532,11 @@ func (d dedupSpec) sql() string {
 	for i, col := range d.newest {
 		order[i] = col + " DESC"
 	}
-	return "PARTITION BY " + strings.Join(d.partition, ", ") + " ORDER BY " + strings.Join(order, ", ")
+	window := "PARTITION BY " + strings.Join(d.partition, ", ") + " ORDER BY " + strings.Join(order, ", ")
+	if d.preserveIfNull != "" {
+		return "QUALIFY " + d.preserveIfNull + " IS NULL OR ROW_NUMBER() OVER ( " + window
+	}
+	return window
 }
 
 // newer reports whether row a comes before row b in the view's ORDER BY.
@@ -549,7 +556,13 @@ func (d dedupSpec) newer(a, b map[string]any) bool {
 func (d dedupSpec) apply(rows []map[string]any) []map[string]any {
 	newest := make(map[string]map[string]any)
 	var order []string
-	for _, r := range rows {
+	for idx, r := range rows {
+		if d.preserveIfNull != "" && r[d.preserveIfNull] == nil {
+			k := fmt.Sprintf("__null_passthrough_%d", idx)
+			order = append(order, k)
+			newest[k] = r
+			continue
+		}
 		var key strings.Builder
 		for _, col := range d.partition {
 			fmt.Fprintf(&key, "%T:%v|", r[col], r[col])
@@ -963,13 +976,63 @@ func sortedKeys(set map[string]bool) []string {
 	return out
 }
 
+var logOrdinalPartition = []string{"timestamp", "time_unix_nano", "service_name", "trace_id", "span_id", "severity_number"}
+
+// compareLogOrdinalCandidate orders surviving GenAI log records inside the logs
+// CTE of v_gen_ai_logs and tvf_gen_ai_logs: receive_time_unix_nano ASC,
+// receive_time ASC, log_name ASC, insert_id ASC (NULLs sort first in ASC).
+func compareLogOrdinalCandidate(a, b map[string]any) int {
+	for _, col := range []string{"receive_time_unix_nano", "receive_time"} {
+		av, aok := colInt(a, col)
+		bv, bok := colInt(b, col)
+		switch {
+		case aok && bok:
+			if c := cmp.Compare(av, bv); c != 0 {
+				return c
+			}
+		case aok:
+			return 1
+		case bok:
+			return -1
+		}
+	}
+	for _, col := range []string{"log_name", "insert_id"} {
+		av, aok := colString(a, col)
+		bv, bok := colString(b, col)
+		switch {
+		case aok && bok:
+			if c := cmp.Compare(av, bv); c != 0 {
+				return c
+			}
+		case aok:
+			return 1
+		case bok:
+			return -1
+		}
+	}
+	return 0
+}
+
 // genAILogsView is v_gen_ai_logs over the rows of the log and span tables, as
-// far as the tests read it. A log record left-joins every span of the dedup
-// view that satisfies logJoinsSpan, or none.
+// far as the tests read it. Each surviving GenAI log record gets a per-partition
+// log_ordinal in the logs CTE (without insert_id in PARTITION BY, so both
+// insert_id IS NULL records and distinct non-null insert_id records keep unique
+// ordinals), left-joins matching spans of the dedup view, and evaluates the
+// outer QUALIFY window keeping the latest span in compareExemplarSpanCandidate
+// order.
 func genAILogsView(t testing.TB, rawLogs, rawSpans []map[string]any) []map[string]any {
 	t.Helper()
 	spans := spansDedup.apply(rawSpans)
-	var out []map[string]any
+
+	type logEntry struct {
+		l        map[string]any
+		la       attrs
+		event    string
+		hasEvent bool
+		partKey  string
+	}
+	groups := make(map[string][]logEntry)
+	var groupOrder []string
 	for _, l := range logsDedup.apply(rawLogs) {
 		la := parseAttrs(t, l)
 		event, hasEvent := colString(l, "event_name")
@@ -983,37 +1046,86 @@ func genAILogsView(t testing.TB, rawLogs, rawSpans []map[string]any) []map[strin
 		if (!hasEvent || !sqlLike(genAILogEventPattern, event)) && !hasSystem && !hasProvider && !hasInvocation && !hasEvaluation {
 			continue
 		}
+		partVals := make([]any, 0, len(logOrdinalPartition))
+		for _, col := range logOrdinalPartition {
+			partVals = append(partVals, l[col])
+		}
+		partKey := groupKey(partVals...)
+		if _, seen := groups[partKey]; !seen {
+			groupOrder = append(groupOrder, partKey)
+		}
+		groups[partKey] = append(groups[partKey], logEntry{
+			l:        l,
+			la:       la,
+			event:    event,
+			hasEvent: hasEvent,
+			partKey:  partKey,
+		})
+	}
 
-		matches := []map[string]any{nil}
-		if joined := slices.DeleteFunc(slices.Clone(spans), func(s map[string]any) bool { return !logJoinsSpan(l, s) }); len(joined) > 0 {
-			matches = joined
+	type candidate struct {
+		entry logEntry
+		s     map[string]any
+	}
+	best := make(map[string]candidate)
+	var slotOrder []string
+	for _, partKey := range groupOrder {
+		entries := groups[partKey]
+		slices.SortStableFunc(entries, func(a, b logEntry) int {
+			return compareLogOrdinalCandidate(a.l, b.l)
+		})
+		for idx, entry := range entries {
+			logOrdinal := int64(idx + 1)
+			matches := []map[string]any{nil}
+			if joined := slices.DeleteFunc(slices.Clone(spans), func(s map[string]any) bool { return !logJoinsSpan(entry.l, s) }); len(joined) > 0 {
+				matches = joined
+			}
+			slotVals := make([]any, 0, len(logOrdinalPartition)+1)
+			for _, col := range logOrdinalPartition {
+				slotVals = append(slotVals, entry.l[col])
+			}
+			slotKey := groupKey(append(slotVals, logOrdinal)...)
+			for _, s := range matches {
+				cur, seen := best[slotKey]
+				if !seen {
+					slotOrder = append(slotOrder, slotKey)
+				}
+				if !seen || compareExemplarSpanCandidate(s, cur.s) < 0 {
+					best[slotKey] = candidate{entry: entry, s: s}
+				}
+			}
 		}
-		for _, s := range matches {
-			sources := []attrs{la}
-			if s != nil {
-				sources = append(sources, parseAttrs(t, s))
-			}
-			row := make(map[string]any)
-			for _, col := range []string{"timestamp", "trace_id", "span_id", "service_name", "attributes"} {
-				if v, ok := l[col]; ok {
-					row[col] = v
-				}
-			}
-			if hasEvent {
-				row["event_name"] = event
-			}
-			for _, c := range logChains {
-				if v := c.eval(l, sources...); v != nil {
-					row[c.alias] = v
-				}
-			}
-			for _, c := range logOnlyChains {
-				if v := c.eval(l, la); v != nil {
-					row[c.alias] = v
-				}
-			}
-			out = append(out, row)
+	}
+
+	out := make([]map[string]any, 0, len(slotOrder))
+	for _, slotKey := range slotOrder {
+		c := best[slotKey]
+		l := c.entry.l
+		la := c.entry.la
+		sources := []attrs{la}
+		if c.s != nil {
+			sources = append(sources, parseAttrs(t, c.s))
 		}
+		row := make(map[string]any)
+		for _, col := range []string{"timestamp", "trace_id", "span_id", "service_name", "severity_number", "attributes"} {
+			if v, ok := l[col]; ok {
+				row[col] = v
+			}
+		}
+		if c.entry.hasEvent {
+			row["event_name"] = c.entry.event
+		}
+		for _, ch := range logChains {
+			if v := ch.eval(l, sources...); v != nil {
+				row[ch.alias] = v
+			}
+		}
+		for _, ch := range logOnlyChains {
+			if v := ch.eval(l, la); v != nil {
+				row[ch.alias] = v
+			}
+		}
+		out = append(out, row)
 	}
 	return out
 }
@@ -1357,19 +1469,29 @@ func TestViewModelMatchesViewSQL(t *testing.T) {
 	requireSQL(t, "v_gen_ai_spans", render(schema.GenAISpansViewQuery, confProject, confDataset, confSpans), spanFragments...)
 
 	eventName := "COALESCE(NULLIF(l.event_name, ''), JSON_VALUE(l.attributes, '$.\"event.name\"'))"
+	logOrdinalCTEPrefix := "WITH logs AS ( SELECT l.*, ROW_NUMBER() OVER (" +
+		" PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number" +
+		" ORDER BY l.receive_time_unix_nano ASC, l.receive_time ASC, l.log_name ASC, l.insert_id ASC" +
+		" ) AS log_ordinal FROM `" + confProject + "." + confDataset + "." + confLogs + "_dedup` AS l"
+	logSpanQualify := "QUALIFY ROW_NUMBER() OVER (" +
+		" PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number, log_ordinal" +
+		" ORDER BY s.end_time DESC, s.start_time DESC, s.receive_time DESC, s.name ASC" +
+		" ) = 1"
 	logFragments := []string{
+		logOrdinalCTEPrefix +
+			" WHERE " + eventName + " LIKE '" + genAILogEventPattern + "'" +
+			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.system\"') IS NOT NULL" +
+			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.provider.name\"') IS NOT NULL" +
+			" OR JSON_VALUE(l.attributes, '$.\"gcp.vertex.agent.invocation_id\"') IS NOT NULL" +
+			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.evaluation.name\"') IS NOT NULL )",
 		eventName + " AS event_name",
-		"FROM `" + confProject + "." + confDataset + "." + confLogs + "_dedup` l" +
-			" LEFT JOIN `" + confProject + "." + confDataset + "." + confSpans + "_dedup` s" +
+		"FROM logs AS l" +
+			" LEFT JOIN `" + confProject + "." + confDataset + "." + confSpans + "_dedup` AS s" +
 			" ON l.trace_id = s.trace_id AND l.span_id = s.span_id" +
 			" AND l.service_name IS NOT DISTINCT FROM s.service_name" +
 			fmt.Sprintf(" AND s.start_time BETWEEN TIMESTAMP_SUB(l.timestamp, INTERVAL %d HOUR) AND TIMESTAMP_ADD(l.timestamp, INTERVAL %d HOUR)",
 				int(logJoinBefore.Hours()), int(logJoinAfter.Hours())),
-		"WHERE " + eventName + " LIKE '" + genAILogEventPattern + "'" +
-			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.system\"') IS NOT NULL" +
-			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.provider.name\"') IS NOT NULL" +
-			" OR JSON_VALUE(l.attributes, '$.\"gcp.vertex.agent.invocation_id\"') IS NOT NULL" +
-			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.evaluation.name\"') IS NOT NULL",
+		logSpanQualify,
 	}
 	for _, c := range logOnlyChains {
 		logFragments = append(logFragments, c.sql("l."))
@@ -1379,14 +1501,25 @@ func TestViewModelMatchesViewSQL(t *testing.T) {
 	}
 	requireSQL(t, "v_gen_ai_logs", render(schema.GenAILogsViewQuery, confProject, confDataset, confLogs, confSpans), logFragments...)
 
-	tvfLogFragments := make([]string, 0, len(logOnlyChains)+len(logChains)+2)
+	tvfLogFragments := make([]string, 0, len(logOnlyChains)+len(logChains)+5)
 	tvfLogFragments = append(tvfLogFragments,
-		eventName+" AS event_name",
-		eventName+" LIKE '"+genAILogEventPattern+"'"+
+		logOrdinalCTEPrefix+
+			" WHERE l.timestamp >= start_ts AND l.timestamp < end_ts AND ("+
+			" "+eventName+" LIKE '"+genAILogEventPattern+"'"+
 			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.system\"') IS NOT NULL"+
 			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.provider.name\"') IS NOT NULL"+
 			" OR JSON_VALUE(l.attributes, '$.\"gcp.vertex.agent.invocation_id\"') IS NOT NULL"+
-			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.evaluation.name\"') IS NOT NULL",
+			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.evaluation.name\"') IS NOT NULL ) )",
+		eventName+" AS event_name",
+		"FROM logs AS l LEFT JOIN ("+
+			" SELECT * FROM `"+confProject+"."+confDataset+"."+confSpans+"_dedup`"+
+			fmt.Sprintf(" WHERE start_time >= TIMESTAMP_SUB(start_ts, INTERVAL %d HOUR) AND start_time <= TIMESTAMP_ADD(end_ts, INTERVAL %d HOUR)",
+				int(logJoinBefore.Hours()), int(logJoinAfter.Hours()))+
+			" ) AS s ON l.trace_id = s.trace_id AND l.span_id = s.span_id"+
+			" AND l.service_name IS NOT DISTINCT FROM s.service_name"+
+			fmt.Sprintf(" AND s.start_time BETWEEN TIMESTAMP_SUB(l.timestamp, INTERVAL %d HOUR) AND TIMESTAMP_ADD(l.timestamp, INTERVAL %d HOUR)",
+				int(logJoinBefore.Hours()), int(logJoinAfter.Hours())),
+		logSpanQualify,
 	)
 	for _, c := range logOnlyChains {
 		tvfLogFragments = append(tvfLogFragments, c.sql("l."))
