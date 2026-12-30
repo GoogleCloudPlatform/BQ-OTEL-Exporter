@@ -173,6 +173,21 @@ func TestColonHTTPAuthJSONContainerLinearScaling(t *testing.T) {
 			},
 			maxFactorOfLen: 4,
 		},
+		{
+			name: "valid_array_with_embedded_colon_headers_and_wrapper_values",
+			build: func(n int) string {
+				return `x-api-key: [` + strings.Repeat(`{"msg":"rejected X-Api-Key: SECRET_A","key":"X-Api-Key: SECRET_B"}, `, n) + `{"value":"secret_tail_999"}]`
+			},
+			maxFactorOfLen: 4,
+		},
+		{
+			name: "valid_array_with_repeated_nested_escaped_json_and_tail_wrapper",
+			build: func(n int) string {
+				return `x-api-key: [` + strings.Repeat(`{"msg":"x-api-key: {\"key\": \"S\"}"}, `, n) + `{"key":"tail_secret"}]`
+			},
+			maxFactorOfLen: 4,
+			maxFixedBytes:  8192,
+		},
 	}
 
 	const (
@@ -753,7 +768,7 @@ func TestColonHTTPAuthJSONContainerLastCloseAndInQuoteCap(t *testing.T) {
 
 		spans := collectColonHTTPAuthSchemeSpansInLine(line, 0, nil)
 		if len(spans) != 0 {
-			t.Fatalf("expected 0 spans for already-redacted array prefixes, got %d", len(spans))
+			t.Fatalf("expected 0 spans for unclosed empty-string/numeric array prefixes, got %d", len(spans))
 		}
 		if gotCalls := hookCalls.Load(); gotCalls != 1 {
 			t.Fatalf("expected exactly 1 lazy lastCloseFor(']') hook call across 10 unclosed array prefixes, got %d (scanBytes=%d, len=%d)",
@@ -850,4 +865,197 @@ func TestColonHTTPAuthJSONContainerLastCloseAndInQuoteCap(t *testing.T) {
 				wantInQuoteCap+1, got, wantTotalScan, len(line4097), wantInQuoteCap)
 		}
 	})
+}
+
+func TestColonHTTPAuthJSONContainerUnscannedGapAndPendingLineRedaction(t *testing.T) {
+	cases := []struct {
+		name           string
+		raw            string
+		mustNotContain []string
+		mustContain    []string
+	}{
+		{
+			name:           "array_msg_before_key",
+			raw:            `x-api-key: [{"msg": "rejected X-Api-Key: SECRET1", "key": "SECRET2"}]`,
+			mustNotContain: []string{"SECRET1", "SECRET2"},
+			mustContain:    []string{`"msg": "rejected X-Api-Key: [REDACTED]"`, `"key": "[REDACTED]"`},
+		},
+		{
+			name:           "array_key_before_msg",
+			raw:            `x-api-key: [{"key": "SECRET2", "msg": "rejected X-Api-Key: SECRET1"}]`,
+			mustNotContain: []string{"SECRET1", "SECRET2"},
+			mustContain:    []string{`"key": "[REDACTED]"`, `"msg": "rejected X-Api-Key: [REDACTED]"`},
+		},
+		{
+			name:           "array_multi_elem_between_wrappers",
+			raw:            `x-api-key: [{"key": "SECRET0"}, {"msg": "rejected X-Api-Key: SECRET1"}, {"key": "SECRET2"}]`,
+			mustNotContain: []string{"SECRET0", "SECRET1", "SECRET2"},
+			mustContain:    []string{`{"key": "[REDACTED]"}`, `{"msg": "rejected X-Api-Key: [REDACTED]"}`},
+		},
+		{
+			name:           "array_raw_string_and_object_auth_basic_before_value",
+			raw:            `x-api-key: ["RAW_SECRET", {"msg": "Authorization: Basic dXNlcjpwYXNz", "value": "SECRET2"}]`,
+			mustNotContain: []string{"RAW_SECRET", "dXNlcjpwYXNz", "SECRET2"},
+			mustContain:    []string{`["[REDACTED]",`, `"value": "[REDACTED]"`},
+		},
+		{
+			name:           "object_msg_before_key",
+			raw:            `x-api-key: {"msg": "rejected X-Api-Key: SECRET1", "key": "SECRET2"}`,
+			mustNotContain: []string{"SECRET1", "SECRET2"},
+			mustContain:    []string{`"msg": "rejected X-Api-Key: [REDACTED]"`, `"key": "[REDACTED]"`},
+		},
+		{
+			name:           "object_key_before_msg",
+			raw:            `x-api-key: {"key": "SECRET2", "msg": "rejected X-Api-Key: SECRET1"}`,
+			mustNotContain: []string{"SECRET1", "SECRET2"},
+			mustContain:    []string{`"key": "[REDACTED]"`, `"msg": "rejected X-Api-Key: [REDACTED]"`},
+		},
+		{
+			name:           "in_quote_escaped_array_msg_before_key",
+			raw:            `msg="x-api-key: [{\"msg\": \"rejected X-Api-Key: SECRET1\", \"key\": \"SECRET2\"}]"`,
+			mustNotContain: []string{"SECRET1", "SECRET2"},
+			mustContain:    []string{`X-Api-Key: [REDACTED]`, `\"key\": \"[REDACTED]\"`},
+		},
+		{
+			name:           "in_quote_escaped_array_key_before_msg",
+			raw:            `msg="x-api-key: [{\"key\": \"SECRET2\", \"msg\": \"rejected X-Api-Key: SECRET1\"}]"`,
+			mustNotContain: []string{"SECRET1", "SECRET2"},
+			mustContain:    []string{`\"key\": \"[REDACTED]\"`, `X-Api-Key: [REDACTED]`},
+		},
+		{
+			name:           "wrapper_value_with_embedded_colon_header_preserves_benign_fields",
+			raw:            `x-api-key: [{"key": "X-Api-Key: SECRET1", "healthy": true}]`,
+			mustNotContain: []string{"SECRET1"},
+			mustContain:    []string{`"key": "[REDACTED]"`, `"healthy": true`},
+		},
+		{
+			name:           "wrapper_value_with_unclosed_str_wrapper_does_not_overredact_siblings",
+			raw:            `x-api-key: [{"key": "X-Api-Key: Str(SECRET1", "healthy": true, "status": "ok"}]`,
+			mustNotContain: []string{"SECRET1"},
+			mustContain:    []string{`"key": "[REDACTED]"`, `"healthy": true`, `"status": "ok"`},
+		},
+		{
+			name:           "wrapper_value_with_auth_basic_and_sibling_msg_header",
+			raw:            `x-api-key: [{"msg": "X-Api-Key: SECRET1", "value": "Authorization: Basic dXNlcjpwYXNz", "healthy": true}]`,
+			mustNotContain: []string{"SECRET1", "dXNlcjpwYXNz"},
+			mustContain:    []string{`"msg": "X-Api-Key: [REDACTED]"`, `"value": "[REDACTED]"`, `"healthy": true`},
+		},
+		{
+			name:           "wrapper_value_with_bearer_preserves_benign_siblings",
+			raw:            `x-api-key: [{"value": "Bearer bearer_tok_123", "healthy": true}]`,
+			mustNotContain: []string{"bearer_tok_123"},
+			mustContain:    []string{`"value": "[REDACTED]"`, `"healthy": true`},
+		},
+		{
+			name:           "zero_inner_span_container_with_trailing_token_preserves_inner_scan",
+			raw:            `x-api-key: {"msg": "rejected X-Api-Key: SECRET1"}, TRAILING_SECRET`,
+			mustNotContain: []string{"SECRET1", "TRAILING_SECRET"},
+			mustContain:    []string{`"msg": "rejected X-Api-Key: [REDACTED]"`, `[REDACTED]`},
+		},
+		{
+			name:        "benign_object_and_array_untouched",
+			raw:         `x-api-key: [{"healthy": true, "status": "ok"}]`,
+			mustContain: []string{`x-api-key: [{"healthy": true, "status": "ok"}]`},
+		},
+		{
+			name:           "cr_whitespace_inside_array_object_wrapper",
+			raw:            "x-api-key: [\r{\"value\": \"SECRET_CR\"}]",
+			mustNotContain: []string{"SECRET_CR"},
+			mustContain:    []string{`"value": "[REDACTED]"`},
+		},
+		{
+			name:           "cr_whitespace_inside_object_wrapper_key_colon_value",
+			raw:            "x-api-key: {\r\"value\"\r:\r\"SECRET_CR2\"\r}",
+			mustNotContain: []string{"SECRET_CR2"},
+			mustContain:    []string{`"[REDACTED]"`},
+		},
+		{
+			name:           "cr_whitespace_inside_string_array",
+			raw:            "x-api-key: [\r\"SECRET_CR3\"\r]",
+			mustNotContain: []string{"SECRET_CR3"},
+			mustContain:    []string{`"[REDACTED]"`},
+		},
+	}
+
+	assertOutput := func(t *testing.T, label, got string, mustNotContain, mustContain []string) {
+		t.Helper()
+		for _, secret := range mustNotContain {
+			if strings.Contains(got, secret) {
+				t.Fatalf("%s leaked %q in %q", label, secret, got)
+			}
+		}
+		for _, want := range mustContain {
+			if !strings.Contains(got, want) {
+				t.Fatalf("%s missing expected %q in %q", label, want, got)
+			}
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Verify collectColonHTTPAuthSchemeSpansInLine returns sorted, non-overlapping spans.
+			spans := collectColonHTTPAuthSchemeSpansInLine(tc.raw, 0, nil)
+			for i := 1; i < len(spans); i++ {
+				if spans[i].start < spans[i-1].end {
+					t.Fatalf("unsorted or overlapping spans at %d: prev=%+v cur=%+v", i, spans[i-1], spans[i])
+				}
+			}
+
+			// 1. Direct sanitize (both without and with trailing newline) + idempotency.
+			directNoNL := SanitizeCollectorDiagnostics(tc.raw, nil, nil)
+			assertOutput(t, "direct(no-nl)", directNoNL, tc.mustNotContain, tc.mustContain)
+			if idem := SanitizeCollectorDiagnostics(directNoNL, nil, nil); idem != directNoNL {
+				t.Fatalf("direct(no-nl) not idempotent:\n  pass1=%q\n  pass2=%q", directNoNL, idem)
+			}
+
+			directNL := SanitizeCollectorDiagnostics(tc.raw+"\n", nil, nil)
+			assertOutput(t, "direct(nl)", directNL, tc.mustNotContain, tc.mustContain)
+			if idem := SanitizeCollectorDiagnostics(directNL, nil, nil); idem != directNL {
+				t.Fatalf("direct(nl) not idempotent:\n  pass1=%q\n  pass2=%q", directNL, idem)
+			}
+
+			// 2. Streaming BoundedDiagBuffer with trailing newline (single + chunked).
+			var bufNL BoundedDiagBuffer
+			_, _ = bufNL.Write([]byte(tc.raw + "\n"))
+			assertOutput(t, "streamed(nl)", ReadCollectorDiag(&bufNL), tc.mustNotContain, tc.mustContain)
+
+			var bufChunked BoundedDiagBuffer
+			writeDiagBoundaryChunks(t, &bufChunked, tc.raw+"\n", 7)
+			assertOutput(t, "streamed(chunked-nl)", ReadCollectorDiag(&bufChunked), tc.mustNotContain, tc.mustContain)
+
+			// 3. Pending final diagnostic line without trailing newline (collector exit error path).
+			var bufPending BoundedDiagBuffer
+			_, _ = bufPending.Write([]byte("startup ok\n" + tc.raw))
+			assertOutput(t, "streamed(pending-no-nl)", ReadCollectorDiag(&bufPending), tc.mustNotContain, tc.mustContain)
+
+			stdoutDiag, stderrDiag := NewCollectorDiagBuffers()
+			_, _ = stdoutDiag.Write([]byte("collector starting\n"))
+			_, _ = stderrDiag.Write([]byte(tc.raw))
+			combined := ReadCollectorDiag(&CombinedCollectorDiag{Stdout: stdoutDiag, Stderr: stderrDiag})
+			assertOutput(t, "combined(pending-no-nl)", combined, tc.mustNotContain, tc.mustContain)
+		})
+	}
+}
+
+func TestColonHTTPAuthJSONContainerDeferredMaskLargeLineSanity(t *testing.T) {
+	const reps = 400
+	line := `x-api-key: [` + strings.Repeat(`{"msg":"rejected X-Api-Key: SECRET_A","key":"X-Api-Key: SECRET_B"}, `, reps) + `{"value":"SECRET_TAIL"}]`
+	spans := collectColonHTTPAuthSchemeSpansInLine(line, 0, nil)
+	if wantMin := 2*reps + 1; len(spans) != wantMin {
+		t.Fatalf("expected %d sorted non-overlapping spans, got %d", wantMin, len(spans))
+	}
+	for i := 1; i < len(spans); i++ {
+		if spans[i].start < spans[i-1].end {
+			t.Fatalf("unsorted or overlapping spans at %d: prev=%+v cur=%+v", i, spans[i-1], spans[i])
+		}
+	}
+	got := SanitizeCollectorDiagnostics(line, nil, nil)
+	for _, secret := range []string{"SECRET_A", "SECRET_B", "SECRET_TAIL"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("large deferred-mask container leaked %q", secret)
+		}
+	}
+	if idem := SanitizeCollectorDiagnostics(got, nil, nil); idem != got {
+		t.Fatalf("large deferred-mask container output not idempotent")
+	}
 }

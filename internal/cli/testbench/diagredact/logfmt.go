@@ -162,12 +162,19 @@ func collectTrailingCommaHTTPAuthSchemeSpans(sub string, baseOff, afterFirstEnd 
 	return out
 }
 
+type deferredColonSpanCursor struct {
+	spans []diagSpan
+	idx   int
+}
+
 func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosingMasks []diagSpan) []diagSpan {
 	if strings.IndexByte(line, ':') < 0 {
 		return nil
 	}
 	eol := stripSingleTrailingCR(line, len(line))
 	var spans []diagSpan
+	var deferredMasks []deferredColonSpanCursor
+	usedDeferredMasks := false
 	nextCloseParen := -2
 	jsonScanState := newColonJSONContainerScanState(eol)
 	quoteScanPos := 0
@@ -180,6 +187,32 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 		}
 		colonIdx := pos + rel
 		pos = colonIdx + 1
+		if len(deferredMasks) > 0 {
+			absColon := lineOffset + colonIdx
+			coveredEnd := -1
+			writeIdx := 0
+			for i := range deferredMasks {
+				c := deferredMasks[i]
+				for c.idx < len(c.spans) && c.spans[c.idx].end <= absColon {
+					c.idx++
+				}
+				if c.idx >= len(c.spans) {
+					continue
+				}
+				if sp := c.spans[c.idx]; absColon >= sp.start && absColon < sp.end {
+					if endRel := sp.end - lineOffset; endRel > coveredEnd {
+						coveredEnd = endRel
+					}
+				}
+				deferredMasks[writeIdx] = c
+				writeIdx++
+			}
+			deferredMasks = deferredMasks[:writeIdx]
+			if coveredEnd >= 0 {
+				pos = max(pos, coveredEnd)
+				continue
+			}
+		}
 		var keyLen int
 		directToken := false
 		switch {
@@ -234,10 +267,18 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 		if directToken {
 			quoteScanPos, inOuterDoubleQuote = advanceOuterDoubleQuoteState(line, quoteScanPos, schemeStart, inOuterDoubleQuote)
 			multiSpaceAfterColon := schemeStart >= colonIdx+3
-			dtSpans := collectDirectColonAuthTokenSpansAtWithJSONState(line, lineOffset, schemeStart, enclosingMasks, &nextCloseParen, &jsonScanState, inOuterDoubleQuote, multiSpaceAfterColon)
+			dtSpans, matchedJSONContainer := collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line, lineOffset, schemeStart, enclosingMasks, &nextCloseParen, &jsonScanState, inOuterDoubleQuote, multiSpaceAfterColon)
 			if len(dtSpans) > 0 {
 				spans = append(spans, dtSpans...)
-				pos = max(pos, dtSpans[len(dtSpans)-1].end-lineOffset)
+				if matchedJSONContainer {
+					// Keep scanning text before and between sparse JSON container
+					// wrapper spans while skipping colons inside already-masked
+					// values via deferredMasks.
+					deferredMasks = append(deferredMasks, deferredColonSpanCursor{spans: dtSpans})
+					usedDeferredMasks = true
+				} else {
+					pos = max(pos, dtSpans[len(dtSpans)-1].end-lineOffset)
+				}
 			}
 			continue
 		}
@@ -372,6 +413,18 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 			if len(spans) > beforeCount {
 				pos = max(pos, spans[len(spans)-1].end-lineOffset)
 			}
+		}
+	}
+	if usedDeferredMasks && len(spans) > 1 {
+		needsSort := false
+		for i := 1; i < len(spans); i++ {
+			if spans[i].start < spans[i-1].end {
+				needsSort = true
+				break
+			}
+		}
+		if needsSort {
+			spans = sortAndMergeOverlappingSpans(spans)
 		}
 	}
 	return spans
