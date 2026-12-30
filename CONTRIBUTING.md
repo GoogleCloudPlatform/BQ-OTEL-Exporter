@@ -52,9 +52,11 @@ factory.go                    component factory, defaults, queue, retry, and tim
 exporter.go                   shared signal exporter (clients, lifecycle, append, quarantine)
 exporter_logs.go              logs pipeline
 exporter_metrics.go           metrics pipeline
+exporter_routing.go           resource-attribute multi-destination routing, lazy preparation, retries
 exporter_traces.go            traces pipeline
 destination.go                control-plane dataset, table, view, and search-index provisioning
 indexmap.go                   row-position to original batch record-index mapping for retries
+telemetry_views.go            self-telemetry SDK metric views filtered by configtelemetry.Level
 writer_observer.go            telemetry recording hooks passed to internal/bigquery
 *_test.go                     component unit tests and exporter-to-CLI round trips
 generated_component_test.go   mdatagen-generated component lifecycle and factory tests
@@ -63,6 +65,7 @@ integration_*_test.go         live BigQuery/GCS integration tests (//go:build in
 internal/
   # Component packages
   bigquery/                   Storage Write API managedwriter wrapper, sizing, error classification
+  clientinfo/                 User-Agent headers, Storage Write trace IDs, and BigQuery job labels
   diag/                       content-free diagnostic log fields and error-message sanitizer
   googlehttp/                 credentials and retained HTTP client/connection-pool helpers
   metadata/                   generated component status and hand-written self-telemetry
@@ -75,12 +78,13 @@ internal/
   # Shared packages
   testfakes/bqfake/           in-process Storage Write API and REST v2 test fake
   testsupport/                test helpers in a non-test package (must not import the root package)
-  # Repo-only packages (kept under root internal/ for root round-trip tests)
+  # Repo-only packages (kept under root internal/ for CLI and root round-trip reuse)
   cli/
     backfill/                 appends historical OTLP JSON archives from GCS into BigQuery
     quarantinereplay/         otel_quarantine extraction and OTLP replay
     testbench/                synthetic GenAI/MCP workload generator and benchmark runner
     validate/                 dataset preflight checks (schema, views, IAM, Storage Write)
+  cliauth/                    shared Google Cloud auth and endpoint flags for operator CLIs
 testdata/
   config.yaml                 configuration fixtures keyed by component ID
   otlp/                       synthetic OTLP SDK fixtures for component tests
@@ -93,10 +97,12 @@ docs/
   cost-estimation.md          ingestion, storage, and query cost model
   schema-rationale.md         schema and write-path design rationale
   agent-frameworks.md         GenAI and MCP framework compatibility notes
+  troubleshooting.md          symptom-to-remediation playbooks, config recipes, known limitations
   # Repo-only
   adr/                        architecture decision records
   architecture/               repository-level architecture notes
   operator-guides/            runbooks for repo-shipped CLIs and collector migrations
+  quickstart.md               end-to-end setup, deployment, and verification walkthrough
   deployment-models.md        deployment topology comparisons
   ci-setup.md                 GitHub Actions and Workload Identity Federation setup
   benchmarks/                 recorded performance envelopes
@@ -115,11 +121,20 @@ example/                      OCB manifests, Dockerfile, Compose, and collector 
 tools/
   repocheck/                  repository-wide conformance, deploy, dashboard, release checks
     testdata/registry/        vendored OpenTelemetry registry JSON schema
-  internal/contribcheck/      staged upstream contrib wrapper verification (incl. stage/)
-deploy/                       Cloud Run, continuous queries, Dataform, Helm, and Terraform
+  internal/
+    benchgate/                benchstat CSV timing and allocation regression gate CLI
+    boundedfile/              bounded regular-file reader for repository CLI tools
+    contribcheck/             staged upstream contrib wrapper verification (incl. stage/)
+    covercheck/               core-package statement coverage floor enforcer
+deploy/                       alerts, Cloud Run, continuous queries, Dataform, Helm, soak, Terraform
 dashboards/                   Grafana and Looker Studio dashboards
-scripts/                      contrib gate verification script (verify_contrib_gates.sh)
-.github/                      CI, release, and contrib verification workflows, plus templates
+scripts/
+  check_apidiff.sh            root-package exported Go API compatibility check (apidiff)
+  check_soak_thresholds.sh    soak benchmark JSON report threshold verifier
+  run_collector_soak.sh       Collector soak benchmark runner (bqfake or live BigQuery)
+  verify_contrib_gates.sh     staged opentelemetry-collector-contrib CI/donation gate runner
+  release/                    release workflow scripts (preflight, container, exit-gate, promote)
+.github/                      CI, release, soak, bench/fuzz, and contrib workflows, plus templates
 ```
 
 Boundary and module conventions:
@@ -129,17 +144,19 @@ Boundary and module conventions:
   `x/internal/y` imports to only code in the tree rooted at `x`, and
   exporter-to-CLI round-trip tests in the root package use those CLI packages
   alongside unexported exporter internals. Component production code must not
-  import `internal/cli/`, and `internal/testsupport/` must not import the root
-  package to avoid an import cycle with root in-package tests.
+  import `internal/cli/` or `internal/cliauth/`, and `internal/testsupport/`
+  must not import the root package to avoid an import cycle with root
+  in-package tests.
 - **`tools/` and `docs/` split.** `tools/repocheck/` holds repository-wide
   checks of `deploy/`, `dashboards/`, workflows, docs, and release assets,
-  whereas `tools/internal/contribcheck/` validates the staged upstream wrapper
-  drafts in `docs/upstream/`. In `docs/`, component reference pages
-  (configuration inventory, schema rationale, migration, cost estimation, and
-  agent frameworks; three of which the staged contrib README links) are
-  separate from repository-only pages (ADRs, architecture, benchmarks, CI
-  setup, deployment models, operator guides, provenance, registry metadata, and
-  upstream donation staging).
+  whereas `tools/internal/` holds helper packages and CI gates (`benchgate`,
+  `boundedfile`, `contribcheck` for the staged upstream wrapper drafts in
+  `docs/upstream/`, and `covercheck`). In `docs/`, component reference pages
+  (configuration inventory, schema rationale, migration, cost estimation,
+  agent frameworks, and troubleshooting; three of which the staged contrib
+  README links) are separate from repository-only pages (ADRs, architecture,
+  benchmarks, CI setup, deployment models, operator guides, quickstart,
+  provenance, registry metadata, and upstream donation staging).
 - **Single Go module.** The repository remains one Go module (`go.mod` at the
   root alongside repo-only build, release, and governance files such as
   `Makefile`, `.goreleaser.yaml`, `Dockerfile.goreleaser`, `CODEOWNERS`,
@@ -174,8 +191,9 @@ make integration-test    # live BigQuery; needs BQ_PROJECT and ADC
 make mdatagen            # regenerate the files derived from metadata.yaml
 ```
 
-CI runs gofmt, build, vet (with and without the `integration` build tag),
-`go mod tidy -diff`, `make mdatagen` followed by a clean-diff and
+CI runs gofmt, build, vet (with and without the `integration` build tag, plus
+cross-OS `GOOS=freebsd` and `GOOS=solaris` `GOARCH=amd64` `CGO_ENABLED=0`
+checks), `go mod tidy -diff`, `make mdatagen` followed by a clean-diff and
 untracked-file check on the generated files
 (`internal/metadata/generated_status.go`, `generated_component_test.go`, and
 `documentation.md`), golangci-lint, govulncheck and the unit tests on every
