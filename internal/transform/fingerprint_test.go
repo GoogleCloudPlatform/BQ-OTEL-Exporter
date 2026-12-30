@@ -4,6 +4,8 @@
 package transform
 
 import (
+	"context"
+	"crypto/sha256"
 	"math"
 	"runtime/debug"
 	"slices"
@@ -14,6 +16,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
@@ -528,6 +531,16 @@ func (fingerprintMetricWireSink) EncodeMetricWire(in *MetricWireInput, _ int) ([
 	return []byte(in.PointFingerprint), 0, false
 }
 
+type fingerprintLogWireSink struct{}
+
+func (fingerprintLogWireSink) EncodeLogResource(pcommon.Map, uint32) []byte { return nil }
+func (fingerprintLogWireSink) EncodeLogScope(string, string, pcommon.Map, uint32) []byte {
+	return nil
+}
+func (fingerprintLogWireSink) EncodeLogWire(in *LogWireInput, _ int) ([]byte, int, bool) {
+	return []byte(in.InsertID), 0, false
+}
+
 func TestResolveMetricPointFingerprintsDepthGuard(t *testing.T) {
 	const (
 		deepDepth  = 5000
@@ -1023,4 +1036,548 @@ func TestResolveLogInsertIDsForIndices(t *testing.T) {
 	if v, ok := sl.LogRecords().At(2).Attributes().Get("note"); !ok || v.Str() != "token sk-live-bbbb" {
 		t.Fatalf("caller log attribute mutated by ResolveLogInsertIDsForIndices: %v (%v)", v, ok)
 	}
+}
+
+// Regression test for depth guards across log insert_id resolution,
+// log/metric ordinal peer preservation, and direct hash-tag walkers.
+func TestResolveLogInsertIDsAndPreservePeersDepthGuard(t *testing.T) {
+	const (
+		deepDepth  = 5000
+		stackLimit = 512 << 10 // 512 KiB stack cap; unguarded depth 5000 overflows.
+	)
+
+	buildDeepLogBatch := func(target string, depth int, bodyKind string) plog.Logs {
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "deep-log-svc")
+		sl := rl.ScopeLogs().AppendEmpty()
+		sl.Scope().SetName("deep-log-scope")
+		lr := sl.LogRecords().AppendEmpty()
+		lr.SetTimestamp(1_700_000_000_000_000_000)
+		lr.Body().SetStr("deep-log-body")
+
+		switch target {
+		case "resource.attributes":
+			buildDeepFingerprintValue(rl.Resource().Attributes().PutEmpty("deep"), depth, "leaf")
+		case "instrumentation_scope.attributes":
+			buildDeepFingerprintValue(sl.Scope().Attributes().PutEmpty("deep"), depth, "leaf")
+		case "attributes":
+			buildDeepFingerprintValue(lr.Attributes().PutEmpty("deep"), depth, "leaf")
+		case "body":
+			if bodyKind == "slice" {
+				cur := lr.Body().SetEmptySlice()
+				for i := 1; i < depth; i++ {
+					cur = cur.AppendEmpty().SetEmptySlice()
+				}
+				cur.AppendEmpty().SetStr("leaf")
+			} else {
+				buildDeepFingerprintValue(lr.Body(), depth, "leaf")
+			}
+		default:
+			t.Fatalf("unknown log target %q", target)
+		}
+
+		// Healthy sibling in a separate ResourceLogs to verify index alignment
+		// and exact parity with LogRows.
+		rlOK := ld.ResourceLogs().AppendEmpty()
+		rlOK.Resource().Attributes().PutStr("service.name", "healthy-log-svc")
+		slOK := rlOK.ScopeLogs().AppendEmpty()
+		slOK.Scope().SetName("healthy-log-scope")
+		lrOK := slOK.LogRecords().AppendEmpty()
+		lrOK.SetTimestamp(1_700_000_000_000_000_000)
+		lrOK.Body().SetStr("healthy-log-body")
+		return ld
+	}
+
+	healthyLogRef := plog.NewLogs()
+	rlRef := healthyLogRef.ResourceLogs().AppendEmpty()
+	rlRef.Resource().Attributes().PutStr("service.name", "healthy-log-svc")
+	slRef := rlRef.ScopeLogs().AppendEmpty()
+	slRef.Scope().SetName("healthy-log-scope")
+	lrRef := slRef.LogRecords().AppendEmpty()
+	lrRef.SetTimestamp(1_700_000_000_000_000_000)
+	lrRef.Body().SetStr("healthy-log-body")
+
+	refOpts := testOpts()
+	refOpts.SynthesizeInsertID = true
+	wantHealthyRows, wantHealthyRej := LogRows(healthyLogRef, refOpts)
+	if len(wantHealthyRej) != 0 || len(wantHealthyRows) != 1 {
+		t.Fatalf("healthy ref LogRows = (%d, %+v)", len(wantHealthyRows), wantHealthyRej)
+	}
+	wantHealthyLogID := wantHealthyRows[0]["insert_id"].(string)
+
+	logTargets := []struct {
+		name     string
+		target   string
+		bodyKind string
+	}{
+		{"resource.attributes", "resource.attributes", ""},
+		{"instrumentation_scope.attributes", "instrumentation_scope.attributes", ""},
+		{"attributes", "attributes", ""},
+		{"body_map", "body", "map"},
+		{"body_slice", "body", "slice"},
+	}
+
+	modes := []struct {
+		name string
+		opts func(*atomic.Int64) Options
+	}{
+		{
+			name: "zero_options",
+			opts: func(sha *atomic.Int64) Options {
+				return Options{SynthesizeInsertID: true, onSHA256: func() { sha.Add(1) }}
+			},
+		},
+		{
+			name: "nil_redactor",
+			opts: func(sha *atomic.Int64) Options {
+				opts := testOpts()
+				opts.SynthesizeInsertID = true
+				opts.Redactor = nil
+				opts.onSHA256 = func() { sha.Add(1) }
+				return opts
+			},
+		},
+		{
+			name: "noop_redactor",
+			opts: func(sha *atomic.Int64) Options {
+				opts := testOpts()
+				opts.SynthesizeInsertID = true
+				opts.Redactor = &redact.Redactor{}
+				opts.onSHA256 = func() { sha.Add(1) }
+				return opts
+			},
+		},
+		{
+			name: "configured_redactor",
+			opts: func(sha *atomic.Int64) Options {
+				opts := testOpts()
+				opts.SynthesizeInsertID = true
+				opts.Redactor = testRedactor(t, false, opts.Limits.MaxNestingDepth)
+				opts.onSHA256 = func() { sha.Add(1) }
+				return opts
+			},
+		},
+	}
+
+	for _, mode := range modes {
+		t.Run("resolve_logs_"+mode.name, func(t *testing.T) {
+			for _, tc := range logTargets {
+				t.Run(tc.name, func(t *testing.T) {
+					ld := buildDeepLogBatch(tc.target, deepDepth, tc.bodyKind)
+					var shaCalls atomic.Int64
+					opts := mode.opts(&shaCalls)
+
+					prev := debug.SetMaxStack(stackLimit)
+					defer debug.SetMaxStack(prev)
+					ch := make(chan []string, 1)
+					go func() {
+						ch <- ResolveLogInsertIDs(ld, opts)
+					}()
+					got := awaitTransformValue(t, ch, "small-stack ResolveLogInsertIDs result")
+					debug.SetMaxStack(prev)
+
+					if len(got) != 2 || got[0] != "" || got[1] != wantHealthyLogID {
+						t.Fatalf("ResolveLogInsertIDs = %v, want [\"\" %q]", got, wantHealthyLogID)
+					}
+					// Only the healthy sibling should hash origin + record (2 SHA-256 calls).
+					if shaCalls.Load() != 2 {
+						t.Fatalf("onSHA256 calls = %d, want 2 (over-depth log must skip hashing)", shaCalls.Load())
+					}
+
+					shaCalls.Store(0)
+					prev = debug.SetMaxStack(stackLimit)
+					chIdx := make(chan []string, 1)
+					go func() {
+						chIdx <- ResolveLogInsertIDsForIndices(ld, []int{0, 1}, opts)
+					}()
+					gotIdx := awaitTransformValue(t, chIdx, "small-stack ResolveLogInsertIDsForIndices result")
+					debug.SetMaxStack(prev)
+					if !slices.Equal(gotIdx, got) {
+						t.Fatalf("ResolveLogInsertIDsForIndices = %v, want %v", gotIdx, got)
+					}
+				})
+			}
+		})
+	}
+
+	t.Run("preserve_log_ordinal_peers_depth_guard", func(t *testing.T) {
+		for _, tc := range logTargets {
+			t.Run(tc.name, func(t *testing.T) {
+				// Index 0: over-depth record (retryable)
+				// Index 1: identical over-depth candidate (must NOT be pulled in as a peer)
+				// Index 2: healthy peer 0 (candidate only)
+				// Index 3: healthy peer 1 (retryable -> pulls in index 2)
+				ld := plog.NewLogs()
+				rlBad := ld.ResourceLogs().AppendEmpty()
+				rlBad.Resource().Attributes().PutStr("service.name", "deep-log-svc")
+				slBad := rlBad.ScopeLogs().AppendEmpty()
+				slBad.Scope().SetName("deep-log-scope")
+				for i := 0; i < 2; i++ {
+					lr := slBad.LogRecords().AppendEmpty()
+					lr.SetTimestamp(1_700_000_000_000_000_000)
+					lr.Body().SetStr("deep-peer")
+					switch tc.target {
+					case "resource.attributes":
+						if i == 0 {
+							buildDeepFingerprintValue(rlBad.Resource().Attributes().PutEmpty("deep"), deepDepth, "leaf")
+						}
+					case "instrumentation_scope.attributes":
+						if i == 0 {
+							buildDeepFingerprintValue(slBad.Scope().Attributes().PutEmpty("deep"), deepDepth, "leaf")
+						}
+					case "attributes":
+						buildDeepFingerprintValue(lr.Attributes().PutEmpty("deep"), deepDepth, "leaf")
+					case "body":
+						if tc.bodyKind == "slice" {
+							cur := lr.Body().SetEmptySlice()
+							for d := 1; d < deepDepth; d++ {
+								cur = cur.AppendEmpty().SetEmptySlice()
+							}
+							cur.AppendEmpty().SetStr("leaf")
+						} else {
+							buildDeepFingerprintValue(lr.Body(), deepDepth, "leaf")
+						}
+					}
+				}
+				rlOK := ld.ResourceLogs().AppendEmpty()
+				rlOK.Resource().Attributes().PutStr("service.name", "healthy-svc")
+				slOK := rlOK.ScopeLogs().AppendEmpty()
+				slOK.Scope().SetName("healthy-scope")
+				for i := 0; i < 2; i++ {
+					lr := slOK.LogRecords().AppendEmpty()
+					lr.SetTimestamp(1_700_000_000_000_000_000)
+					lr.Body().SetStr("healthy-peer")
+				}
+
+				var shaCalls atomic.Int64
+				opts := Options{
+					Contract:           schema.ContractV1Candidate,
+					SynthesizeInsertID: true,
+					onSHA256:           func() { shaCalls.Add(1) },
+				}
+
+				prev := debug.SetMaxStack(stackLimit)
+				defer debug.SetMaxStack(prev)
+				ch := make(chan []int, 1)
+				go func() {
+					ch <- PreserveLogOrdinalPeersForContract(ld, []int{0, 1, 2, 3}, []int{0, 3}, opts)
+				}()
+				got := awaitTransformValue(t, ch, "small-stack PreserveLogOrdinalPeersForContract result")
+				debug.SetMaxStack(prev)
+
+				want := []int{0, 2, 3}
+				if !slices.Equal(got, want) {
+					t.Fatalf("PreserveLogOrdinalPeersForContract = %v, want %v (over-depth record must stay if retryable without pulling peers)", got, want)
+				}
+				// Only healthy origin (1) + 2 healthy records (2) = 3 SHA-256 calls.
+				if shaCalls.Load() != 3 {
+					t.Fatalf("onSHA256 calls = %d, want 3 (over-depth records must not hash origin or body)", shaCalls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("preserve_metric_ordinal_peers_depth_guard", func(t *testing.T) {
+		metricTargets := []string{
+			"resource.attributes",
+			"instrumentation_scope.attributes",
+			"metric_metadata",
+			"attributes",
+			"exemplars.filtered_attributes",
+		}
+		for _, target := range metricTargets {
+			t.Run(target, func(t *testing.T) {
+				// Index 0: over-depth point (retryable)
+				// Index 1: identical over-depth candidate (must NOT be pulled in as a peer)
+				// Index 2: healthy peer 0 (candidate only)
+				// Index 3: healthy peer 1 (retryable -> pulls in index 2)
+				md := pmetric.NewMetrics()
+				rmBad := md.ResourceMetrics().AppendEmpty()
+				rmBad.Resource().Attributes().PutStr("service.name", "deep-metric-svc")
+				smBad := rmBad.ScopeMetrics().AppendEmpty()
+				smBad.Scope().SetName("deep-metric-scope")
+				mBad := smBad.Metrics().AppendEmpty()
+				mBad.SetName("deep.metric")
+				gBad := mBad.SetEmptyGauge().DataPoints()
+				for i := 0; i < 2; i++ {
+					dp := gBad.AppendEmpty()
+					dp.SetTimestamp(1_700_000_000_000_000_000)
+					dp.SetIntValue(1)
+					switch target {
+					case "resource.attributes":
+						if i == 0 {
+							buildDeepFingerprintValue(rmBad.Resource().Attributes().PutEmpty("deep"), deepDepth, "leaf")
+						}
+					case "instrumentation_scope.attributes":
+						if i == 0 {
+							buildDeepFingerprintValue(smBad.Scope().Attributes().PutEmpty("deep"), deepDepth, "leaf")
+						}
+					case "metric_metadata":
+						if i == 0 {
+							buildDeepFingerprintValue(mBad.Metadata().PutEmpty("deep"), deepDepth, "leaf")
+						}
+					case "attributes":
+						buildDeepFingerprintValue(dp.Attributes().PutEmpty("deep"), deepDepth, "leaf")
+					case "exemplars.filtered_attributes":
+						ex := dp.Exemplars().AppendEmpty()
+						ex.SetTimestamp(1_700_000_000_000_000_000)
+						ex.SetIntValue(1)
+						buildDeepFingerprintValue(ex.FilteredAttributes().PutEmpty("deep"), deepDepth, "leaf")
+					}
+				}
+				rmOK := md.ResourceMetrics().AppendEmpty()
+				rmOK.Resource().Attributes().PutStr("service.name", "healthy-metric-svc")
+				smOK := rmOK.ScopeMetrics().AppendEmpty()
+				smOK.Scope().SetName("healthy-metric-scope")
+				mOK := smOK.Metrics().AppendEmpty()
+				mOK.SetName("healthy.metric")
+				gOK := mOK.SetEmptyGauge().DataPoints()
+				for i := 0; i < 2; i++ {
+					dp := gOK.AppendEmpty()
+					dp.SetTimestamp(1_700_000_000_000_000_000)
+					dp.SetIntValue(2)
+				}
+
+				var shaCalls atomic.Int64
+				opts := Options{
+					Contract: schema.ContractV1Candidate,
+					onSHA256: func() { shaCalls.Add(1) },
+				}
+
+				prev := debug.SetMaxStack(stackLimit)
+				defer debug.SetMaxStack(prev)
+				ch := make(chan []int, 1)
+				go func() {
+					ch <- PreserveMetricOrdinalPeersForContract(md, []int{0, 1, 2, 3}, []int{0, 3}, opts)
+				}()
+				got := awaitTransformValue(t, ch, "small-stack PreserveMetricOrdinalPeersForContract result")
+				debug.SetMaxStack(prev)
+
+				want := []int{0, 2, 3}
+				if !slices.Equal(got, want) {
+					t.Fatalf("PreserveMetricOrdinalPeersForContract = %v, want %v", got, want)
+				}
+				// Only healthy origin (1) should invoke onSHA256.
+				if shaCalls.Load() != 1 {
+					t.Fatalf("onSHA256 calls = %d, want 1 (over-depth metric must skip origin hashing)", shaCalls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("direct_hash_walkers_bounded_at_extreme_depth", func(t *testing.T) {
+		m := pcommon.NewMap()
+		buildDeepFingerprintValue(m.PutEmpty("deep"), 25_000, "leaf")
+
+		prev := debug.SetMaxStack(1 << 20)
+		defer debug.SetMaxStack(prev)
+		done := make(chan bool, 1)
+		go func() {
+			h := sha256.New()
+			writeHashTaggedMap(h, m)
+			done <- len(h.Sum(nil)) == sha256.Size
+		}()
+		ok := awaitTransformValue(t, done, "direct writeHashTaggedMap bounded depth")
+		debug.SetMaxStack(prev)
+		if !ok {
+			t.Fatal("expected non-empty hash output from writeHashTaggedMap")
+		}
+	})
+}
+
+// Regression test verifying ResolveLogInsertIDs* and ResolveMetricPointFingerprints*
+// skip Limits-rejected items before advancing intra-batch ordinals, preserving
+// 1:1 parity with LogRows/StreamLogRows and MetricRows/StreamMetricRows.
+func TestResolveInsertIDsAndFingerprintsRejectedRecordOrdinalParity(t *testing.T) {
+	t.Run("metrics_description_value_size_reject_does_not_shift_sibling_ordinal", func(t *testing.T) {
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "ord-svc")
+		sm := rm.ScopeMetrics().AppendEmpty()
+		sm.Scope().SetName("ord-scope")
+
+		// Point 0: rejected by metric_description exceeding MaxValueBytes.
+		// Point 1: identical valid metric (description within limit) that shares
+		// the exact same point fingerprint inputs (metric_description is not hashed).
+		m0 := sm.Metrics().AppendEmpty()
+		m0.SetName("req.count")
+		m0.SetDescription(strings.Repeat("d", 32))
+		dp0 := m0.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp0.SetTimestamp(1_700_000_000_000_000_000)
+		dp0.SetIntValue(7)
+
+		m1 := sm.Metrics().AppendEmpty()
+		m1.SetName("req.count")
+		m1.SetDescription("ok")
+		dp1 := m1.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp1.SetTimestamp(1_700_000_000_000_000_000)
+		dp1.SetIntValue(7)
+
+		opts := testOpts()
+		opts.Limits.MaxValueBytes = 16
+		opts.Limits.OnOversize = OnOversizeReject
+
+		rows, rejects := MetricRows(md, opts)
+		if len(rows) != 1 || len(rejects) != 1 || rejects[0].Reason != ReasonValueSize || rejects[0].FieldPath != "metric_description" {
+			t.Fatalf("MetricRows = (rows=%d, rej=%+v), want 1 kept + ReasonValueSize(metric_description)", len(rows), rejects)
+		}
+		wantFP := rows[0]["point_fingerprint"].(string)
+
+		var sink fingerprintMetricWireSink
+		enc, kept, sRej, drops := StreamMetricRows(md, opts, 1<<20, sink)
+		if len(enc) != 1 || len(drops) != 0 || !slices.Equal(kept, []int{1}) || len(sRej) != 1 || string(enc[0]) != wantFP {
+			t.Fatalf("StreamMetricRows = (kept=%v, rej=%+v, fp=%q), want kept=[1] fp=%q", kept, sRej, string(enc[0]), wantFP)
+		}
+
+		got := ResolveMetricPointFingerprints(md, opts)
+		if len(got) != 2 || got[0] != "" || got[1] != wantFP {
+			t.Fatalf("ResolveMetricPointFingerprints = %v, want [\"\" %q]", got, wantFP)
+		}
+		gotIdx := ResolveMetricPointFingerprintsForIndices(md, []int{0, 1}, opts)
+		if !slices.Equal(gotIdx, got) {
+			t.Fatalf("ResolveMetricPointFingerprintsForIndices = %v, want %v", gotIdx, got)
+		}
+	})
+
+	t.Run("metrics_truncate_empty_name_reject_does_not_shift_sibling_ordinal", func(t *testing.T) {
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		sm := rm.ScopeMetrics().AppendEmpty()
+
+		// Point 0: "\xff" expands to U+FFFD (3 bytes) > MaxValueBytes=2 -> rejected.
+		m0 := sm.Metrics().AppendEmpty()
+		m0.SetName("\xff")
+		dp0 := m0.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp0.SetTimestamp(1_700_000_000_000_000_000)
+		dp0.SetIntValue(1)
+
+		// Point 1: valid metric.
+		m1 := sm.Metrics().AppendEmpty()
+		m1.SetName("ok")
+		dp1 := m1.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp1.SetTimestamp(1_700_000_000_000_000_000)
+		dp1.SetIntValue(1)
+
+		opts := testOpts()
+		opts.Limits.MaxValueBytes = 2
+		opts.Limits.OnOversize = OnOversizeTruncate
+
+		rows, rejects := MetricRows(md, opts)
+		if len(rows) != 1 || len(rejects) != 1 || rejects[0].Reason != ReasonValueSize || rejects[0].FieldPath != "metric_name" {
+			t.Fatalf("MetricRows = (rows=%d, rej=%+v), want 1 kept + ReasonValueSize(metric_name)", len(rows), rejects)
+		}
+		wantFP := rows[0]["point_fingerprint"].(string)
+
+		got := ResolveMetricPointFingerprints(md, opts)
+		if len(got) != 2 || got[0] != "" || got[1] != wantFP {
+			t.Fatalf("ResolveMetricPointFingerprints = %v, want [\"\" %q]", got, wantFP)
+		}
+	})
+
+	t.Run("logs_and_metrics_invalid_utf8_key_collapse_reject_does_not_shift_sibling_ordinal", func(t *testing.T) {
+		// Record 0 has {"\x80": "ok", "\x81": oversize} which sanitizes to the
+		// same deduplicated hash key "\uFFFD": "ok" as Record 1 {"\uFFFD": "ok"},
+		// because CompactFunc keeps the first sanitized key. Record 0 is rejected
+		// by MaxValueBytes and must NOT advance Record 1's ordinal.
+		opts := testOpts()
+		opts.SynthesizeInsertID = true
+		opts.Limits.MaxValueBytes = 16
+		opts.Limits.OnOversize = OnOversizeReject
+
+		// Logs check.
+		ld := plog.NewLogs()
+		sl := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
+		lr0 := sl.LogRecords().AppendEmpty()
+		lr0.SetTimestamp(1_700_000_000_000_000_000)
+		lr0.Body().SetStr("same")
+		lr0.Attributes().PutStr("\x80", "ok")
+		lr0.Attributes().PutStr("\x81", strings.Repeat("x", 32))
+
+		lr1 := sl.LogRecords().AppendEmpty()
+		lr1.SetTimestamp(1_700_000_000_000_000_000)
+		lr1.Body().SetStr("same")
+		lr1.Attributes().PutStr("\uFFFD", "ok")
+
+		logRows, logRej := LogRows(ld, opts)
+		if len(logRows) != 1 || len(logRej) != 1 || logRej[0].Reason != ReasonValueSize {
+			t.Fatalf("LogRows = (rows=%d, rej=%+v), want 1 kept + 1 ReasonValueSize", len(logRows), logRej)
+		}
+		wantLogID := logRows[0]["insert_id"].(string)
+
+		var logSink fingerprintLogWireSink
+		logEnc, logKept, logSRej, logDrops := StreamLogRows(ld, opts, 1<<20, logSink)
+		if len(logEnc) != 1 || len(logDrops) != 0 || !slices.Equal(logKept, []int{1}) || len(logSRej) != 1 || string(logEnc[0]) != wantLogID {
+			t.Fatalf("StreamLogRows = (kept=%v, rej=%+v, id=%q), want kept=[1] id=%q", logKept, logSRej, string(logEnc[0]), wantLogID)
+		}
+
+		gotLogIDs := ResolveLogInsertIDs(ld, opts)
+		if len(gotLogIDs) != 2 || gotLogIDs[0] != "" || gotLogIDs[1] != wantLogID {
+			t.Fatalf("ResolveLogInsertIDs = %v, want [\"\" %q]", gotLogIDs, wantLogID)
+		}
+
+		// Metrics check.
+		md := pmetric.NewMetrics()
+		m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("collapse.metric")
+		dps := m.SetEmptyGauge().DataPoints()
+		dp0 := dps.AppendEmpty()
+		dp0.SetTimestamp(1_700_000_000_000_000_000)
+		dp0.SetIntValue(1)
+		dp0.Attributes().PutStr("\x80", "ok")
+		dp0.Attributes().PutStr("\x81", strings.Repeat("x", 32))
+
+		dp1 := dps.AppendEmpty()
+		dp1.SetTimestamp(1_700_000_000_000_000_000)
+		dp1.SetIntValue(1)
+		dp1.Attributes().PutStr("\uFFFD", "ok")
+
+		mRows, mRej := MetricRows(md, opts)
+		if len(mRows) != 1 || len(mRej) != 1 || mRej[0].Reason != ReasonValueSize {
+			t.Fatalf("MetricRows = (rows=%d, rej=%+v), want 1 kept + 1 ReasonValueSize", len(mRows), mRej)
+		}
+		wantMFP := mRows[0]["point_fingerprint"].(string)
+
+		gotMFPs := ResolveMetricPointFingerprints(md, opts)
+		if len(gotMFPs) != 2 || gotMFPs[0] != "" || gotMFPs[1] != wantMFP {
+			t.Fatalf("ResolveMetricPointFingerprints = %v, want [\"\" %q]", gotMFPs, wantMFP)
+		}
+	})
+
+	t.Run("rejected_log_with_explicit_insert_id_returns_empty_and_offloader_keeps_oversize_body", func(t *testing.T) {
+		ld := plog.NewLogs()
+		sl := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
+		lr := sl.LogRecords().AppendEmpty()
+		lr.SetTimestamp(1_700_000_000_000_000_000)
+		lr.Body().SetStr(strings.Repeat("b", 64))
+		lr.Attributes().PutStr("logging.googleapis.com/insertId", "explicit-1")
+
+		opts := testOpts()
+		opts.SynthesizeInsertID = true
+		opts.Limits.MaxValueBytes = 16
+		opts.Limits.OnOversize = OnOversizeReject
+
+		// Without PayloadOffloader, oversize body is rejected -> "".
+		got := ResolveLogInsertIDs(ld, opts)
+		if len(got) != 1 || got[0] != "" {
+			t.Fatalf("ResolveLogInsertIDs(no offloader, oversize body) = %v, want [\"\"]", got)
+		}
+
+		// With PayloadOffloader, pre-offload body size is allowed -> keeps explicit insert_id.
+		opts.PayloadOffloader = &stubInsertIDOffloader{}
+		gotOff := ResolveLogInsertIDs(ld, opts)
+		if len(gotOff) != 1 || gotOff[0] != "explicit-1" {
+			t.Fatalf("ResolveLogInsertIDs(with offloader, oversize body) = %v, want [\"explicit-1\"]", gotOff)
+		}
+	})
+}
+
+type stubInsertIDOffloader struct{}
+
+func (*stubInsertIDOffloader) OffloadSpan(context.Context, ptrace.Span, pcommon.Resource, pcommon.InstrumentationScope) ([]PayloadRef, error) {
+	return nil, nil
+}
+
+func (*stubInsertIDOffloader) OffloadLog(context.Context, plog.LogRecord, pcommon.Resource, pcommon.InstrumentationScope) ([]PayloadRef, error) {
+	return nil, nil
 }
