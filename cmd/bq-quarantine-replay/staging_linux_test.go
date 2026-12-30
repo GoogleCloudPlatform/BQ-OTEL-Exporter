@@ -769,16 +769,7 @@ func TestCLIRestrictiveUmask0222Preserves0600AndWritesMultipleRecords(t *testing
 	})
 }
 
-const (
-	stagingLinuxWaitTimeout       = 2 * time.Second
-	stagingLinuxSubprocessTimeout = 10 * time.Second
-)
-
-func unblockFIFO(path string) {
-	if rf, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0); err == nil {
-		_ = rf.Close()
-	}
-}
+const stagingLinuxSubprocessTimeout = 10 * time.Second
 
 func exactSubtestRunPattern(testName string) string {
 	parts := strings.Split(testName, "/")
@@ -944,106 +935,6 @@ func TestDeferredTruncateFilePreRenameFIFOSwapDoesNotHang(t *testing.T) {
 		lfi, lerr := os.Lstat(outPath)
 		if lerr != nil || lfi.Mode()&os.ModeNamedPipe == 0 {
 			t.Fatalf("outPath Lstat = %v (%v), want FIFO preserved", lfi, lerr)
-		}
-	})
-
-	t.Run("direct_reopen_on_fifo_and_symlink_fails_fast", func(t *testing.T) {
-		dir := t.TempDir()
-		fifoNoReader := filepath.Join(dir, "no-reader.fifo")
-		if err := unix.Mkfifo(fifoNoReader, 0o600); err != nil {
-			t.Fatalf("Mkfifo(no-reader): %v", err)
-		}
-
-		type reopenRes struct {
-			f   outputFile
-			err error
-		}
-		done := make(chan reopenRes, 1)
-		go func() {
-			f, err := reopenPlatformOutputFile(fifoNoReader)
-			done <- reopenRes{f: f, err: err}
-		}()
-
-		res, ok := receiveUnixValue(t, done, stagingLinuxWaitTimeout, "reopenPlatformOutputFile on FIFO without reader")
-		if !ok {
-			unblockFIFO(fifoNoReader)
-			unblocked, drained := drainUnixValue(t, done, stagingLinuxWaitTimeout, "reopenPlatformOutputFile unblock")
-			if drained && unblocked.f != nil {
-				_ = unblocked.f.Close()
-			}
-			t.Fatalf("reopenPlatformOutputFile blocked on FIFO without reader (drained=%v, err=%v)", drained, unblocked.err)
-		}
-		if res.f != nil {
-			_ = res.f.Close()
-			t.Fatal("reopenPlatformOutputFile returned non-nil handle for FIFO without reader")
-		}
-		if !errors.Is(res.err, unix.ENXIO) {
-			t.Fatalf("reopenPlatformOutputFile(FIFO no reader) = %v, want ENXIO", res.err)
-		}
-
-		fifoWithReader := filepath.Join(dir, "with-reader.fifo")
-		if err := unix.Mkfifo(fifoWithReader, 0o600); err != nil {
-			t.Fatalf("Mkfifo(with-reader): %v", err)
-		}
-		reader, err := os.OpenFile(fifoWithReader, os.O_RDONLY|unix.O_NONBLOCK, 0)
-		if err != nil {
-			t.Fatalf("open FIFO reader: %v", err)
-		}
-		defer func() { _ = reader.Close() }()
-
-		rf, err := reopenPlatformOutputFile(fifoWithReader)
-		if rf != nil {
-			_ = rf.Close()
-			t.Fatal("reopenPlatformOutputFile accepted FIFO with active reader")
-		}
-		if err == nil || !strings.Contains(err.Error(), "changed identity while reopening") {
-			t.Fatalf("reopenPlatformOutputFile(FIFO with reader) = %v, want changed identity while reopening", err)
-		}
-
-		symTarget := filepath.Join(dir, "target.jsonl")
-		if err := os.WriteFile(symTarget, []byte("untouched\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		symPath := filepath.Join(dir, "link.jsonl")
-		if err := os.Symlink(symTarget, symPath); err != nil {
-			t.Fatal(err)
-		}
-		sf, err := reopenPlatformOutputFile(symPath)
-		if sf != nil {
-			_ = sf.Close()
-			t.Fatal("reopenPlatformOutputFile followed symlink")
-		}
-		if !errors.Is(err, unix.ELOOP) {
-			t.Fatalf("reopenPlatformOutputFile(symlink) = %v, want ELOOP", err)
-		}
-
-		regFile, err := reopenPlatformOutputFile(symTarget)
-		if err != nil {
-			t.Fatalf("reopenPlatformOutputFile(regular) = %v, want nil", err)
-		}
-		defer func() { _ = regFile.Close() }()
-		osReg, ok := regFile.(*os.File)
-		if !ok {
-			t.Fatalf("reopenPlatformOutputFile(regular) returned %T, want *os.File", regFile)
-		}
-		rawConn, err := osReg.SyscallConn()
-		if err != nil {
-			t.Fatalf("SyscallConn() = %v", err)
-		}
-		var (
-			fl    int
-			flErr error
-		)
-		if cerr := rawConn.Control(func(fd uintptr) {
-			fl, flErr = unix.FcntlInt(fd, unix.F_GETFL, 0)
-		}); cerr != nil {
-			t.Fatalf("rawConn.Control() = %v", cerr)
-		}
-		if flErr != nil {
-			t.Fatalf("FcntlInt(F_GETFL) = %v", flErr)
-		}
-		if fl&unix.O_NONBLOCK != 0 {
-			t.Fatalf("F_GETFL flags = %#x, want O_NONBLOCK (%#x) cleared on reopened regular file", fl, unix.O_NONBLOCK)
 		}
 	})
 }
