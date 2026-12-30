@@ -123,8 +123,9 @@ func (e *metricsExporter) pushMetricBatch(ctx context.Context, md pmetric.Metric
 		return decision.err
 	}
 	// Permanently dropped ReasonRowBytes / ReasonSerialization rows never
-	// advance intra_batch_ordinal and must stay out of candidateCells so they
-	// are never resurrected into consumererror.NewMetrics retry payloads.
+	// advance intra_batch_ordinal and must stay out of candidates (built from
+	// pointIndex) so they are never resurrected into consumererror.NewMetrics
+	// retry payloads.
 	candidates := validRecordIndices(pointIndex, decision.rowErrors)
 	mdForPeers := md
 	if opts.Redactor != nil {

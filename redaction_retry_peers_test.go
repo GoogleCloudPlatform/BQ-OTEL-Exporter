@@ -1232,3 +1232,101 @@ func TestRedactionRememberingInFlightHeapReleasedAfterPush(t *testing.T) {
 		})
 	})
 }
+
+// TestPartialRetryUnderRedactionTruncatedExplicitInsertIDPreservesPeers verifies
+// that when redaction replaces an explicit insert_id with a multi-byte UTF-8
+// mask that truncates to "" under limits.on_oversize="truncate" + small
+// max_value_bytes, partial retry inspects the post-redaction batch before
+// skipping ordinal-peer widening and preserves distinct synthesized insert_ids
+// across both streaming wire rows and row maps.
+func TestPartialRetryUnderRedactionTruncatedExplicitInsertIDPreservesPeers(t *testing.T) {
+	for _, path := range retryPeersRowPaths {
+		t.Run(path.name, func(t *testing.T) {
+			cfg := retryPeersConfig()
+			cfg.Redaction.MaskReplacement = "…" // 3-byte UTF-8 rune; truncates to "" at MaxValueBytes=2
+			cfg.Limits.OnOversize = transform.OnOversizeTruncate
+			cfg.Limits.MaxValueBytes = 2
+			cfg.Logs.SynthesizeInsertID = true
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("cfg.Validate() = %v, want nil", err)
+			}
+
+			le, err := newLogsExporter(component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()}, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if le.startErr != nil {
+				t.Fatal(le.startErr)
+			}
+			// Use le.schema (ContractV1_1 with is_truncated) so row_maps encodes truncated rows cleanly.
+			enc, err := protoenc.New(le.schema)
+			if err != nil {
+				t.Fatalf("protoenc.New(logs): %v", err)
+			}
+			logMD := testMessageDescriptorForSignal(t, "otel_logs_redacted_insertid_retry", enc.Descriptor())
+			if path.streaming {
+				le.enc = enc
+			} else {
+				le.enc = rowMapEncoder{next: enc}
+			}
+
+			var attemptIDs [][]string
+			app := &fakeAppender{
+				appendFn: func(_ context.Context, rows [][]byte) bqi.AppendOutcome {
+					attemptIDs = append(attemptIDs, decodeWireStringField(t, logMD, rows, "insert_id"))
+					if len(attemptIDs) == 1 {
+						return retryPeersOutcome([2]int{0, 1})
+					}
+					return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
+				},
+			}
+			le.writer = app
+
+			ld := plog.NewLogs()
+			rl := ld.ResourceLogs().AppendEmpty()
+			rl.Resource().Attributes().PutStr("service.name", "checkout")
+			sl := rl.ScopeLogs().AppendEmpty()
+			for _, rawID := range []string{"sk-live-aaaa1111", "sk-live-bbbb2222"} {
+				lr := sl.LogRecords().AppendEmpty()
+				lr.SetTimestamp(retryPeersTime)
+				lr.SetSeverityNumber(plog.SeverityNumberInfo)
+				lr.Body().SetStr("ok")
+				// Pre-redaction truncation at 2 bytes yields "sk" (non-empty);
+				// post-redaction "…" (3 bytes) truncates to "" so insert_id is synthesized.
+				lr.Attributes().PutStr("logging.googleapis.com/insertId", rawID)
+			}
+
+			retry := pushRetryPeersLogs(t, le, ld)
+			if retry.LogRecordCount() != 2 {
+				t.Fatalf("retry LogRecordCount = %d, want 2 (redacted ordinal peer 0 must travel with record 1)", retry.LogRecordCount())
+			}
+			var retryRawIDs []string
+			for _, rl := range retry.ResourceLogs().All() {
+				for _, sl := range rl.ScopeLogs().All() {
+					for _, lr := range sl.LogRecords().All() {
+						retryRawIDs = append(retryRawIDs, retryPeersAttr(lr.Attributes(), "logging.googleapis.com/insertId"))
+					}
+				}
+			}
+			if !slices.Equal(retryRawIDs, []string{"sk-live-aaaa1111", "sk-live-bbbb2222"}) {
+				t.Fatalf("retry cleartext insertId attrs = %q, want original unredacted values", retryRawIDs)
+			}
+
+			if err := le.pushLogData(context.Background(), retry); err != nil {
+				t.Fatalf("retry pushLogData = %v, want nil", err)
+			}
+			if len(attemptIDs) != 2 {
+				t.Fatalf("append attempts = %d, want 2", len(attemptIDs))
+			}
+			if len(attemptIDs[0]) != 2 || attemptIDs[0][0] == "" || attemptIDs[0][1] == "" {
+				t.Fatalf("attempt 1 insert_ids = %q, want 2 non-empty synthesized IDs", attemptIDs[0])
+			}
+			if attemptIDs[0][0] == attemptIDs[0][1] {
+				t.Fatalf("attempt 1 insert_ids collided: %q", attemptIDs[0])
+			}
+			if !slices.Equal(attemptIDs[1], attemptIDs[0]) {
+				t.Fatalf("retry insert_ids = %q, want exact match with attempt 1 %q", attemptIDs[1], attemptIDs[0])
+			}
+		})
+	}
+}
