@@ -2298,6 +2298,12 @@ func (t *cancelAfterCloseTransport) RoundTrip(r *http.Request) (*http.Response, 
 	return resp, nil
 }
 
+func (t *cancelAfterCloseTransport) CloseIdleConnections() {
+	if ci, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		ci.CloseIdleConnections()
+	}
+}
+
 func TestRunRoutedInterruptedMarksReportIncomplete(t *testing.T) {
 	const keyShared = "projects/shared-proj/locations/us/keyRings/r/cryptoKeys/k"
 

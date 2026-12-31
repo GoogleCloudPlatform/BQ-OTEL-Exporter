@@ -338,14 +338,18 @@ func assignRoutedKMSKeys(targets []*routedTarget, cfg Config) map[*routedTarget]
 	return assigned
 }
 
+func targetNeedsRESTClient(target *routedTarget, cfg Config) bool {
+	return slices.Contains(cfg.Checks, CategorySchema) ||
+		slices.Contains(cfg.Checks, CategoryIAM) ||
+		(target.hasSignals && slices.Contains(cfg.Checks, CategoryViews))
+}
+
 func targetHasPendingWork(
 	target *routedTarget,
 	cfg Config,
 	assignedKMSKeys map[*routedTarget][]string,
 ) bool {
-	if slices.Contains(cfg.Checks, CategorySchema) ||
-		slices.Contains(cfg.Checks, CategoryIAM) ||
-		(target.hasSignals && slices.Contains(cfg.Checks, CategoryViews)) ||
+	if targetNeedsRESTClient(target, cfg) ||
 		slices.Contains(cfg.Checks, CategoryStorageWrite) ||
 		(slices.Contains(cfg.Checks, CategoryAutoCreate) && hasAutoCreateWork(cfg.AutoCreatePermissions, !target.hasSignals, true)) {
 		return true
@@ -403,6 +407,9 @@ func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 	}()
 	if cfg.needsRESTClient() {
 		for _, target := range targets {
+			if !targetNeedsRESTClient(target, cfg) {
+				continue
+			}
 			if _, ok := clients[target.project]; ok {
 				continue
 			}
@@ -499,8 +506,7 @@ func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 			}
 
 			targetIncomplete := false
-			needsTargetREST := v.enabled(CategorySchema) || v.enabled(CategoryIAM) || (target.hasSignals && v.enabled(CategoryViews))
-			if needsTargetREST && v.checkDataset(ctx) {
+			if targetNeedsRESTClient(target, cfg) && v.checkDataset(ctx) {
 				fetchedCount := 0
 				for _, t := range v.tables {
 					if ctx.Err() != nil {

@@ -46,6 +46,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unsafe"
 
 	"cloud.google.com/go/auth/credentials"
 	bq "cloud.google.com/go/bigquery"
@@ -639,7 +640,123 @@ type validator struct {
 	cmekSACache         map[string]*cmekSACacheEntry
 }
 
-const maxErrInspectDepth = 64
+const (
+	maxErrInspectDepth = 64
+	maxErrInspectNodes = 1024
+)
+
+func makeAddressableReflectValue(v reflect.Value) reflect.Value {
+	if !v.IsValid() || v.CanAddr() || !v.CanInterface() {
+		return v
+	}
+	cp := reflect.New(v.Type()).Elem()
+	cp.Set(v)
+	return cp
+}
+
+func sameFuncValue(a, b reflect.Value) bool {
+	if a.IsNil() || b.IsNil() {
+		return a.IsNil() && b.IsNil()
+	}
+	if a.CanAddr() && b.CanAddr() &&
+		a.Type().Size() == unsafe.Sizeof(unsafe.Pointer(nil)) {
+		return *(*unsafe.Pointer)(a.Addr().UnsafePointer()) == *(*unsafe.Pointer)(b.Addr().UnsafePointer())
+	}
+	return false
+}
+
+func sameInterfaceWordPair(a, b reflect.Value) bool {
+	if !a.CanAddr() || !b.CanAddr() ||
+		a.Type().Size() != unsafe.Sizeof([2]unsafe.Pointer{}) {
+		return false
+	}
+	return *(*[2]unsafe.Pointer)(a.Addr().UnsafePointer()) == *(*[2]unsafe.Pointer)(b.Addr().UnsafePointer())
+}
+
+func sameReflectValue(a, b reflect.Value, depth int, budget *int) bool {
+	if depth >= maxErrInspectDepth || *budget <= 0 {
+		return false
+	}
+	*budget--
+	if !a.IsValid() || !b.IsValid() {
+		return a.IsValid() == b.IsValid()
+	}
+	if a.Type() != b.Type() {
+		return false
+	}
+	if a.Comparable() && b.Comparable() {
+		return a.Equal(b)
+	}
+	switch a.Kind() {
+	case reflect.Func:
+		return sameFuncValue(a, b)
+	case reflect.Slice:
+		if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+			return false
+		}
+		if a.Len() > 0 && a.Pointer() == b.Pointer() {
+			return true
+		}
+		for i := range a.Len() {
+			if !sameReflectValue(a.Index(i), b.Index(i), depth+1, budget) {
+				return false
+			}
+		}
+		return true
+	case reflect.Array:
+		for i := range a.Len() {
+			if !sameReflectValue(a.Index(i), b.Index(i), depth+1, budget) {
+				return false
+			}
+		}
+		return true
+	case reflect.Struct:
+		for i := range a.NumField() {
+			if !sameReflectValue(a.Field(i), b.Field(i), depth+1, budget) {
+				return false
+			}
+		}
+		return true
+	case reflect.Map:
+		if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+			return false
+		}
+		if a.Pointer() == b.Pointer() {
+			return true
+		}
+		iter := a.MapRange()
+		for iter.Next() {
+			bv := b.MapIndex(iter.Key())
+			if !bv.IsValid() {
+				return false
+			}
+			if !sameReflectValue(
+				makeAddressableReflectValue(iter.Value()),
+				makeAddressableReflectValue(bv),
+				depth+1,
+				budget,
+			) {
+				return false
+			}
+		}
+		return true
+	case reflect.Interface:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() && b.IsNil()
+		}
+		if sameInterfaceWordPair(a, b) {
+			return true
+		}
+		return sameReflectValue(
+			makeAddressableReflectValue(a.Elem()),
+			makeAddressableReflectValue(b.Elem()),
+			depth+1,
+			budget,
+		)
+	default:
+		return false
+	}
+}
 
 func isSameErrorNode(err, target error) bool {
 	if err == nil || target == nil {
@@ -648,35 +765,73 @@ func isSameErrorNode(err, target error) bool {
 	if reflect.TypeOf(err) != reflect.TypeOf(target) {
 		return false
 	}
-	if reflect.ValueOf(err).Comparable() && reflect.ValueOf(target).Comparable() {
+	va := reflect.ValueOf(err)
+	vb := reflect.ValueOf(target)
+	if va.Comparable() && vb.Comparable() {
 		return any(err) == any(target)
 	}
-	return reflect.DeepEqual(err, target)
-}
-
-func matchesCtxCause(err, ctxCause error, depth int) bool {
-	if err == nil || ctxCause == nil || depth >= maxErrInspectDepth {
-		return false
-	}
-	if isSameErrorNode(err, ctxCause) {
+	if sameInterfaceWordPair(reflect.ValueOf(&err).Elem(), reflect.ValueOf(&target).Elem()) {
 		return true
 	}
-	if reflect.ValueOf(ctxCause).Comparable() {
-		if errors.Is(err, ctxCause) {
-			return true
+	budget := maxErrInspectNodes
+	return sameReflectValue(makeAddressableReflectValue(va), makeAddressableReflectValue(vb), 0, &budget)
+}
+
+func safeErrorIs(x interface{ Is(error) bool }, target error) (matched bool) {
+	defer func() {
+		if recover() != nil {
+			matched = false
 		}
-	} else if x, ok := err.(interface{ Is(error) bool }); ok && x.Is(ctxCause) {
+	}()
+	return x.Is(target)
+}
+
+func matchesErrorTarget(err, target error, depth int, budget *int) bool {
+	if err == nil || target == nil || depth >= maxErrInspectDepth || *budget <= 0 {
+		return false
+	}
+	*budget--
+	if isSameErrorNode(err, target) {
+		return true
+	}
+	if x, ok := err.(interface{ Is(error) bool }); ok && safeErrorIs(x, target) {
 		return true
 	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {
 		for _, sub := range multi.Unwrap() {
-			if matchesCtxCause(sub, ctxCause, depth+1) {
+			if matchesErrorTarget(sub, target, depth+1, budget) {
 				return true
 			}
 		}
 		return false
 	}
-	return matchesCtxCause(errors.Unwrap(err), ctxCause, depth+1)
+	return matchesErrorTarget(errors.Unwrap(err), target, depth+1, budget)
+}
+
+func matchesTarget(err, target error) bool {
+	budget := maxErrInspectNodes
+	return matchesErrorTarget(err, target, 0, &budget)
+}
+
+func boundedGRPCStatusCode(err error, depth int, budget *int) (codes.Code, bool) {
+	if err == nil || depth >= maxErrInspectDepth || *budget <= 0 {
+		return codes.OK, false
+	}
+	*budget--
+	if gs, ok := err.(interface{ GRPCStatus() *status.Status }); ok {
+		if s := gs.GRPCStatus(); s != nil {
+			return s.Code(), true
+		}
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, sub := range multi.Unwrap() {
+			if code, ok := boundedGRPCStatusCode(sub, depth+1, budget); ok {
+				return code, true
+			}
+		}
+		return codes.OK, false
+	}
+	return boundedGRPCStatusCode(errors.Unwrap(err), depth+1, budget)
 }
 
 func isStructuredProbeErrorNode(err error) bool {
@@ -700,10 +855,11 @@ func isStructuredProbeErrorNode(err error) bool {
 // context.DeadlineExceeded via Is() while unwrapping to the underlying API or
 // network error; returning true ensures callers surface that cause instead of
 // masking it as a plain timeout.
-func hasNonContextCause(err, ctxCause error, depth int) bool {
-	if err == nil || depth >= maxErrInspectDepth {
+func hasNonContextCause(err, ctxCause error, depth int, budget *int) bool {
+	if err == nil || depth >= maxErrInspectDepth || *budget <= 0 {
 		return false
 	}
+	*budget--
 	if isSameErrorNode(err, ctxCause) {
 		return false
 	}
@@ -724,7 +880,7 @@ func hasNonContextCause(err, ctxCause error, depth int) bool {
 		subs := multi.Unwrap()
 		if len(subs) > 0 {
 			for _, sub := range subs {
-				if sub != nil && hasNonContextCause(sub, ctxCause, depth+1) {
+				if sub != nil && hasNonContextCause(sub, ctxCause, depth+1, budget) {
 					return true
 				}
 			}
@@ -732,14 +888,14 @@ func hasNonContextCause(err, ctxCause error, depth int) bool {
 		}
 	}
 	if sub := errors.Unwrap(err); sub != nil {
-		return hasNonContextCause(sub, ctxCause, depth+1)
+		return hasNonContextCause(sub, ctxCause, depth+1, budget)
 	}
 	if grpcCtxStatus {
 		return false
 	}
-	return !errors.Is(err, context.Canceled) &&
-		!errors.Is(err, context.DeadlineExceeded) &&
-		!matchesCtxCause(err, ctxCause, 0)
+	return !matchesTarget(err, context.Canceled) &&
+		!matchesTarget(err, context.DeadlineExceeded) &&
+		!matchesTarget(err, ctxCause)
 }
 
 // isCtxInterrupted reports whether err was caused solely by ctx ending rather
@@ -754,19 +910,17 @@ func isCtxInterrupted(ctx context.Context, err error) bool {
 		!isSameErrorNode(cause, context.DeadlineExceeded) {
 		ctxCause = cause
 	}
-	if hasNonContextCause(err, ctxCause, 0) {
+	budget := maxErrInspectNodes
+	if hasNonContextCause(err, ctxCause, 0, &budget) {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		matchesCtxCause(err, ctxCause, 0) {
+	if matchesTarget(err, context.Canceled) || matchesTarget(err, context.DeadlineExceeded) ||
+		matchesTarget(err, ctxCause) {
 		return true
 	}
-	switch status.Code(err) {
-	case codes.Canceled, codes.DeadlineExceeded:
-		return true
-	default:
-		return false
-	}
+	grpcBudget := maxErrInspectNodes
+	code, ok := boundedGRPCStatusCode(err, 0, &grpcBudget)
+	return ok && (code == codes.Canceled || code == codes.DeadlineExceeded)
 }
 
 func mustDestinationMetadata(s *storagepb.TableSchema, project, dataset, table string) *bq.TableMetadata {

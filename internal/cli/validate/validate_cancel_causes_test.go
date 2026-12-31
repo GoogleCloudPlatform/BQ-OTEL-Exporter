@@ -300,6 +300,7 @@ func TestRunPreservesUnderlyingErrorOnDeadlineExceeded(t *testing.T) {
 		}))
 		t.Cleanup(func() {
 			close(block)
+			bqSrv.CloseClientConnections()
 			bqSrv.Close()
 		})
 
@@ -2053,6 +2054,58 @@ type anyMetaCause struct {
 
 func (e anyMetaCause) Error() string { return e.msg }
 
+type delegatingIsWrapper struct {
+	inner error
+}
+
+func (w delegatingIsWrapper) Error() string { return w.inner.Error() }
+
+func (w delegatingIsWrapper) Unwrap() error { return w.inner }
+
+func (w delegatingIsWrapper) Is(target error) bool { return errors.Is(w.inner, target) }
+
+type funcFieldCause struct {
+	msg string
+	fn  func()
+}
+
+func (e funcFieldCause) Error() string { return e.msg }
+
+type cyclicSingleErr struct {
+	msg         string
+	next        error
+	matchTarget error
+}
+
+func (e *cyclicSingleErr) Error() string { return e.msg }
+
+func (e *cyclicSingleErr) Unwrap() error { return e.next }
+
+func (e *cyclicSingleErr) Is(target error) bool {
+	return e.matchTarget != nil && target == e.matchTarget
+}
+
+type cyclicMultiErr struct {
+	msg  string
+	subs []error
+}
+
+func (e *cyclicMultiErr) Error() string { return e.msg }
+
+func (e *cyclicMultiErr) Unwrap() []error { return e.subs }
+
+type cyclicGRPCErr struct {
+	msg  string
+	code codes.Code
+	next error
+}
+
+func (e *cyclicGRPCErr) Error() string { return e.msg }
+
+func (e *cyclicGRPCErr) Unwrap() error { return e.next }
+
+func (e *cyclicGRPCErr) GRPCStatus() *status.Status { return status.New(e.code, e.msg) }
+
 func TestIsCtxInterruptedCancelCauseAndMultiUnwrapGRPC(t *testing.T) {
 	t.Run("cancel_cause_treated_as_interruption", func(t *testing.T) {
 		cause := errors.New("shutdown requested")
@@ -2250,8 +2303,10 @@ func TestIsCtxInterruptedCancelCauseAndMultiUnwrapGRPC(t *testing.T) {
 		ctx, cancel := context.WithCancelCause(context.Background())
 		defer cancel(nil)
 
-		bqClient := &http.Client{
+		var gcsCalls atomic.Int32
+		gcsClient := &http.Client{
 			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				gcsCalls.Add(1)
 				cancel(vCause)
 				return nil, vCause
 			}),
@@ -2262,18 +2317,177 @@ func TestIsCtxInterruptedCancelCauseAndMultiUnwrapGRPC(t *testing.T) {
 			Dataset:        testDataset,
 			Signals:        []Signal{SignalTraces},
 			SkipQuarantine: true,
-			Checks:         []Category{CategorySchema},
-			ClientOptions: []option.ClientOption{
-				option.WithEndpoint("http://127.0.0.1/bigquery/v2/"),
-				option.WithHTTPClient(bqClient),
+			Checks:         []Category{CategoryOffload},
+			OffloadBucket:  "my-offload-bucket",
+			StorageClientOptions: []option.ClientOption{
+				option.WithEndpoint("http://127.0.0.1"),
+				option.WithHTTPClient(gcsClient),
 				option.WithoutAuthentication(),
 			},
 		})
+		if gcsCalls.Load() != 1 {
+			t.Errorf("gcsCalls = %d, want 1", gcsCalls.Load())
+		}
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Run() error = %v, want context.Canceled", err)
 		}
-		if r == nil || !r.Incomplete || r.Conforms || len(r.Checks) != 1 || r.Checks[0].Name != "validation incomplete" {
-			t.Fatalf("Run() report = %+v, want incomplete report with single validation incomplete check", r)
+		if r == nil || !r.Incomplete || r.Conforms || len(r.Checks) != 1 ||
+			r.Checks[0].Name != "validation incomplete" ||
+			r.Checks[0].Category != CategoryOffload ||
+			r.Checks[0].Resource != "my-offload-bucket" {
+			t.Fatalf("Run() report = %+v, want incomplete report with single offload validation incomplete check", r)
+		}
+	})
+
+	t.Run("delegating_is_wrapper_with_uncomparable_cancel_cause_never_panics", func(t *testing.T) {
+		vCause := valueWrapCause{
+			op:    "graceful-shutdown",
+			inner: uncomparableCauseErr{msg: "drain", tags: []string{"drain"}},
+		}
+		vCtx, vCancel := context.WithCancelCause(context.Background())
+		vCancel(vCause)
+
+		for _, tc := range []struct {
+			name string
+			err  error
+			want bool
+		}{
+			{
+				name: "delegating_wrapper_matching_value_struct_cause",
+				err:  delegatingIsWrapper{inner: vCause},
+				want: true,
+			},
+			{
+				name: "delegating_wrapper_wrapping_distinct_error",
+				err:  delegatingIsWrapper{inner: errors.New("connection refused")},
+				want: false,
+			},
+			{
+				name: "delegating_wrapper_joined_with_probe_error",
+				err:  errors.Join(delegatingIsWrapper{inner: vCause}, errors.New("connection refused")),
+				want: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := isCtxInterrupted(vCtx, tc.err); got != tc.want {
+					t.Errorf("isCtxInterrupted(vCtx, %v) = %v, want %v", tc.err, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("value_struct_func_field_cancel_cause_unit_and_e2e", func(t *testing.T) {
+		makeClosure := func(id int) func() {
+			return func() { _ = id }
+		}
+		fCause := funcFieldCause{msg: "shutdown", fn: makeClosure(1)}
+		fDistinctClosure := funcFieldCause{msg: "shutdown", fn: makeClosure(2)}
+		fDistinctMsg := funcFieldCause{msg: "other", fn: fCause.fn}
+		fNilFn := funcFieldCause{msg: "shutdown", fn: nil}
+
+		fCtx, fCancel := context.WithCancelCause(context.Background())
+		fCancel(fCause)
+
+		for _, tc := range []struct {
+			name string
+			err  error
+			want bool
+		}{
+			{name: "bare_copy", err: fCause, want: true},
+			{name: "context_cause_same_box", err: context.Cause(fCtx), want: true},
+			{name: "wrapped_copy", err: fmt.Errorf("rpc aborted: %w", fCause), want: true},
+			{name: "url_wrapped_copy", err: &url.Error{Op: "Post", URL: "http://127.0.0.1", Err: fCause}, want: true},
+			{name: "joined_canceled", err: errors.Join(context.Canceled, fCause), want: true},
+			{name: "joined_non_ctx", err: errors.Join(fCause, errors.New("connection refused")), want: false},
+			{name: "distinct_closure_same_code_pc", err: fDistinctClosure, want: false},
+			{name: "distinct_msg_same_closure", err: fDistinctMsg, want: false},
+			{name: "nil_func_vs_non_nil", err: fNilFn, want: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := isCtxInterrupted(fCtx, tc.err); got != tc.want {
+					t.Errorf("isCtxInterrupted(fCtx, %v) = %v, want %v", tc.err, got, tc.want)
+				}
+			})
+		}
+
+		t.Run("e2e_offload_short_circuits_cleanly", func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+
+			var gcsCalls atomic.Int32
+			gcsClient := &http.Client{
+				Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					gcsCalls.Add(1)
+					cancel(fCause)
+					return nil, fCause
+				}),
+			}
+
+			r, err := Run(ctx, Config{
+				Project:        testProject,
+				Dataset:        testDataset,
+				Signals:        []Signal{SignalTraces},
+				SkipQuarantine: true,
+				Checks:         []Category{CategoryOffload},
+				OffloadBucket:  "my-offload-bucket",
+				StorageClientOptions: []option.ClientOption{
+					option.WithEndpoint("http://127.0.0.1"),
+					option.WithHTTPClient(gcsClient),
+					option.WithoutAuthentication(),
+				},
+			})
+			if gcsCalls.Load() != 1 {
+				t.Errorf("gcsCalls = %d, want 1", gcsCalls.Load())
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Run() error = %v, want context.Canceled", err)
+			}
+			if r == nil || !r.Incomplete || r.Conforms || len(r.Checks) != 1 ||
+				r.Checks[0].Name != "validation incomplete" ||
+				r.Checks[0].Category != CategoryOffload ||
+				r.Checks[0].Resource != "my-offload-bucket" {
+				t.Fatalf("Run() report = %+v, want incomplete report with single offload validation incomplete check", r)
+			}
+		})
+	})
+
+	t.Run("cyclic_unwrap_graphs_terminate_without_stack_overflow", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		cSingle := &cyclicSingleErr{msg: "cyclic-single"}
+		cSingle.next = cSingle
+
+		cMulti := &cyclicMultiErr{msg: "cyclic-multi"}
+		cMulti.subs = []error{cMulti, cMulti}
+
+		cCanceled := &cyclicSingleErr{msg: "cyclic-canceled", matchTarget: context.Canceled}
+		cCanceled.next = cCanceled
+
+		cGRPC := &cyclicGRPCErr{msg: "cyclic-grpc", code: codes.Canceled}
+		cGRPC.next = cGRPC
+
+		customCtx, customCancel := context.WithCancelCause(context.Background())
+		customCancel(errors.New("custom shutdown"))
+
+		for _, tc := range []struct {
+			name string
+			ctx  context.Context
+			err  error
+			want bool
+		}{
+			{name: "cyclic_single_non_ctx", ctx: ctx, err: cSingle, want: false},
+			{name: "cyclic_multi_binary_non_ctx", ctx: ctx, err: cMulti, want: false},
+			{name: "cyclic_single_with_custom_cause", ctx: customCtx, err: cSingle, want: false},
+			{name: "cyclic_multi_with_custom_cause", ctx: customCtx, err: cMulti, want: false},
+			{name: "cyclic_single_matching_canceled", ctx: ctx, err: cCanceled, want: true},
+			{name: "cyclic_grpc_canceled", ctx: ctx, err: cGRPC, want: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := isCtxInterrupted(tc.ctx, tc.err); got != tc.want {
+					t.Errorf("isCtxInterrupted(%s) = %v, want %v", tc.name, got, tc.want)
+				}
+			})
 		}
 	})
 
@@ -3191,6 +3405,7 @@ func TestRunPreCanceledContextSkipsBigQueryClientCreation(t *testing.T) {
 			Signals:        []Signal{SignalTraces},
 			SkipQuarantine: true,
 			Checks:         []Category{CategorySchema},
+			ClientOptions:  []option.ClientOption{option.WithoutAuthentication()},
 		})
 		if clientCalls.Load() != 1 {
 			t.Errorf("newBigQueryClient calls = %d, want 1", clientCalls.Load())
@@ -3223,6 +3438,7 @@ func TestRunPreCanceledContextSkipsBigQueryClientCreation(t *testing.T) {
 			Signals:        []Signal{SignalTraces},
 			Checks:         []Category{CategorySchema, CategoryOffload},
 			OffloadBucket:  "my-offload-bucket",
+			ClientOptions:  []option.ClientOption{option.WithoutAuthentication()},
 			RoutedDestinations: []RoutingDestination{
 				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
 				{Alias: "b", Project: "tenant-b", Dataset: "ds_b"},
@@ -3677,4 +3893,81 @@ func TestRunRoutedQuarantineZeroWorkAutoCreateAfterSchemaCancel(t *testing.T) {
 			t.Errorf("completed quarantine target falsely blamed in detail: %+v", *incompleteChk)
 		}
 	})
+}
+
+func TestRunRoutedViewsOnlySkipsQuarantineOnlyRESTClient(t *testing.T) {
+	bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/bigquery/v2/projects/tenant-a/datasets/ds_a":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"datasetReference": map[string]any{"projectId": "tenant-a", "datasetId": "ds_a"},
+				"location":         "US",
+			})
+		case "/bigquery/v2/projects/tenant-a/datasets/ds_a/tables/" + DefaultTracesTable:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tableReference": map[string]any{"projectId": "tenant-a", "datasetId": "ds_a", "tableId": DefaultTracesTable},
+				"type":           "TABLE",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(func() {
+		bqSrv.CloseClientConnections()
+		bqSrv.Close()
+	})
+
+	orig := newBigQueryClient
+	var hostCalls, tenantCalls atomic.Int32
+	newBigQueryClient = func(ctx context.Context, project string, opts ...option.ClientOption) (*bq.Client, error) {
+		switch project {
+		case "host-proj":
+			hostCalls.Add(1)
+			return nil, errors.New("unexpected BigQuery REST client created for quarantine-only host project")
+		case "tenant-a":
+			tenantCalls.Add(1)
+		}
+		return orig(ctx, project, opts...)
+	}
+	t.Cleanup(func() { newBigQueryClient = orig })
+
+	r, err := Run(context.Background(), Config{
+		Project:        "host-proj",
+		Dataset:        "quarantine_ds",
+		SkipQuarantine: false,
+		Signals:        []Signal{SignalTraces},
+		Checks:         []Category{CategoryViews},
+		ClientOptions: []option.ClientOption{
+			option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"),
+			option.WithoutAuthentication(),
+		},
+		RoutedDestinations: []RoutingDestination{
+			{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run() unexpected error: %v", err)
+	}
+	if hostCalls.Load() != 0 {
+		t.Errorf("newBigQueryClient calls for quarantine-only host-proj = %d, want 0", hostCalls.Load())
+	}
+	if tenantCalls.Load() != 1 {
+		t.Errorf("newBigQueryClient calls for tenant-a = %d, want 1", tenantCalls.Load())
+	}
+	if r == nil || r.Incomplete {
+		t.Fatalf("Run() report = %+v, want completed non-nil report", r)
+	}
+	var sawTenantViewCheck bool
+	for _, chk := range r.Checks {
+		if chk.Category == CategoryViews && strings.Contains(chk.Resource, "tenant-a.ds_a") {
+			sawTenantViewCheck = true
+		}
+		if strings.Contains(chk.Resource, "host-proj.quarantine_ds") {
+			t.Errorf("unexpected check emitted for quarantine-only host-proj.quarantine_ds: %+v", chk)
+		}
+	}
+	if !sawTenantViewCheck {
+		t.Errorf("expected view check on tenant-a.ds_a; checks=%+v", r.Checks)
+	}
 }
