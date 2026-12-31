@@ -50,6 +50,7 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"unicode"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/tools/internal/boundedfile"
 )
@@ -232,18 +233,234 @@ func parseFlags(args []string) (options, error) {
 	return opts, nil
 }
 
+func isColumnHeaderRecord(rec []string) bool {
+	return len(rec) == 7 &&
+		rec[0] == "" &&
+		rec[2] == "" &&
+		rec[4] == "" &&
+		rec[5] == "" &&
+		rec[6] == "" &&
+		strings.TrimSpace(rec[1]) != "" &&
+		strings.TrimSpace(rec[3]) != ""
+}
+
+func parseUnitHeaderRecord(rec []string) (string, error) {
+	if len(rec) != 7 ||
+		rec[0] != "" ||
+		strings.TrimSpace(rec[2]) != "CI" ||
+		strings.TrimSpace(rec[4]) != "CI" ||
+		strings.TrimSpace(rec[5]) != "vs base" ||
+		strings.TrimSpace(rec[6]) != "P" {
+		return "", fmt.Errorf("unrecognized benchstat unit header: %q", rec)
+	}
+	unit := strings.TrimSpace(rec[1])
+	candUnit := strings.TrimSpace(rec[3])
+	if unit == "" || unit != candUnit {
+		return "", fmt.Errorf("mismatched CSV unit headers: base=%q cand=%q", unit, candUnit)
+	}
+	return unit, nil
+}
+
+func validateMedianValue(lineNum int, unit, side, raw, name string, val float64) error {
+	if math.IsNaN(val) || math.IsInf(val, 0) {
+		return fmt.Errorf("line %d: non-finite %s %s median %q for benchmark %q", lineNum, unit, side, raw, name)
+	}
+	if unit == "sec/op" {
+		if val <= 0 || math.Signbit(val) {
+			return fmt.Errorf("line %d: non-positive sec/op %s median %q for benchmark %q", lineNum, side, raw, name)
+		}
+		return nil
+	}
+	if val < 0 || math.Signbit(val) {
+		return fmt.Errorf("line %d: negative %s %s median %q for benchmark %q", lineNum, unit, side, raw, name)
+	}
+	return nil
+}
+
+// parseMetadataLine validates a single benchfmt key-value metadata line
+// (`key:` or `key: value`), matching golang.org/x/perf/benchfmt's key rules:
+// keys start with a lowercase letter and contain no whitespace, uppercase
+// letters, or control characters; a non-empty suffix after `:` must begin
+// with an ASCII space or tab.
+func parseMetadataLine(raw string) (key, val string, ok bool) {
+	colon := strings.IndexByte(raw, ':')
+	if colon <= 0 {
+		return "", "", false
+	}
+	key = raw[:colon]
+	for i, r := range key {
+		if i == 0 && !unicode.IsLower(r) {
+			return "", "", false
+		}
+		if unicode.IsSpace(r) || unicode.IsUpper(r) || unicode.IsControl(r) {
+			return "", "", false
+		}
+	}
+	rest := raw[colon+1:]
+	if len(rest) == 0 {
+		return key, "", true
+	}
+	if rest[0] != ' ' && rest[0] != '\t' {
+		return "", "", false
+	}
+	return key, strings.TrimSpace(rest), true
+}
+
+func parseMedianCell(lineNum int, unit, side, raw, name string) (float64, error) {
+	val, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, fmt.Errorf("line %d: invalid %s %s median %q for benchmark %q: %w", lineNum, unit, side, raw, name, err)
+	}
+	if err := validateMedianValue(lineNum, unit, side, raw, name, val); err != nil {
+		return 0, err
+	}
+	return val, nil
+}
+
+func parseTableDataRow(lineNum int, rec []string, pkg, baseCol, candCol, unit string) (benchRow, error) {
+	name := strings.TrimSpace(rec[0])
+	row := benchRow{
+		pkg:     pkg,
+		name:    name,
+		unit:    unit,
+		baseCol: baseCol,
+		candCol: candCol,
+	}
+
+	switch {
+	case len(rec) == 7:
+		row.vsBase = strings.TrimSpace(rec[5])
+		row.pText = strings.TrimSpace(rec[6])
+		baseStr := strings.TrimSpace(rec[1])
+		candStr := strings.TrimSpace(rec[3])
+
+		if baseStr != "" {
+			baseVal, err := parseMedianCell(lineNum, unit, "base", baseStr, name)
+			if err != nil {
+				return benchRow{}, err
+			}
+			row.baseVal = baseVal
+		}
+		if candStr != "" {
+			candVal, err := parseMedianCell(lineNum, unit, "candidate", candStr, name)
+			if err != nil {
+				return benchRow{}, err
+			}
+			row.candVal = candVal
+		}
+		switch {
+		case baseStr == "":
+			row.parseErr = fmt.Sprintf("missing or invalid base value %q", "")
+		case candStr == "":
+			row.parseErr = fmt.Sprintf("missing or invalid candidate value %q", "")
+		}
+		return row, nil
+
+	case len(rec) == 3:
+		// Real `benchstat -format csv` emits 3 columns `[name, baseCenter, baseCI]`
+		// when a benchmark is present only in the base column.
+		baseStr := strings.TrimSpace(rec[1])
+		if baseStr == "" {
+			return benchRow{}, fmt.Errorf("line %d: invalid %s base median %q for benchmark %q: empty value in 3-column row", lineNum, unit, baseStr, name)
+		}
+		baseVal, err := parseMedianCell(lineNum, unit, "base", baseStr, name)
+		if err != nil {
+			return benchRow{}, err
+		}
+		row.baseVal = baseVal
+		row.parseErr = fmt.Sprintf("missing or invalid candidate value %q", "")
+		return row, nil
+
+	case len(rec) == 5 && strings.TrimSpace(rec[1]) == "" && strings.TrimSpace(rec[2]) == "":
+		// Real `benchstat -format csv` emits 5 columns `[name, "", "", candCenter, candCI]`
+		// when a benchmark is present only in the candidate column.
+		candStr := strings.TrimSpace(rec[3])
+		if candStr == "" {
+			return benchRow{}, fmt.Errorf("line %d: invalid %s candidate median %q for benchmark %q: empty value in 5-column row", lineNum, unit, candStr, name)
+		}
+		candVal, err := parseMedianCell(lineNum, unit, "candidate", candStr, name)
+		if err != nil {
+			return benchRow{}, err
+		}
+		row.candVal = candVal
+		row.parseErr = fmt.Sprintf("missing or invalid base value %q", "")
+		return row, nil
+
+	default:
+		return benchRow{}, fmt.Errorf("line %d: expected 7 CSV columns in %q table, got %d", lineNum, unit, len(rec))
+	}
+}
+
 func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 	cr := csv.NewReader(r)
 	cr.FieldsPerRecord = -1
 
 	var (
-		rows        []benchRow
-		curPkg      string
-		curBaseCol  string
-		curCandCol  string
-		curUnit     string
-		inDataTable bool
+		rows               []benchRow
+		curPkg             string
+		curBaseCol         string
+		curCandCol         string
+		curUnit            string
+		activeConfig       = make(map[string]string)
+		curMetaBlock       = make(map[string]string)
+		inMetadataBlock    bool
+		lastMetaLine       int
+		awaitingUnitHeader bool
+		colHeaderLine      int
+		inDataTable        bool
+		unitHeaderLine     int
+		tableDataRows      int
+		lastTableLine      int
 	)
+
+	closeActiveTable := func() error {
+		if inDataTable && tableDataRows == 0 {
+			return fmt.Errorf("line %d: benchstat %q table contains no benchmark rows", unitHeaderLine, curUnit)
+		}
+		inDataTable = false
+		curBaseCol = ""
+		curCandCol = ""
+		curUnit = ""
+		unitHeaderLine = 0
+		tableDataRows = 0
+		return nil
+	}
+
+	flushMetadataBlock := func() {
+		if !inMetadataBlock {
+			return
+		}
+		// Real `benchstat -format csv` prints only changed `.config` keys
+		// between tables in a single run (e.g. `cpu: Xeon2`), preserving
+		// unchanged `pkg`. Clear stale `curPkg` only when a metadata block
+		// begins a new concatenated preamble (`goos:`/`goarch:`, or repeating
+		// an existing key with the identical value) or explicitly sets `pkg:`.
+		isPreamble := false
+		if len(activeConfig) > 0 {
+			for k, v := range curMetaBlock {
+				if k == "goos" || k == "goarch" {
+					isPreamble = true
+					break
+				}
+				if prev, ok := activeConfig[k]; ok && prev == v {
+					isPreamble = true
+					break
+				}
+			}
+		}
+		if isPreamble {
+			clear(activeConfig)
+			curPkg = ""
+		}
+		for k, v := range curMetaBlock {
+			activeConfig[k] = v
+			if k == "pkg" {
+				curPkg = v
+			}
+		}
+		clear(curMetaBlock)
+		inMetadataBlock = false
+	}
 
 	for {
 		rec, err := cr.Read()
@@ -253,86 +470,123 @@ func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 		if err != nil {
 			return nil, fmt.Errorf("reading CSV: %w", err)
 		}
+		lineNum := 0
+		if len(rec) > 0 {
+			lineNum, _ = cr.FieldPos(0)
+		}
+
 		if len(rec) == 0 || (len(rec) == 1 && strings.TrimSpace(rec[0]) == "") {
-			inDataTable = false
-			curUnit = ""
+			if awaitingUnitHeader {
+				return nil, fmt.Errorf("line %d: column header not followed by benchstat unit header", lineNum)
+			}
+			if err := closeActiveTable(); err != nil {
+				return nil, err
+			}
+			flushMetadataBlock()
 			continue
 		}
 		if len(rec) == 1 {
-			line := strings.TrimSpace(rec[0])
-			if pkg, ok := strings.CutPrefix(line, "pkg:"); ok {
-				curPkg = strings.TrimSpace(pkg)
+			if awaitingUnitHeader {
+				return nil, fmt.Errorf("line %d: column header not followed by benchstat unit header", lineNum)
 			}
-			inDataTable = false
-			curUnit = ""
+			key, val, ok := parseMetadataLine(rec[0])
+			if !ok {
+				return nil, fmt.Errorf("line %d: unexpected 1-column CSV record (not valid benchstat metadata): %q", lineNum, rec[0])
+			}
+			if err := closeActiveTable(); err != nil {
+				return nil, err
+			}
+			// encoding/csv skips blank lines, so a line-number gap or repeated
+			// key marks a new metadata block.
+			if inMetadataBlock {
+				if _, dup := curMetaBlock[key]; dup || lineNum != lastMetaLine+1 {
+					flushMetadataBlock()
+				}
+			}
+			inMetadataBlock = true
+			lastMetaLine = lineNum
+			curMetaBlock[key] = val
 			continue
 		}
 
-		// Column-name header row: ,<base>,,<cand>,,,
-		if len(rec) == 7 && rec[0] == "" && rec[2] == "" && rec[5] == "" && rec[6] == "" &&
-			strings.TrimSpace(rec[1]) != "" && strings.TrimSpace(rec[3]) != "" {
-			curBaseCol = strings.TrimSpace(rec[1])
-			curCandCol = strings.TrimSpace(rec[3])
-			inDataTable = false
-			curUnit = ""
-			continue
-		}
+		flushMetadataBlock()
 
-		// Unit header row: ,<unit>,CI,<unit>,CI,vs base,P
-		if len(rec) == 7 && rec[0] == "" &&
-			strings.TrimSpace(rec[2]) == "CI" &&
-			strings.TrimSpace(rec[4]) == "CI" &&
-			strings.TrimSpace(rec[5]) == "vs base" &&
-			strings.TrimSpace(rec[6]) == "P" {
-			unit := strings.TrimSpace(rec[1])
-			candUnit := strings.TrimSpace(rec[3])
-			if unit == "" || unit != candUnit {
-				return nil, fmt.Errorf("mismatched CSV unit headers: base=%q cand=%q", unit, candUnit)
+		if awaitingUnitHeader {
+			if lineNum != colHeaderLine+1 {
+				return nil, fmt.Errorf("line %d: column header not followed by benchstat unit header", lineNum)
+			}
+			unit, err := parseUnitHeaderRecord(rec)
+			if err != nil {
+				return nil, fmt.Errorf("line %d: %w", lineNum, err)
 			}
 			curUnit = unit
+			awaitingUnitHeader = false
 			inDataTable = true
+			unitHeaderLine = lineNum
+			tableDataRows = 0
+			lastTableLine = lineNum
 			continue
 		}
 
-		if !inDataTable || curUnit == "" {
+		// encoding/csv skips blank lines, so a line-number gap terminates the
+		// active table and requires a fresh column-name header.
+		if inDataTable && lineNum != lastTableLine+1 {
+			if err := closeActiveTable(); err != nil {
+				return nil, err
+			}
+		}
+
+		if !inDataTable {
+			if !isColumnHeaderRecord(rec) {
+				return nil, fmt.Errorf("line %d: unexpected or malformed benchstat CSV header (%d columns): %q", lineNum, len(rec), rec)
+			}
+			curBaseCol = strings.TrimSpace(rec[1])
+			curCandCol = strings.TrimSpace(rec[3])
+			curUnit = ""
+			awaitingUnitHeader = true
+			colHeaderLine = lineNum
 			continue
+		}
+
+		// Allow back-to-back tables without an intervening blank line only when
+		// the record is a valid 7-column benchstat column-name header.
+		if strings.TrimSpace(rec[0]) == "" {
+			if isColumnHeaderRecord(rec) {
+				if err := closeActiveTable(); err != nil {
+					return nil, err
+				}
+				curBaseCol = strings.TrimSpace(rec[1])
+				curCandCol = strings.TrimSpace(rec[3])
+				curUnit = ""
+				awaitingUnitHeader = true
+				colHeaderLine = lineNum
+				continue
+			}
+			return nil, fmt.Errorf("line %d: unexpected or malformed benchstat CSV header (%d columns): %q", lineNum, len(rec), rec)
 		}
 
 		name := strings.TrimSpace(rec[0])
-		if name == "" || name == "geomean" {
+		if name == "geomean" {
+			if len(rec) != 7 {
+				return nil, fmt.Errorf("line %d: expected 7 CSV columns for geomean in %q table, got %d", lineNum, curUnit, len(rec))
+			}
+			lastTableLine = lineNum
 			continue
 		}
 
-		row := benchRow{
-			pkg:     curPkg,
-			name:    name,
-			unit:    curUnit,
-			baseCol: curBaseCol,
-			candCol: curCandCol,
+		row, err := parseTableDataRow(lineNum, rec, curPkg, curBaseCol, curCandCol, curUnit)
+		if err != nil {
+			return nil, err
 		}
-		if len(rec) != 7 {
-			row.parseErr = fmt.Sprintf("expected 7 CSV columns, got %d", len(rec))
-			rows = append(rows, row)
-			continue
-		}
-
-		row.vsBase = strings.TrimSpace(rec[5])
-		row.pText = strings.TrimSpace(rec[6])
-
-		baseStr := strings.TrimSpace(rec[1])
-		candStr := strings.TrimSpace(rec[3])
-		baseVal, bErr := strconv.ParseFloat(baseStr, 64)
-		candVal, cErr := strconv.ParseFloat(candStr, 64)
-		switch {
-		case bErr != nil || math.IsNaN(baseVal) || math.IsInf(baseVal, 0):
-			row.parseErr = fmt.Sprintf("missing or invalid base value %q", baseStr)
-		case cErr != nil || math.IsNaN(candVal) || math.IsInf(candVal, 0):
-			row.parseErr = fmt.Sprintf("missing or invalid candidate value %q", candStr)
-		default:
-			row.baseVal = baseVal
-			row.candVal = candVal
-		}
+		lastTableLine = lineNum
+		tableDataRows++
 		rows = append(rows, row)
+	}
+	if awaitingUnitHeader {
+		return nil, errors.New("unexpected EOF: column header not followed by benchstat unit header")
+	}
+	if err := closeActiveTable(); err != nil {
+		return nil, err
 	}
 	return rows, nil
 }
@@ -552,6 +806,12 @@ func checkTimingRow(r benchRow, opts options) (errReason, warnReason string) {
 	if reason := checkRowPreconditions(r, opts); reason != "" {
 		return reason, ""
 	}
+	if math.IsNaN(r.baseVal) || math.IsInf(r.baseVal, 0) || r.baseVal <= 0 || math.Signbit(r.baseVal) {
+		return fmt.Sprintf("invalid non-positive or non-finite sec/op base median %v", r.baseVal), ""
+	}
+	if math.IsNaN(r.candVal) || math.IsInf(r.candVal, 0) || r.candVal <= 0 || math.Signbit(r.candVal) {
+		return fmt.Sprintf("invalid non-positive or non-finite sec/op candidate median %v", r.candVal), ""
+	}
 	if r.vsBase == "~" {
 		return "", ""
 	}
@@ -572,6 +832,12 @@ func checkTimingRow(r benchRow, opts options) (errReason, warnReason string) {
 func checkAllocRow(r benchRow, opts options) string {
 	if reason := checkRowPreconditions(r, opts); reason != "" {
 		return reason
+	}
+	if math.IsNaN(r.baseVal) || math.IsInf(r.baseVal, 0) || r.baseVal < 0 || math.Signbit(r.baseVal) {
+		return fmt.Sprintf("invalid negative or non-finite allocs/op base median %v", r.baseVal)
+	}
+	if math.IsNaN(r.candVal) || math.IsInf(r.candVal, 0) || r.candVal < 0 || math.Signbit(r.candVal) {
+		return fmt.Sprintf("invalid negative or non-finite allocs/op candidate median %v", r.candVal)
 	}
 	extra := r.candVal - r.baseVal
 	if extra > opts.maxExtraAllocs {
