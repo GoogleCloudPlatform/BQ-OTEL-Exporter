@@ -1649,6 +1649,56 @@ exporters:
 		}
 	})
 
+	t.Run("slice_of_maps_element_double_colon_expansion", func(t *testing.T) {
+		const validYAML = `
+exporters:
+  bigquery:
+    project: p-slice
+    dataset: ds_slice
+    custom_items:
+      - nested::leaf: ok
+        deep::a::b: 42
+`
+		s, err := parseExporterSettings([]byte(validYAML), "bigquery", testEnv{}.lookup)
+		if err != nil {
+			t.Fatalf("parseExporterSettings(validYAML): %v", err)
+		}
+		items, ok := s.block["custom_items"].([]any)
+		if !ok || len(items) != 1 {
+			t.Fatalf("custom_items = %#v, want 1-element slice", s.block["custom_items"])
+		}
+		elem, ok := items[0].(map[string]any)
+		if !ok {
+			t.Fatalf("custom_items[0] = %#v, want map[string]any", items[0])
+		}
+		nested, ok := elem["nested"].(map[string]any)
+		if !ok || nested["leaf"] != "ok" {
+			t.Fatalf("custom_items[0][nested] = %#v, want map{leaf: ok}", elem["nested"])
+		}
+		deep, ok := elem["deep"].(map[string]any)
+		if !ok {
+			t.Fatalf("custom_items[0][deep] = %#v, want map[string]any", elem["deep"])
+		}
+		deepA, ok := deep["a"].(map[string]any)
+		if !ok || deepA["b"] != 42 {
+			t.Fatalf("custom_items[0][deep][a] = %#v, want map{b: 42}", deep["a"])
+		}
+
+		const conflictYAML = `
+exporters:
+  bigquery:
+    project: p-slice
+    dataset: ds_slice
+    custom_items:
+      - nested: scalar
+        nested::leaf: conflict
+`
+		if _, err := parseExporterSettings([]byte(conflictYAML), "bigquery", testEnv{}.lookup); err == nil ||
+			!strings.Contains(err.Error(), "custom_items[0]::nested") {
+			t.Fatalf("parseExporterSettings(conflictYAML) err = %v, want conflict naming custom_items[0]::nested", err)
+		}
+	})
+
 	t.Run("symmetric disjoint parent mappings and :: leaves succeed and match confmap", func(t *testing.T) {
 		cases := []struct {
 			name       string
@@ -2449,9 +2499,10 @@ func TestExporterSettingsRoutingMaxDestinationsAndIdleTTL(t *testing.T) {
 	}
 
 	invalidCases := []struct {
-		name    string
-		lines   []string
-		wantErr string
+		name      string
+		lines     []string
+		wantErr   string
+		forbidVal string
 	}{
 		{
 			name:    "negative max_destinations",
@@ -2459,9 +2510,10 @@ func TestExporterSettingsRoutingMaxDestinationsAndIdleTTL(t *testing.T) {
 			wantErr: "must not be negative",
 		},
 		{
-			name:    "max_destinations exceeds 1024",
-			lines:   append(slices.Clone(baseRouted), "  max_destinations: 1025"),
-			wantErr: "must not exceed 1024",
+			name:      "max_destinations exceeds 1024",
+			lines:     append(slices.Clone(baseRouted), "  max_destinations: 1025"),
+			wantErr:   "must not exceed 1024",
+			forbidVal: "1025",
 		},
 		{
 			name:    "zero max_destinations when from_resource_attribute set",
@@ -2484,9 +2536,10 @@ func TestExporterSettingsRoutingMaxDestinationsAndIdleTTL(t *testing.T) {
 			wantErr: "must be positive",
 		},
 		{
-			name:    "invalid idle_ttl duration string",
-			lines:   append(slices.Clone(baseRouted), "  idle_ttl: not-a-duration"),
-			wantErr: "is not a valid duration",
+			name:      "invalid idle_ttl duration string does not echo raw value",
+			lines:     append(slices.Clone(baseRouted), "  idle_ttl: SUPER_SECRET_TOKEN_XYZ"),
+			wantErr:   "is not a valid duration",
+			forbidVal: "SUPER_SECRET_TOKEN_XYZ",
 		},
 		{
 			name:    "boolean idle_ttl rejected",
@@ -2510,6 +2563,9 @@ func TestExporterSettingsRoutingMaxDestinationsAndIdleTTL(t *testing.T) {
 			_, err := s.Routing()
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("Routing() error = %v, want substring %q", err, tc.wantErr)
+			}
+			if tc.forbidVal != "" && strings.Contains(err.Error(), tc.forbidVal) {
+				t.Fatalf("Routing() error %q leaked raw config value %q", err.Error(), tc.forbidVal)
 			}
 		})
 	}

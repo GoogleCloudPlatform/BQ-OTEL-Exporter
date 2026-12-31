@@ -879,7 +879,7 @@ func (s *ExporterSettings) validateRoutingMaxDestinations(fromSet bool) error {
 		val = v
 	case uint64:
 		if v > maxRoutingDestinations {
-			return fmt.Errorf("%s (%d) must not exceed %d", key, v, maxRoutingDestinations)
+			return fmt.Errorf("%s must not exceed %d", key, maxRoutingDestinations)
 		}
 		val = int64(v)
 	default:
@@ -889,7 +889,7 @@ func (s *ExporterSettings) validateRoutingMaxDestinations(fromSet bool) error {
 		return fmt.Errorf("%s must not be negative", key)
 	}
 	if val > maxRoutingDestinations {
-		return fmt.Errorf("%s (%d) must not exceed %d", key, val, maxRoutingDestinations)
+		return fmt.Errorf("%s must not exceed %d", key, maxRoutingDestinations)
 	}
 	if fromSet && val == 0 {
 		return fmt.Errorf("%s must be positive when %s is set", key, s.keyName("routing", "from_resource_attribute"))
@@ -911,7 +911,7 @@ func (s *ExporterSettings) validateRoutingIdleTTL(fromSet bool) error {
 		}
 		parsed, parseErr := time.ParseDuration(v)
 		if parseErr != nil {
-			return fmt.Errorf("%s is not a valid duration: %w", key, parseErr)
+			return fmt.Errorf("%s is not a valid duration", key)
 		}
 		d = parsed
 	case int:

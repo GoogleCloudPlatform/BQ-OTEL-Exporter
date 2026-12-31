@@ -690,24 +690,33 @@ func tableAutoCreatePerms(t *tableSpec, tablePerms []string) []string {
 	return nil
 }
 
-func (v *validator) resolveDatasetAndTablesForAutoCreate(ctx context.Context) (datasetNotFound bool, tableCandidates []autoCreateTableCandidate, cleanup func()) {
+type autoCreateMetadataResolution struct {
+	datasetNotFound bool
+	datasetErr      error
+	tableCandidates []autoCreateTableCandidate
+	clientErr       error
+}
+
+func (v *validator) resolveDatasetAndTablesForAutoCreate(ctx context.Context) (res autoCreateMetadataResolution, cleanup func()) {
 	cleanup = func() {}
 	if v.datasetChecked {
 		if !v.datasetNotFound {
 			for _, t := range v.tables {
 				if cand, ok := classifyAutoCreateTable(t, t.md, t.err); ok {
-					tableCandidates = append(tableCandidates, cand)
+					res.tableCandidates = append(res.tableCandidates, cand)
 				}
 			}
-			return false, tableCandidates, cleanup
+			return res, cleanup
 		}
-		return true, nil, cleanup
+		res.datasetNotFound = true
+		return res, cleanup
 	}
 	client := v.client
 	if client == nil {
 		c, closeFn, err := newValidatorBQClient(ctx, v.cfg.Project, v.cfg.ClientOptions)
 		if err != nil {
-			return false, nil, cleanup
+			res.clientErr = err
+			return res, cleanup
 		}
 		client = c
 		v.client = c
@@ -718,12 +727,18 @@ func (v *validator) resolveDatasetAndTablesForAutoCreate(ctx context.Context) (d
 	}
 	v.datasetChecked = true
 	if _, err := client.Dataset(v.cfg.Dataset).Metadata(ctx); err != nil {
-		if describe(err).code == http.StatusNotFound {
+		code := describe(err).code
+		if code == http.StatusNotFound {
 			v.datasetNotFound = true
+			res.datasetNotFound = true
+			return res, cleanup
 		}
-		return v.datasetNotFound, nil, cleanup
+		if code != http.StatusForbidden {
+			res.datasetErr = err
+		}
+	} else {
+		v.datasetExists = true
 	}
-	v.datasetExists = true
 	for _, t := range v.tables {
 		md, err := client.Dataset(v.cfg.Dataset).Table(t.id).Metadata(ctx)
 		if err == nil && md != nil {
@@ -732,10 +747,10 @@ func (v *validator) resolveDatasetAndTablesForAutoCreate(ctx context.Context) (d
 			t.err = err
 		}
 		if cand, ok := classifyAutoCreateTable(t, md, err); ok {
-			tableCandidates = append(tableCandidates, cand)
+			res.tableCandidates = append(res.tableCandidates, cand)
 		}
 	}
-	return false, tableCandidates, cleanup
+	return res, cleanup
 }
 
 type crmProbeCacheEntry struct {
@@ -748,8 +763,38 @@ type crmProbeCacheEntry struct {
 }
 
 func (v *validator) checkAutoCreate(ctx context.Context) {
-	datasetNotFound, tableCandidates, closeBQ := v.resolveDatasetAndTablesForAutoCreate(ctx)
+	resolved, closeBQ := v.resolveDatasetAndTablesForAutoCreate(ctx)
 	defer closeBQ()
+	if resolved.clientErr != nil {
+		v.add(Check{
+			Category:    CategoryAutoCreate,
+			Name:        "auto-create metadata",
+			Resource:    v.cfg.Project + "." + v.cfg.Dataset,
+			Status:      StatusFail,
+			Detail:      "could not create BigQuery client for auto-create checks: " + resolved.clientErr.Error(),
+			Remediation: "Verify BigQuery credentials, universe domain, and -rest-endpoint configuration.",
+		})
+		return
+	}
+	if resolved.datasetErr != nil {
+		e := describe(resolved.datasetErr)
+		detail := "could not inspect dataset for auto-create permissions: " + e.message
+		remediation := ""
+		if e.code == http.StatusUnauthorized {
+			detail = "credentials were rejected: " + e.message
+			remediation = unauthenticatedRemediation
+		}
+		v.add(Check{
+			Category:    CategoryAutoCreate,
+			Name:        "dataset auto-create metadata",
+			Resource:    v.cfg.Project + "." + v.cfg.Dataset,
+			Status:      StatusFail,
+			Detail:      detail,
+			Remediation: remediation,
+		})
+	}
+	datasetNotFound := resolved.datasetNotFound
+	tableCandidates := resolved.tableCandidates
 
 	wantPerms := autoCreateWantPerms(v.cfg.AutoCreatePermissions, datasetNotFound, v.quarantineOnly, v.dedupViewsOnly)
 
