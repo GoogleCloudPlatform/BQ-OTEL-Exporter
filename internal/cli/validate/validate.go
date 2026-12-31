@@ -610,8 +610,30 @@ type validator struct {
 	datasetNotFound    bool
 	dedupViewsOnly     bool
 	quarantineOnly     bool
+	interrupted        bool
+	offloadSkipped     bool
+	offloadInterrupted bool
 	jobsCreateCheck    func(context.Context) bool
 	autoCreateCRMCache map[string]*crmProbeCacheEntry
+}
+
+// isCtxInterrupted reports whether err was caused by ctx ending rather than a
+// structured API error response or a local per-probe timeout.
+func isCtxInterrupted(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	switch status.Code(err) {
+	case codes.Canceled, codes.DeadlineExceeded:
+		return true
+	case codes.Unknown:
+		return describeProbeError(err).code == 0
+	default:
+		return false
+	}
 }
 
 func mustDestinationMetadata(s *storagepb.TableSchema, project, dataset, table string) *bq.TableMetadata {
@@ -737,6 +759,7 @@ func (c Config) needsRESTClient() bool {
 
 func (v *validator) run(ctx context.Context) {
 	if ctx.Err() != nil {
+		v.offloadSkipped = v.enabled(CategoryOffload)
 		return
 	}
 	if v.cfg.needsRESTClient() && v.checkDataset(ctx) {
@@ -744,9 +767,15 @@ func (v *validator) run(ctx context.Context) {
 		for _, t := range v.tables {
 			if ctx.Err() != nil {
 				tablesFetched = false
+				v.interrupted = true
 				break
 			}
 			t.md, t.err = v.client.Dataset(v.cfg.Dataset).Table(t.id).Metadata(ctx)
+			if isCtxInterrupted(ctx, t.err) {
+				tablesFetched = false
+				v.interrupted = true
+				break
+			}
 		}
 		if tablesFetched {
 			if v.enabled(CategorySchema) {
@@ -754,30 +783,62 @@ func (v *validator) run(ctx context.Context) {
 					v.checkTableSchema(t)
 				}
 			}
-			if ctx.Err() == nil && v.enabled(CategoryViews) {
-				v.checkViews(ctx)
+			if v.enabled(CategoryViews) {
+				if ctx.Err() != nil {
+					v.interrupted = true
+				} else {
+					v.checkViews(ctx)
+				}
 			}
-			if ctx.Err() == nil && v.enabled(CategoryIAM) {
-				for _, t := range v.tables {
-					if ctx.Err() != nil {
-						break
+			if v.enabled(CategoryIAM) {
+				if ctx.Err() != nil {
+					v.interrupted = true
+				} else {
+					for _, t := range v.tables {
+						if ctx.Err() != nil {
+							v.interrupted = true
+							break
+						}
+						v.checkTablePermissions(ctx, t)
+						if v.interrupted {
+							break
+						}
 					}
-					v.checkTablePermissions(ctx, t)
 				}
 			}
 		}
 	}
-	if ctx.Err() == nil && v.enabled(CategoryStorageWrite) {
-		v.checkStorageWrite(ctx)
+	if v.enabled(CategoryStorageWrite) {
+		if ctx.Err() != nil {
+			v.interrupted = true
+		} else {
+			v.checkStorageWrite(ctx)
+		}
 	}
-	if ctx.Err() == nil && v.enabled(CategoryOffload) {
-		v.checkOffload(ctx)
+	if v.enabled(CategoryAutoCreate) {
+		if ctx.Err() != nil {
+			v.interrupted = true
+		} else {
+			v.checkAutoCreate(ctx)
+		}
 	}
-	if ctx.Err() == nil && v.enabled(CategoryCMEK) {
-		v.checkCMEK(ctx)
+	if v.enabled(CategoryCMEK) {
+		if ctx.Err() != nil {
+			v.interrupted = true
+		} else {
+			v.checkCMEK(ctx)
+		}
 	}
-	if ctx.Err() == nil && v.enabled(CategoryAutoCreate) {
-		v.checkAutoCreate(ctx)
+	if v.enabled(CategoryOffload) {
+		if ctx.Err() != nil {
+			v.offloadSkipped = true
+		} else {
+			v.checkOffload(ctx)
+			if v.interrupted {
+				v.offloadSkipped = true
+				v.offloadInterrupted = true
+			}
+		}
 	}
 }
 
@@ -785,9 +846,17 @@ func (v *validator) run(ctx context.Context) {
 // view, and permission checks can go on. A missing dataset fails the report
 // whenever any REST check category (schema, views, or iam) runs.
 func (v *validator) checkDataset(ctx context.Context) bool {
-	v.datasetChecked = true
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return false
+	}
 	id := v.cfg.Project + "." + v.cfg.Dataset
 	md, err := v.client.Dataset(v.cfg.Dataset).Metadata(ctx)
+	if isCtxInterrupted(ctx, err) {
+		v.interrupted = true
+		return false
+	}
+	v.datasetChecked = true
 	e := describe(err)
 	switch {
 	case err == nil:
@@ -1091,7 +1160,17 @@ func (v *validator) checkViews(ctx context.Context) {
 	if v.jobsCreateCheck != nil {
 		checkJobs = v.jobsCreateCheck
 	}
-	jobsOK := len(applicable) > 0 && checkJobs(ctx)
+	jobsOK := false
+	if len(applicable) > 0 {
+		if ctx.Err() != nil {
+			v.interrupted = true
+			return
+		}
+		jobsOK = checkJobs(ctx)
+		if v.interrupted {
+			return
+		}
+	}
 	if len(applicable) > 0 && !jobsOK {
 		for _, target := range applicable {
 			cv := target.view
@@ -1104,12 +1183,26 @@ func (v *validator) checkViews(ctx context.Context) {
 			spansRequireFilter = requiresPartitionFilter(t.md)
 		}
 		for _, target := range applicable {
+			if ctx.Err() != nil {
+				v.interrupted = true
+				return
+			}
 			v.checkView(ctx, target, spansRequireFilter)
+			if v.interrupted {
+				return
+			}
 		}
 	}
 	if !v.dedupViewsOnly {
 		for _, tvf := range companionTVFs {
+			if ctx.Err() != nil {
+				v.interrupted = true
+				return
+			}
 			v.checkTVF(ctx, tvf, jobsOK)
+			if v.interrupted {
+				return
+			}
 		}
 	}
 }
@@ -1135,12 +1228,20 @@ func joinSignals(s []Signal) string {
 // checkJobsCreate dry-runs a trivial query, which needs only
 // bigquery.jobs.create, and reports whether the view dry runs can run.
 func (v *validator) checkJobsCreate(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return false
+	}
 	id := v.cfg.Project
 	_, err := v.dryRun(ctx, jobsCreateProbeSQL)
 	if err == nil {
 		v.add(Check{Category: CategoryIAM, Name: permJobsCreate, Resource: id, Status: StatusPass,
 			Detail: "dry-run query jobs are accepted"})
 		return true
+	}
+	if isCtxInterrupted(ctx, err) {
+		v.interrupted = true
+		return false
 	}
 	e := describe(err)
 	if e.code == http.StatusForbidden {
@@ -1164,6 +1265,10 @@ func (v *validator) checkView(ctx context.Context, target viewCheckTarget, spans
 	}
 	md, err := v.client.Dataset(v.cfg.Dataset).Table(cv.name).Metadata(ctx)
 	if err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return
+		}
 		e := describe(err)
 		switch {
 		case e.code == http.StatusNotFound && cv.unprunable && spansRequireFilter:
@@ -1184,9 +1289,17 @@ func (v *validator) checkView(ctx context.Context, target viewCheckTarget, spans
 		return
 	}
 
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return
+	}
 	bytes, err := v.dryRun(ctx, dryRunSQL(v.cfg.Project, v.cfg.Dataset, cv))
 	if err == nil {
 		add(StatusPass, fmt.Sprintf("dry run with a filter on %s compiles (estimated %d bytes)", cv.filterColumn, bytes), "")
+		return
+	}
+	if isCtxInterrupted(ctx, err) {
+		v.interrupted = true
 		return
 	}
 	e := describe(err)
@@ -1215,6 +1328,10 @@ func (v *validator) checkTVF(ctx context.Context, tvf companionTVF, jobsOK bool)
 	metadataForbidden := false
 	_, err := v.client.Dataset(v.cfg.Dataset).Routine(tvf.name).Metadata(ctx)
 	if err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return
+		}
 		e := describe(err)
 		switch e.code {
 		case http.StatusNotFound:
@@ -1237,9 +1354,17 @@ func (v *validator) checkTVF(ctx context.Context, tvf companionTVF, jobsOK bool)
 		add(StatusSkip, "not checked: dry runs need "+permJobsCreate+" (see the iam checks)", "")
 		return
 	}
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return
+	}
 	bytes, err := v.dryRun(ctx, dryRunTVFSQL(v.cfg.Project, v.cfg.Dataset, tvf))
 	if err == nil {
 		add(StatusPass, fmt.Sprintf("dry run compiles (estimated %d bytes)", bytes), "")
+		return
+	}
+	if isCtxInterrupted(ctx, err) {
+		v.interrupted = true
 		return
 	}
 	e := describe(err)
@@ -1304,6 +1429,10 @@ func (v *validator) checkTablePermissions(ctx context.Context, t *tableSpec) {
 	want := []string{permTablesGet, permTablesUpdateData}
 	granted, err := v.client.Dataset(v.cfg.Dataset).Table(t.id).IAM().TestPermissions(ctx, want)
 	if err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return
+		}
 		e := describe(err)
 		if e.code == http.StatusNotFound {
 			v.add(Check{Category: CategoryIAM, Name: name, Resource: id, Status: StatusFail,
@@ -1377,6 +1506,10 @@ func (v *validator) checkStorageWrite(ctx context.Context) {
 	defer cancel()
 	client, err := managedwriter.NewClient(probeCtx, v.cfg.Project, allOpts...)
 	if err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return
+		}
 		add(StatusFail, "could not create the Storage Write API client: "+err.Error(), unreachableRemediation(v.cfg.Project))
 		return
 	}
@@ -1385,6 +1518,10 @@ func (v *validator) checkStorageWrite(ctx context.Context) {
 		Name: streamName,
 		View: storagepb.WriteStreamView_BASIC,
 	})
+	if isCtxInterrupted(ctx, err) {
+		v.interrupted = true
+		return
+	}
 	switch code := status.Code(err); {
 	case err == nil:
 		add(StatusPass, fmt.Sprintf("GetWriteStream answered for %s (type %s, location %s)",
@@ -1402,7 +1539,11 @@ func (v *validator) checkStorageWrite(ctx context.Context) {
 }
 
 func (v *validator) report(ctxErr error) *Report {
-	return buildReport(v.cfg, nil, v.checks, ctxErr, "", nil, false)
+	interruptedTarget := ""
+	if v.interrupted && !v.offloadInterrupted {
+		interruptedTarget = v.cfg.Project + "." + v.cfg.Dataset
+	}
+	return buildReport(v.cfg, nil, v.checks, ctxErr, interruptedTarget, nil, v.offloadSkipped)
 }
 
 func buildReport(
@@ -1432,7 +1573,8 @@ func buildReport(
 			detailParts = append(detailParts, "unchecked destinations: "+strings.Join(uncheckedTargets, ", "))
 		}
 		if offloadSkipped {
-			if len(uncheckedTargets) == 0 && interruptedTarget == "" {
+			if len(uncheckedTargets) == 0 && interruptedTarget == "" &&
+				(len(allChecks) > 0 || (len(cfg.Checks) == 1 && cfg.Checks[0] == CategoryOffload)) {
 				cat = CategoryOffload
 				if cfg.OffloadBucket != "" {
 					resource = cfg.OffloadBucket

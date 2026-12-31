@@ -362,6 +362,10 @@ func describeProbeError(err error) apiError {
 }
 
 func (v *validator) checkOffload(ctx context.Context) {
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return
+	}
 	bucket := v.cfg.OffloadBucket
 	res := "gs://" + bucket
 	add := func(status Status, detail, remediation string) {
@@ -376,6 +380,10 @@ func (v *validator) checkOffload(ctx context.Context) {
 	}
 	hc, baseURL, cleanup, err := newProbeHTTPClient(ctx, []string{StorageScope}, v.cfg.StorageClientOptions, "storage", "/storage/v1")
 	if err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return
+		}
 		add(StatusFail, "could not create Cloud Storage HTTP client: "+err.Error(),
 			"Verify Cloud Storage credentials, universe domain, and -storage-endpoint configuration.")
 		return
@@ -389,6 +397,10 @@ func (v *validator) checkOffload(ctx context.Context) {
 	reqURL := fmt.Sprintf("%s/storage/v1/b/%s/iam/testPermissions?%s", baseURL, url.PathEscape(bucket), q.Encode())
 	granted, err := doIAMTestPermissions(ctx, hc, http.MethodGet, reqURL, defaultOffloadPermissions)
 	if err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return
+		}
 		e := describeProbeError(err)
 		switch e.code {
 		case http.StatusNotFound:
@@ -500,6 +512,10 @@ func (v *validator) fetchBigQueryServiceAccount(ctx context.Context) (string, er
 }
 
 func (v *validator) checkCMEK(ctx context.Context) {
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return
+	}
 	addKey := func(key string, status Status, detail, remediation string) {
 		v.add(Check{
 			Category:    CategoryCMEK,
@@ -513,6 +529,10 @@ func (v *validator) checkCMEK(ctx context.Context) {
 
 	bqServiceAccount, err := v.fetchBigQueryServiceAccount(ctx)
 	if err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return
+		}
 		e := describeProbeError(err)
 		for _, key := range v.cfg.KMSKeys {
 			switch e.code {
@@ -533,8 +553,16 @@ func (v *validator) checkCMEK(ctx context.Context) {
 		return
 	}
 
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return
+	}
 	hc, baseURL, cleanup, err := newProbeHTTPClient(ctx, []string{CloudKMSScope}, v.cfg.KMSClientOptions, "cloudkms", "/v1")
 	if err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return
+		}
 		for _, key := range v.cfg.KMSKeys {
 			addKey(key, StatusFail, "could not create Cloud KMS HTTP client: "+err.Error(),
 				"Verify Cloud KMS credentials, universe domain, and network configuration.")
@@ -545,6 +573,10 @@ func (v *validator) checkCMEK(ctx context.Context) {
 
 	member := "serviceAccount:" + bqServiceAccount
 	for _, key := range v.cfg.KMSKeys {
+		if ctx.Err() != nil {
+			v.interrupted = true
+			return
+		}
 		escapedKey, err := escapeKMSKeyPath(key)
 		if err != nil {
 			addKey(key, StatusFail, err.Error(),
@@ -554,6 +586,10 @@ func (v *validator) checkCMEK(ctx context.Context) {
 		reqURL := fmt.Sprintf("%s/v1/%s:getIamPolicy?options.requestedPolicyVersion=3", baseURL, escapedKey)
 		var policy iamPolicyResponse
 		if err := doBoundedJSONRequest(ctx, hc, http.MethodGet, reqURL, nil, &policy); err != nil {
+			if isCtxInterrupted(ctx, err) {
+				v.interrupted = true
+				return
+			}
 			e := describeProbeError(err)
 			switch e.code {
 			case http.StatusNotFound:
@@ -711,10 +747,18 @@ func (v *validator) resolveDatasetAndTablesForAutoCreate(ctx context.Context) (r
 		res.datasetNotFound = true
 		return res, cleanup
 	}
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return res, cleanup
+	}
 	client := v.client
 	if client == nil {
 		c, closeFn, err := newValidatorBQClient(ctx, v.cfg.Project, v.cfg.ClientOptions)
 		if err != nil {
+			if isCtxInterrupted(ctx, err) {
+				v.interrupted = true
+				return res, cleanup
+			}
 			res.clientErr = err
 			return res, cleanup
 		}
@@ -725,8 +769,16 @@ func (v *validator) resolveDatasetAndTablesForAutoCreate(ctx context.Context) (r
 			closeFn()
 		}
 	}
-	v.datasetChecked = true
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return res, cleanup
+	}
 	if _, err := client.Dataset(v.cfg.Dataset).Metadata(ctx); err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return res, cleanup
+		}
+		v.datasetChecked = true
 		code := describe(err).code
 		if code == http.StatusNotFound {
 			v.datasetNotFound = true
@@ -737,10 +789,19 @@ func (v *validator) resolveDatasetAndTablesForAutoCreate(ctx context.Context) (r
 			res.datasetErr = err
 		}
 	} else {
+		v.datasetChecked = true
 		v.datasetExists = true
 	}
 	for _, t := range v.tables {
+		if ctx.Err() != nil {
+			v.interrupted = true
+			return res, cleanup
+		}
 		md, err := client.Dataset(v.cfg.Dataset).Table(t.id).Metadata(ctx)
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return res, cleanup
+		}
 		if err == nil && md != nil {
 			t.md = md
 		} else if err != nil {
@@ -765,6 +826,9 @@ type crmProbeCacheEntry struct {
 func (v *validator) checkAutoCreate(ctx context.Context) {
 	resolved, closeBQ := v.resolveDatasetAndTablesForAutoCreate(ctx)
 	defer closeBQ()
+	if v.interrupted {
+		return
+	}
 	if resolved.clientErr != nil {
 		v.add(Check{
 			Category:    CategoryAutoCreate,
@@ -859,6 +923,10 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 			}
 		}
 		if !crmRan {
+			if ctx.Err() != nil {
+				v.interrupted = true
+				return
+			}
 			crmRan = true
 			reqPerms := targetCRMWant
 			if cacheEntry != nil && len(cacheEntry.projectWant) > 0 {
@@ -866,11 +934,19 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 			}
 			hc, baseURL, cleanup, err := newProbeHTTPClient(ctx, []string{CloudPlatformReadOnlyScope}, v.cfg.ResourceManagerClientOptions, "cloudresourcemanager", "/v1")
 			if err != nil {
+				if isCtxInterrupted(ctx, err) {
+					v.interrupted = true
+					return
+				}
 				crmErr = err
 			} else {
 				defer cleanup()
 				reqURL := fmt.Sprintf("%s/v1/projects/%s:testIamPermissions", baseURL, url.PathEscape(v.cfg.Project))
 				crmGranted, crmErr = doIAMTestPermissions(ctx, hc, http.MethodPost, reqURL, reqPerms)
+				if isCtxInterrupted(ctx, crmErr) {
+					v.interrupted = true
+					return
+				}
 			}
 			if cacheEntry != nil {
 				cacheEntry.ran = true
@@ -972,8 +1048,16 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 			if v.client == nil {
 				continue
 			}
+			if ctx.Err() != nil {
+				v.interrupted = true
+				return
+			}
 			granted, err := v.client.Dataset(v.cfg.Dataset).Table(cand.spec.id).IAM().TestPermissions(ctx, perms)
 			if err != nil {
+				if isCtxInterrupted(ctx, err) {
+					v.interrupted = true
+					return
+				}
 				e := describe(err)
 				if e.code == http.StatusNotFound {
 					continue

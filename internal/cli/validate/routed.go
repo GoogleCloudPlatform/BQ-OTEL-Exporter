@@ -412,8 +412,10 @@ func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 					return projectJobsOK[project]
 				}
 				ok := v.checkJobsCreate(callCtx)
-				projectJobsChecked[project] = true
-				projectJobsOK[project] = ok
+				if !v.interrupted && callCtx.Err() == nil {
+					projectJobsChecked[project] = true
+					projectJobsOK[project] = ok
+				}
 				return ok
 			}
 
@@ -428,6 +430,11 @@ func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 						break
 					}
 					t.md, t.err = v.client.Dataset(v.cfg.Dataset).Table(t.id).Metadata(ctx)
+					if isCtxInterrupted(ctx, t.err) {
+						tablesFetched = false
+						targetIncomplete = true
+						break
+					}
 				}
 				if tablesFetched {
 					if v.enabled(CategorySchema) {
@@ -449,6 +456,10 @@ func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 								break
 							}
 							v.checkTablePermissions(ctx, t)
+							if v.interrupted {
+								targetIncomplete = true
+								break
+							}
 						}
 					}
 				}
@@ -470,15 +481,17 @@ func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 			if v.enabled(CategoryCMEK) && !cmekProjectsDone[project] {
 				if ctx.Err() != nil {
 					targetIncomplete = true
+				} else if keys := projectKMSKeys[project]; len(keys) > 0 {
+					v.cfg.KMSKeys = keys
+					v.checkCMEK(ctx)
+					if !v.interrupted {
+						cmekProjectsDone[project] = true
+					}
 				} else {
 					cmekProjectsDone[project] = true
-					if keys := projectKMSKeys[project]; len(keys) > 0 {
-						v.cfg.KMSKeys = keys
-						v.checkCMEK(ctx)
-					}
 				}
 			}
-			if targetIncomplete {
+			if targetIncomplete || v.interrupted {
 				interruptedTarget = target.project + "." + target.dataset
 				for _, rem := range targets[i+1:] {
 					uncheckedTargets = append(uncheckedTargets, rem.project+"."+rem.dataset)
@@ -494,6 +507,9 @@ func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 		} else {
 			v := &validator{cfg: cfg, checks: allChecks}
 			v.checkOffload(ctx)
+			if v.interrupted {
+				offloadSkipped = true
+			}
 		}
 	}
 

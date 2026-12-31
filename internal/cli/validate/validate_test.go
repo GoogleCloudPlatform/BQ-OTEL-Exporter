@@ -1364,8 +1364,385 @@ func TestRunReturnsPartialReportWhenContextEnds(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run() error = %v, want context.Canceled", err)
 	}
-	if r == nil || r.Conforms || len(r.Checks) == 0 {
-		t.Fatalf("Run() report = %+v, want the failed checks made so far", r)
+	reqs, _ := f.recorded()
+	if len(reqs) != 0 {
+		t.Errorf("recorded %d REST requests on pre-canceled context, want 0: %v", len(reqs), reqs)
+	}
+	if r == nil || r.Conforms || !r.Incomplete || len(r.Checks) != 1 || r.Checks[0].Name != "validation incomplete" {
+		t.Fatalf("Run() report = %+v, want incomplete report with single validation incomplete check", r)
+	}
+}
+
+func TestReportJSONOmitsIncompleteWhenComplete(t *testing.T) {
+	f := newFake(t)
+	r := f.run(f.config())
+	if !r.Conforms || r.Incomplete {
+		t.Fatalf("expected conformant complete report, got conforms=%v incomplete=%v", r.Conforms, r.Incomplete)
+	}
+	var raw bytes.Buffer
+	if err := r.WriteJSON(&raw); err != nil {
+		t.Fatalf("WriteJSON: %v", err)
+	}
+	if strings.Contains(raw.String(), `"incomplete"`) {
+		t.Fatalf("passing JSON report must omit incomplete key:\n%s", raw.String())
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw.Bytes(), &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if _, exists := decoded["incomplete"]; exists {
+		t.Fatalf("decoded JSON unexpectedly contains incomplete key: %v", decoded["incomplete"])
+	}
+}
+
+func TestRunSingleDestinationMidTableMetadataCanceled(t *testing.T) {
+	t.Run("mid_table_stops_remaining_and_skips_schema", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var tableMetaCalls int
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case datasetPath:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"datasetReference": map[string]any{"projectId": testProject, "datasetId": testDataset},
+					"location":         "US",
+				})
+			case tablesPath + DefaultTracesTable:
+				tableMetaCalls++
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"tableReference": map[string]any{"projectId": testProject, "datasetId": testDataset, "tableId": DefaultTracesTable},
+					"type":           "TABLE",
+				})
+			default:
+				tableMetaCalls++
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		bqClient := &http.Client{
+			Transport: &cancelAfterCloseTransport{
+				base:   bqSrv.Client().Transport,
+				should: func(r *http.Request) bool { return r.URL.Path == tablesPath+DefaultTracesTable },
+				cancel: cancel,
+			},
+		}
+
+		r, err := Run(ctx, Config{
+			Project:        testProject,
+			Dataset:        testDataset,
+			Signals:        []Signal{SignalTraces, SignalLogs},
+			SkipQuarantine: true,
+			Checks:         []Category{CategorySchema},
+			ClientOptions:  []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithHTTPClient(bqClient), option.WithoutAuthentication()},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if tableMetaCalls != 1 {
+			t.Errorf("tableMetaCalls = %d, want 1", tableMetaCalls)
+		}
+		if r == nil || r.Conforms || !r.Incomplete || r.Summary.Fail != 1 {
+			t.Fatalf("report = (conforms=%v incomplete=%v fail=%d), want (false, true, 1); checks=%+v",
+				r.Conforms, r.Incomplete, r.Summary.Fail, r.Checks)
+		}
+		for _, c := range r.Checks {
+			if strings.Contains(c.Detail, "could not read table metadata") {
+				t.Errorf("unexpected spurious table metadata failure: %+v", c)
+			}
+		}
+	})
+
+	t.Run("final_table_aborted_no_spurious_fail", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == datasetPath {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"datasetReference": map[string]any{"projectId": testProject, "datasetId": testDataset},
+					"location":         "US",
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		bqClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == tablesPath+DefaultTracesTable {
+					cancel()
+					return nil, context.Canceled
+				}
+				return bqSrv.Client().Transport.RoundTrip(r)
+			}),
+		}
+
+		r, err := Run(ctx, Config{
+			Project:        testProject,
+			Dataset:        testDataset,
+			Signals:        []Signal{SignalTraces},
+			SkipQuarantine: true,
+			Checks:         []Category{CategorySchema},
+			ClientOptions:  []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithHTTPClient(bqClient), option.WithoutAuthentication()},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if r == nil || r.Conforms || !r.Incomplete || r.Summary.Fail != 1 {
+			t.Fatalf("report = (conforms=%v incomplete=%v fail=%d), want (false, true, 1); checks=%+v",
+				r.Conforms, r.Incomplete, r.Summary.Fail, r.Checks)
+		}
+		for _, c := range r.Checks {
+			if c.Status == StatusFail && c.Name != "validation incomplete" {
+				t.Errorf("unexpected spurious fail check: %+v", c)
+			}
+		}
+	})
+}
+
+func TestRunSingleDestinationOffloadSkippedParity(t *testing.T) {
+	t.Run("canceled_after_cmek_before_offload", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var gcsCalls int
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/serviceAccount") {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"email": testBQServiceAcct})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		kmsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"bindings": []map[string]any{{
+					"role":    roleKMSEncrypterDecrypter,
+					"members": []string{testBQServiceMember},
+				}},
+			})
+		}))
+		t.Cleanup(kmsSrv.Close)
+
+		gcsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			gcsCalls++
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"permissions": defaultOffloadPermissions})
+		}))
+		t.Cleanup(gcsSrv.Close)
+
+		kmsClient := &http.Client{
+			Transport: &cancelAfterCloseTransport{
+				base:   kmsSrv.Client().Transport,
+				should: func(*http.Request) bool { return true },
+				cancel: cancel,
+			},
+		}
+
+		r, err := Run(ctx, Config{
+			Project:              testProject,
+			Dataset:              testDataset,
+			Signals:              []Signal{SignalLogs},
+			SkipQuarantine:       true,
+			Checks:               []Category{CategoryCMEK, CategoryOffload},
+			KMSKeys:              []string{testKMSKey1},
+			OffloadBucket:        "my-offload-bucket",
+			ClientOptions:        []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+			KMSClientOptions:     []option.ClientOption{option.WithEndpoint(kmsSrv.URL), option.WithHTTPClient(kmsClient), option.WithoutAuthentication()},
+			StorageClientOptions: []option.ClientOption{option.WithEndpoint(gcsSrv.URL), option.WithoutAuthentication()},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if gcsCalls != 0 {
+			t.Errorf("gcsCalls = %d, want 0", gcsCalls)
+		}
+		if r == nil || r.Conforms || !r.Incomplete || r.Summary.Fail != 1 {
+			t.Fatalf("report = (conforms=%v incomplete=%v fail=%d), want (false, true, 1); checks=%+v",
+				r.Conforms, r.Incomplete, r.Summary.Fail, r.Checks)
+		}
+		var found bool
+		for _, c := range r.Checks {
+			if c.Category == CategoryOffload && c.Name == "validation incomplete" &&
+				c.Status == StatusFail && c.Resource == "my-offload-bucket" &&
+				strings.Contains(c.Detail, "offload check skipped") {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("missing offload-attributed validation incomplete check: %+v", r.Checks)
+		}
+	})
+
+	t.Run("pre_canceled_offload_only", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		var gcsCalls int
+		gcsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			gcsCalls++
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(gcsSrv.Close)
+
+		r, err := Run(ctx, Config{
+			Project:              testProject,
+			Dataset:              testDataset,
+			Checks:               []Category{CategoryOffload},
+			OffloadBucket:        "my-offload-bucket",
+			StorageClientOptions: []option.ClientOption{option.WithEndpoint(gcsSrv.URL), option.WithoutAuthentication()},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if gcsCalls != 0 {
+			t.Errorf("gcsCalls = %d, want 0", gcsCalls)
+		}
+		if r == nil || r.Conforms || !r.Incomplete || r.Summary.Fail != 1 || len(r.Checks) != 1 {
+			t.Fatalf("report = %+v, want single incomplete offload failure", r)
+		}
+		chk := r.Checks[0]
+		if chk.Category != CategoryOffload || chk.Resource != "my-offload-bucket" || !strings.Contains(chk.Detail, "offload check skipped") {
+			t.Errorf("check = %+v, want CategoryOffload on my-offload-bucket with offload check skipped", chk)
+		}
+	})
+}
+
+func TestRunViewsCanceledShortCircuits(t *testing.T) {
+	t.Run("canceled_during_jobs_create_probe", func(t *testing.T) {
+		f := newFake(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var viewOrRoutineCalls int
+		hc := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == jobsPath {
+					cancel()
+					return nil, context.Canceled
+				}
+				if strings.HasPrefix(r.URL.Path, tablesPath) {
+					tbl := strings.TrimPrefix(r.URL.Path, tablesPath)
+					if tbl != DefaultTracesTable && tbl != DefaultLogsTable && tbl != DefaultMetricsTable && tbl != DefaultQuarantineTable {
+						viewOrRoutineCalls++
+					}
+				}
+				if strings.HasPrefix(r.URL.Path, routinesPath) {
+					viewOrRoutineCalls++
+				}
+				return f.srv.Client().Transport.RoundTrip(r)
+			}),
+		}
+
+		cfg := f.config()
+		cfg.Checks = []Category{CategoryViews}
+		cfg.ClientOptions = []option.ClientOption{
+			option.WithEndpoint(f.srv.URL + "/bigquery/v2/"),
+			option.WithHTTPClient(hc),
+			option.WithoutAuthentication(),
+		}
+		r, err := Run(ctx, cfg)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if viewOrRoutineCalls != 0 {
+			t.Errorf("viewOrRoutineCalls = %d, want 0 after jobs.create cancel", viewOrRoutineCalls)
+		}
+		if r == nil || r.Conforms || !r.Incomplete || r.Summary.Fail != 1 || r.Summary.Skip != 0 {
+			t.Fatalf("report = (conforms=%v incomplete=%v fail=%d skip=%d), want (false, true, 1, 0); checks=%+v",
+				r.Conforms, r.Incomplete, r.Summary.Fail, r.Summary.Skip, r.Checks)
+		}
+		for _, c := range r.Checks {
+			if c.Status == StatusFail && c.Name != "validation incomplete" {
+				t.Errorf("unexpected spurious fail check: %+v", c)
+			}
+		}
+	})
+
+	t.Run("canceled_mid_views_loop", func(t *testing.T) {
+		f := newFake(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var (
+			viewGetCalls int
+			jobCalls     int
+		)
+		hc := &http.Client{
+			Transport: &cancelAfterCloseTransport{
+				base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if strings.HasPrefix(r.URL.Path, tablesPath) {
+						tbl := strings.TrimPrefix(r.URL.Path, tablesPath)
+						if tbl != DefaultTracesTable && tbl != DefaultLogsTable && tbl != DefaultMetricsTable && tbl != DefaultQuarantineTable {
+							viewGetCalls++
+						}
+					}
+					if r.URL.Path == jobsPath {
+						jobCalls++
+					}
+					return f.srv.Client().Transport.RoundTrip(r)
+				}),
+				should: func(r *http.Request) bool {
+					// jobCalls==1 is jobs.create probe; jobCalls==2 is the first view dry-run.
+					return r.URL.Path == jobsPath && jobCalls == 2
+				},
+				cancel: cancel,
+			},
+		}
+
+		cfg := f.config()
+		cfg.Checks = []Category{CategoryViews}
+		cfg.ClientOptions = []option.ClientOption{
+			option.WithEndpoint(f.srv.URL + "/bigquery/v2/"),
+			option.WithHTTPClient(hc),
+			option.WithoutAuthentication(),
+		}
+		r, err := Run(ctx, cfg)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if viewGetCalls != 1 {
+			t.Errorf("viewGetCalls = %d, want 1 (must stop probing remaining views after cancel)", viewGetCalls)
+		}
+		if r == nil || r.Conforms || !r.Incomplete || r.Summary.Fail != 1 {
+			t.Fatalf("report = (conforms=%v incomplete=%v fail=%d), want (false, true, 1); checks=%+v",
+				r.Conforms, r.Incomplete, r.Summary.Fail, r.Checks)
+		}
+	})
+}
+
+func TestRunDeadlineExceededAndTextOutput(t *testing.T) {
+	f := newFake(t)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	r, err := Run(ctx, f.config())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Run() error = %v, want context.DeadlineExceeded", err)
+	}
+	if r == nil || r.Conforms || !r.Incomplete || r.Summary.Fail != 1 {
+		t.Fatalf("report = %+v, want incomplete report with 1 failure", r)
+	}
+	if !strings.Contains(r.Checks[0].Detail, "context deadline exceeded") {
+		t.Errorf("detail = %q, want context deadline exceeded", r.Checks[0].Detail)
+	}
+	var text bytes.Buffer
+	if err := r.WriteText(&text); err != nil {
+		t.Fatalf("WriteText: %v", err)
+	}
+	out := text.String()
+	for _, want := range []string{"NOT CONFORMANT", "FAIL", "validation incomplete", "context deadline exceeded"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("WriteText output missing %q:\n%s", want, out)
+		}
 	}
 }
 
