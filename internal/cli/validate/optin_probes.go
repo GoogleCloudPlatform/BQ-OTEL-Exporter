@@ -693,6 +693,10 @@ func autoCreateWantPerms(cfgPerms []string, datasetNotFound, quarantineOnly, ded
 	return want
 }
 
+func hasAutoCreateWork(cfgPerms []string, quarantineOnly, dedupViewsOnly bool) bool {
+	return len(autoCreateWantPerms(cfgPerms, true, quarantineOnly, dedupViewsOnly)) > 0
+}
+
 type autoCreateTableCandidate struct {
 	spec      *tableSpec
 	metaErr   error
@@ -824,6 +828,9 @@ type crmProbeCacheEntry struct {
 }
 
 func (v *validator) checkAutoCreate(ctx context.Context) {
+	if !hasAutoCreateWork(v.cfg.AutoCreatePermissions, v.quarantineOnly, v.dedupViewsOnly) {
+		return
+	}
 	resolved, closeBQ := v.resolveDatasetAndTablesForAutoCreate(ctx)
 	defer closeBQ()
 	if resolved.clientErr != nil && !isCtxInterrupted(ctx, resolved.clientErr) {
@@ -1055,6 +1062,15 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 		}
 	}
 
+	// 3. Dataset-scoped creation permissions (bigquery.tables.create, bigquery.routines.*).
+	// Deferred once CRM completes so a completed CRM result (such as a 503) is
+	// still emitted if a subsequent table IAM probe is interrupted, while
+	// preserving project -> table -> dataset check ordering on normal exits.
+	if len(datasetCreatePerms) > 0 {
+		defer v.reportDatasetScopedAutoCreate("dataset auto-create permissions", datasetCreatePerms, crmRan, crmGranted, crmErr,
+			"via projects.testIamPermissions")
+	}
+
 	// 2. Table-scoped permissions (bigquery.tables.update, bigquery.tables.createIndex).
 	if len(tablePerms) > 0 {
 		emittedPrimaryTableCheck := false
@@ -1125,12 +1141,6 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 			v.reportDatasetScopedAutoCreate("table auto-create permissions", tablePerms, crmRan, crmGranted, crmErr,
 				ctxPhrase)
 		}
-	}
-
-	// 3. Dataset-scoped creation permissions (bigquery.tables.create, bigquery.routines.*).
-	if len(datasetCreatePerms) > 0 {
-		v.reportDatasetScopedAutoCreate("dataset auto-create permissions", datasetCreatePerms, crmRan, crmGranted, crmErr,
-			"via projects.testIamPermissions")
 	}
 }
 

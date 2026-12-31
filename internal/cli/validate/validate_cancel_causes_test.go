@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -189,6 +190,53 @@ func TestRunPreservesUnderlyingErrorOnDeadlineExceeded(t *testing.T) {
 		}
 	})
 
+	t.Run("retryable_transport_connection_refused_surfaced", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+
+		// Return an OS-independent "connection refused" transport error so
+		// BigQuery's retry predicate retries until the deadline expires on
+		// Linux, macOS, and Windows alike (Windows WSAECONNREFUSED uses
+		// "actively refused" and is not retried by the client library).
+		transportClient := &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, &net.OpError{
+					Op:  "dial",
+					Net: "tcp",
+					Err: errors.New("connection refused"),
+				}
+			}),
+		}
+
+		r, err := Run(ctx, Config{
+			Project:        testProject,
+			Dataset:        testDataset,
+			Signals:        []Signal{SignalTraces},
+			SkipQuarantine: true,
+			Checks:         []Category{CategorySchema},
+			ClientOptions: []option.ClientOption{
+				option.WithHTTPClient(transportClient),
+				option.WithoutAuthentication(),
+			},
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Run() error = %v, want context.DeadlineExceeded", err)
+		}
+		if r == nil || !r.Incomplete {
+			t.Fatalf("report = %+v, want non-nil incomplete report", r)
+		}
+		var foundConnErr bool
+		for _, c := range r.Checks {
+			if c.Name == "dataset" && c.Status == StatusFail &&
+				strings.Contains(strings.ToLower(c.Detail), "connection refused") {
+				foundConnErr = true
+			}
+		}
+		if !foundConnErr {
+			t.Fatalf("expected dataset failure preserving connection refused cause, got checks: %+v", r.Checks)
+		}
+	})
+
 	t.Run("unreachable_endpoint_connection_refused_surfaced", func(t *testing.T) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -211,21 +259,34 @@ func TestRunPreservesUnderlyingErrorOnDeadlineExceeded(t *testing.T) {
 				option.WithoutAuthentication(),
 			},
 		})
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Run() error = %v, want context.DeadlineExceeded", err)
+		if r == nil || r.Conforms {
+			t.Fatalf("report = %+v, want non-nil non-conformant report", r)
 		}
-		if r == nil || !r.Incomplete {
-			t.Fatalf("report = %+v, want non-nil incomplete report", r)
+		if runtime.GOOS == "windows" {
+			// Windows reports WSAECONNREFUSED ("actively refused"), which the
+			// BigQuery retryer does not match as retryable, so Run may return
+			// immediately with err == nil or after retry exhaustion.
+			if err != nil && (!errors.Is(err, context.DeadlineExceeded) || !r.Incomplete) {
+				t.Fatalf("Run() on windows = (err=%v, incomplete=%v), want nil or (context.DeadlineExceeded, true)", err, r.Incomplete)
+			}
+		} else {
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Run() error = %v, want context.DeadlineExceeded", err)
+			}
+			if !r.Incomplete {
+				t.Fatalf("report = %+v, want incomplete report", r)
+			}
 		}
 		var foundConnErr bool
 		for _, c := range r.Checks {
+			lower := strings.ToLower(c.Detail)
 			if c.Name == "dataset" && c.Status == StatusFail &&
-				strings.Contains(strings.ToLower(c.Detail), "connection refused") {
+				(strings.Contains(lower, "connection refused") || strings.Contains(lower, "actively refused")) {
 				foundConnErr = true
 			}
 		}
 		if !foundConnErr {
-			t.Fatalf("expected dataset exists failure preserving connection refused cause, got checks: %+v", r.Checks)
+			t.Fatalf("expected dataset failure preserving connection refused cause, got checks: %+v", r.Checks)
 		}
 	})
 
@@ -1606,6 +1667,75 @@ func TestRunAutoCreatePreservesTableMetaErrOnInterrupt(t *testing.T) {
 		}
 		assertMetaErrPreserved(t, r, DefaultLogsTable)
 	})
+
+	t.Run("table1_401_not_duplicated_when_table2_iam_cancels", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case datasetPath:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"datasetReference": map[string]any{"projectId": testProject, "datasetId": testDataset},
+					"location":         "US",
+				})
+			case tablesPath + DefaultTracesTable:
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": 401, "message": "invalid token"},
+				})
+			case tablesPath + DefaultLogsTable:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"tableReference": map[string]any{"projectId": testProject, "datasetId": testDataset, "tableId": DefaultLogsTable},
+					"type":           "TABLE",
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		crmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"permissions": []string{"bigquery.datasets.create", "bigquery.tables.create", "bigquery.jobs.create"},
+			})
+		}))
+		t.Cleanup(crmSrv.Close)
+
+		bqClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if strings.Contains(r.URL.Path, DefaultLogsTable) && strings.Contains(r.URL.Path, "testIamPermissions") {
+					cancel()
+					return nil, context.Canceled
+				}
+				return bqSrv.Client().Transport.RoundTrip(r)
+			}),
+		}
+
+		r, err := Run(ctx, Config{
+			Project:        testProject,
+			Dataset:        testDataset,
+			Signals:        []Signal{SignalTraces, SignalLogs},
+			SkipQuarantine: true,
+			AutoCreate:     true,
+			Checks:         []Category{CategoryAutoCreate},
+			ClientOptions: []option.ClientOption{
+				option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"),
+				option.WithHTTPClient(bqClient),
+				option.WithoutAuthentication(),
+			},
+			ResourceManagerClientOptions: []option.ClientOption{
+				option.WithEndpoint(crmSrv.URL),
+				option.WithoutAuthentication(),
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		assertMetaErrPreserved(t, r, DefaultTracesTable)
+	})
 }
 
 func TestRunIncompleteAttributionOnExpiredNonContextFailure(t *testing.T) {
@@ -1663,6 +1793,92 @@ func TestRunIncompleteAttributionOnExpiredNonContextFailure(t *testing.T) {
 		}
 		if incompleteChk.Category != CategorySchema || incompleteChk.Resource != "tenant-a.ds_a" {
 			t.Errorf("incomplete check = %+v, want CategorySchema on tenant-a.ds_a (never excluded host-proj.quarantine_ds)", *incompleteChk)
+		}
+	})
+
+	t.Run("routed_two_dests_skip_quarantine_503_on_second_attributes_last_target", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/bigquery/v2/projects/tenant-a/datasets/ds_a":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"datasetReference": map[string]any{"projectId": "tenant-a", "datasetId": "ds_a"},
+					"location":         "US",
+				})
+			case "/bigquery/v2/projects/tenant-a/datasets/ds_a/tables/" + DefaultTracesTable:
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+			case "/bigquery/v2/projects/tenant-b/datasets/ds_b":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"datasetReference": map[string]any{"projectId": "tenant-b", "datasetId": "ds_b"},
+					"location":         "US",
+				})
+			default:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": 503, "message": "backend unavailable"},
+				})
+			}
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		r, err := Run(ctx, Config{
+			Project:        "host-proj",
+			Dataset:        "quarantine_ds",
+			SkipQuarantine: true,
+			Signals:        []Signal{SignalTraces},
+			Checks:         []Category{CategorySchema},
+			ClientOptions:  []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+				{Alias: "b", Project: "tenant-b", Dataset: "ds_b"},
+			},
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Run() error = %v, want context.DeadlineExceeded", err)
+		}
+		var incompleteChk *Check
+		for i := range r.Checks {
+			if r.Checks[i].Name == "validation incomplete" {
+				incompleteChk = &r.Checks[i]
+				break
+			}
+		}
+		if incompleteChk == nil {
+			t.Fatalf("expected validation incomplete check; checks=%+v", r.Checks)
+		}
+		if incompleteChk.Category != CategorySchema || incompleteChk.Resource != "tenant-b.ds_b" {
+			t.Errorf("incomplete check = %+v, want CategorySchema on tenant-b.ds_b", *incompleteChk)
+		}
+	})
+
+	t.Run("routed_skip_quarantine_precanceled_multi_dest_does_not_blame_quarantine", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		r, err := Run(ctx, Config{
+			Project:        "host-proj",
+			Dataset:        "quarantine_ds",
+			SkipQuarantine: true,
+			Signals:        []Signal{SignalTraces},
+			Checks:         []Category{CategorySchema},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+				{Alias: "b", Project: "tenant-b", Dataset: "ds_b"},
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if r == nil || len(r.Checks) != 1 {
+			t.Fatalf("report checks = %+v, want single validation incomplete check", r)
+		}
+		chk := r.Checks[0]
+		if chk.Resource != "tenant-a.ds_a, tenant-b.ds_b" {
+			t.Errorf("incomplete check = %+v, want Resource='tenant-a.ds_a, tenant-b.ds_b' (never excluded host-proj.quarantine_ds)", chk)
 		}
 	})
 
@@ -1799,4 +2015,754 @@ func TestRunIncompleteAttributionOnExpiredNonContextFailure(t *testing.T) {
 			t.Errorf("offload ran and surfaced 503; should not claim offload check skipped: %+v", *incompleteChk)
 		}
 	})
+}
+
+type multiUnwrapGRPCErr struct {
+	code codes.Code
+	subs []error
+}
+
+func (e *multiUnwrapGRPCErr) Error() string { return "multi-unwrap grpc error" }
+
+func (e *multiUnwrapGRPCErr) GRPCStatus() *status.Status {
+	return status.New(e.code, "grpc status")
+}
+
+func (e *multiUnwrapGRPCErr) Unwrap() []error { return e.subs }
+
+type uncomparableCauseErr struct {
+	msg  string
+	tags []string
+}
+
+func (e uncomparableCauseErr) Error() string { return e.msg }
+
+func TestIsCtxInterruptedCancelCauseAndMultiUnwrapGRPC(t *testing.T) {
+	t.Run("cancel_cause_treated_as_interruption", func(t *testing.T) {
+		cause := errors.New("shutdown requested")
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cancel(cause)
+
+		for _, tc := range []struct {
+			name string
+			err  error
+			want bool
+		}{
+			{name: "bare_cause", err: cause, want: true},
+			{name: "wrapped_cause", err: fmt.Errorf("rpc failed: %w", cause), want: true},
+			{name: "url_error_cause", err: &url.Error{Op: "Get", URL: "http://127.0.0.1", Err: cause}, want: true},
+			{name: "joined_canceled_and_cause", err: errors.Join(context.Canceled, cause), want: true},
+			{name: "joined_cause_and_non_ctx_error", err: errors.Join(cause, errors.New("connection refused")), want: false},
+			{name: "joined_cause_and_googleapi_503", err: errors.Join(cause, &googleapi.Error{Code: 503, Message: "unavailable"}), want: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := isCtxInterrupted(ctx, tc.err); got != tc.want {
+					t.Errorf("isCtxInterrupted(ctx, %v) = %v, want %v", tc.err, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("wrapped_cancel_cause_chain_treated_as_interruption", func(t *testing.T) {
+		cause := fmt.Errorf("graceful stop: %w", errors.New("signal term"))
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cancel(cause)
+
+		err := fmt.Errorf("request aborted: %w", cause)
+		if !isCtxInterrupted(ctx, err) {
+			t.Errorf("isCtxInterrupted(ctx, %v) = false, want true", err)
+		}
+	})
+
+	t.Run("grpc_status_multi_unwrap_inspects_siblings", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		withNonCtx := &multiUnwrapGRPCErr{
+			code: codes.DeadlineExceeded,
+			subs: []error{context.DeadlineExceeded, errors.New("connection refused")},
+		}
+		if isCtxInterrupted(ctx, withNonCtx) {
+			t.Errorf("isCtxInterrupted(multiUnwrapGRPCErr with non-ctx sibling) = true, want false")
+		}
+
+		ctxOnly := &multiUnwrapGRPCErr{
+			code: codes.Canceled,
+			subs: []error{context.Canceled},
+		}
+		if !isCtxInterrupted(ctx, ctxOnly) {
+			t.Errorf("isCtxInterrupted(multiUnwrapGRPCErr with ctx-only sibling) = false, want true")
+		}
+	})
+
+	t.Run("dual_is_unwrap_preserves_transport_and_grpc_unavailable", func(t *testing.T) {
+		cause := errors.New("shutdown requested")
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cancel(cause)
+
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{
+				name: "net_op_connection_refused",
+				err: &customCtxWrapErr{
+					ctxErr: cause,
+					cause:  &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")},
+				},
+			},
+			{
+				name: "grpc_unavailable",
+				err: &customCtxWrapErr{
+					ctxErr: cause,
+					cause:  status.Error(codes.Unavailable, "upstream down"),
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if isCtxInterrupted(ctx, tc.err) {
+					t.Errorf("isCtxInterrupted(ctx, %v) = true, want false (must not swallow underlying failure)", tc.err)
+				}
+			})
+		}
+	})
+
+	t.Run("joined_cancel_cause_treated_as_interruption", func(t *testing.T) {
+		cause := errors.Join(errors.New("sigterm"), errors.New("drain timeout"))
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cancel(cause)
+
+		for _, tc := range []struct {
+			name string
+			err  error
+			want bool
+		}{
+			{name: "bare_joined_cause", err: cause, want: true},
+			{name: "wrapped_joined_cause", err: fmt.Errorf("request aborted: %w", cause), want: true},
+			{name: "joined_cause_plus_non_ctx_error", err: errors.Join(cause, errors.New("connection refused")), want: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := isCtxInterrupted(ctx, tc.err); got != tc.want {
+					t.Errorf("isCtxInterrupted(ctx, %v) = %v, want %v", tc.err, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("uncomparable_cancel_cause_treated_as_interruption", func(t *testing.T) {
+		cause := uncomparableCauseErr{msg: "shutdown", tags: []string{"sigterm"}}
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cancel(cause)
+
+		for _, tc := range []struct {
+			name string
+			err  error
+			want bool
+		}{
+			{name: "bare_uncomparable_cause", err: cause, want: true},
+			{name: "wrapped_uncomparable_cause", err: fmt.Errorf("rpc aborted: %w", cause), want: true},
+			{name: "joined_canceled_and_uncomparable_cause", err: errors.Join(context.Canceled, cause), want: true},
+			{name: "joined_uncomparable_cause_and_non_ctx", err: errors.Join(cause, errors.New("connection refused")), want: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := isCtxInterrupted(ctx, tc.err); got != tc.want {
+					t.Errorf("isCtxInterrupted(ctx, %v) = %v, want %v", tc.err, got, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestRunAutoCreatePreservesCompletedCRMErrorWhenTableIAMCancels(t *testing.T) {
+	const (
+		datasetPath = "/bigquery/v2/projects/" + testProject + "/datasets/" + testDataset
+		tablesPath  = datasetPath + "/tables/"
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case datasetPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"datasetReference": map[string]any{"projectId": testProject, "datasetId": testDataset},
+				"location":         "US",
+			})
+		case tablesPath + DefaultTracesTable:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tableReference": map[string]any{"projectId": testProject, "datasetId": testDataset, "tableId": DefaultTracesTable},
+				"type":           "TABLE",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(bqSrv.Close)
+
+	crmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{"code": 503, "message": "crm backend unavailable"},
+		})
+	}))
+	t.Cleanup(crmSrv.Close)
+
+	bqClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, DefaultTracesTable) && strings.Contains(r.URL.Path, "testIamPermissions") {
+				cancel()
+				return nil, context.Canceled
+			}
+			return bqSrv.Client().Transport.RoundTrip(r)
+		}),
+	}
+
+	r, err := Run(ctx, Config{
+		Project:               testProject,
+		Dataset:               testDataset,
+		Signals:               []Signal{SignalTraces},
+		SkipQuarantine:        true,
+		AutoCreate:            true,
+		AutoCreatePermissions: []string{permTablesCreate, permTablesUpdate},
+		Checks:                []Category{CategoryAutoCreate},
+		ClientOptions: []option.ClientOption{
+			option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"),
+			option.WithHTTPClient(bqClient),
+			option.WithoutAuthentication(),
+		},
+		ResourceManagerClientOptions: []option.ClientOption{
+			option.WithEndpoint(crmSrv.URL),
+			option.WithoutAuthentication(),
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want context.Canceled", err)
+	}
+	var datasetFailCount, tableFailCount, incompleteCount int
+	for _, c := range r.Checks {
+		switch {
+		case c.Category == CategoryAutoCreate && c.Name == "dataset auto-create permissions" &&
+			c.Status == StatusFail && strings.Contains(c.Detail, "crm backend unavailable"):
+			datasetFailCount++
+		case c.Category == CategoryAutoCreate && c.Name == "table auto-create permissions" && c.Status == StatusFail:
+			tableFailCount++
+		case c.Name == "validation incomplete" && c.Status == StatusFail:
+			incompleteCount++
+		}
+	}
+	if datasetFailCount != 1 {
+		t.Errorf("datasetFailCount = %d, want 1 (completed CRM 503 preserved); checks=%+v", datasetFailCount, r.Checks)
+	}
+	if tableFailCount != 0 {
+		t.Errorf("tableFailCount = %d, want 0 (canceled table IAM RPC must not emit failure); checks=%+v", tableFailCount, r.Checks)
+	}
+	if incompleteCount != 1 || !r.Incomplete {
+		t.Errorf("incompleteCount = %d incomplete = %v, want 1 and true; checks=%+v", incompleteCount, r.Incomplete, r.Checks)
+	}
+}
+
+func TestRunAutoCreateNormalExitPreservesProjectTableDatasetOrder(t *testing.T) {
+	const (
+		datasetPath = "/bigquery/v2/projects/" + testProject + "/datasets/" + testDataset
+		tablesPath  = datasetPath + "/tables/"
+	)
+
+	bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case datasetPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"datasetReference": map[string]any{"projectId": testProject, "datasetId": testDataset},
+				"location":         "US",
+			})
+		case tablesPath + DefaultTracesTable:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tableReference": map[string]any{"projectId": testProject, "datasetId": testDataset, "tableId": DefaultTracesTable},
+				"type":           "TABLE",
+			})
+		case tablesPath + DefaultTracesTable + ":testIamPermissions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"permissions": []string{permTablesUpdate},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(bqSrv.Close)
+
+	crmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"permissions": []string{permDatasetsCreate, permTablesCreate},
+		})
+	}))
+	t.Cleanup(crmSrv.Close)
+
+	r, err := Run(context.Background(), Config{
+		Project:               testProject,
+		Dataset:               testDataset,
+		Signals:               []Signal{SignalTraces},
+		SkipQuarantine:        true,
+		AutoCreate:            true,
+		AutoCreatePermissions: []string{permDatasetsCreate, permTablesCreate, permTablesUpdate},
+		Checks:                []Category{CategoryAutoCreate},
+		ClientOptions: []option.ClientOption{
+			option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"),
+			option.WithoutAuthentication(),
+		},
+		ResourceManagerClientOptions: []option.ClientOption{
+			option.WithEndpoint(crmSrv.URL),
+			option.WithoutAuthentication(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	var names []string
+	for _, c := range r.Checks {
+		if c.Category == CategoryAutoCreate {
+			names = append(names, c.Name)
+		}
+	}
+	want := []string{
+		"project auto-create permissions",
+		"table auto-create permissions",
+		"dataset auto-create permissions",
+	}
+	if strings.Join(names, " -> ") != strings.Join(want, " -> ") {
+		t.Fatalf("auto_create check order = %v, want %v; checks=%+v", names, want, r.Checks)
+	}
+}
+
+func TestRunRoutedIncompleteResourceNeverBlamesZeroWorkQuarantine(t *testing.T) {
+	t.Run("precanceled_views_two_routed_targets_does_not_blame_quarantine", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		r, err := Run(ctx, Config{
+			Project:        "host-proj",
+			Dataset:        "quarantine_ds",
+			SkipQuarantine: false,
+			Signals:        []Signal{SignalLogs},
+			Checks:         []Category{CategoryViews},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+				{Alias: "b", Project: "tenant-b", Dataset: "ds_b"},
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if r == nil || len(r.Checks) != 1 {
+			t.Fatalf("report = %+v, want single validation incomplete check", r)
+		}
+		chk := r.Checks[0]
+		if chk.Resource != "tenant-a.ds_a, tenant-b.ds_b" {
+			t.Errorf("Resource = %q, want %q (must not blame host-proj.quarantine_ds)", chk.Resource, "tenant-a.ds_a, tenant-b.ds_b")
+		}
+		if !strings.Contains(chk.Detail, "unchecked destinations: tenant-a.ds_a, tenant-b.ds_b") {
+			t.Errorf("Detail = %q, want unchecked destinations: tenant-a.ds_a, tenant-b.ds_b", chk.Detail)
+		}
+	})
+
+	t.Run("mid_run_cancel_views_and_offload_attributes_interrupted_target", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/bigquery/v2/projects/tenant-a/datasets/ds_a" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"datasetReference": map[string]any{"projectId": "tenant-a", "datasetId": "ds_a"},
+					"location":         "US",
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		bqClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/bigquery/v2/projects/tenant-a/datasets/ds_a/tables/"+DefaultLogsTable {
+					cancel()
+					return nil, context.Canceled
+				}
+				return bqSrv.Client().Transport.RoundTrip(r)
+			}),
+		}
+
+		r, err := Run(ctx, Config{
+			Project:        "host-proj",
+			Dataset:        "quarantine_ds",
+			SkipQuarantine: false,
+			Signals:        []Signal{SignalLogs},
+			Checks:         []Category{CategoryViews, CategoryOffload},
+			OffloadBucket:  "my-offload-bucket",
+			ClientOptions:  []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithHTTPClient(bqClient), option.WithoutAuthentication()},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+				{Alias: "b", Project: "tenant-b", Dataset: "ds_b"},
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		var incompleteChk *Check
+		for i := range r.Checks {
+			if r.Checks[i].Name == "validation incomplete" {
+				incompleteChk = &r.Checks[i]
+				break
+			}
+		}
+		if incompleteChk == nil {
+			t.Fatalf("expected validation incomplete check; checks=%+v", r.Checks)
+		}
+		if incompleteChk.Category != CategoryViews || incompleteChk.Resource != "tenant-a.ds_a" {
+			t.Errorf("incomplete check = %+v, want CategoryViews on tenant-a.ds_a (must not blame host-proj.quarantine_ds)", *incompleteChk)
+		}
+		if !strings.Contains(incompleteChk.Detail, "during tenant-a.ds_a") ||
+			!strings.Contains(incompleteChk.Detail, "unchecked destinations: tenant-b.ds_b") ||
+			!strings.Contains(incompleteChk.Detail, "offload check skipped") {
+			t.Errorf("Detail = %q, want during tenant-a.ds_a, unchecked destinations: tenant-b.ds_b, and offload check skipped", incompleteChk.Detail)
+		}
+	})
+
+	t.Run("cancel_between_routed_targets_attributes_unchecked_not_finished_target", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/bigquery/v2/projects/tenant-a/datasets/ds_a" {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		bqClient := &http.Client{
+			Transport: &cancelAfterCloseTransport{
+				base: bqSrv.Client().Transport,
+				should: func(r *http.Request) bool {
+					return r.URL.Path == "/bigquery/v2/projects/tenant-a/datasets/ds_a"
+				},
+				cancel: cancel,
+			},
+		}
+
+		r, err := Run(ctx, Config{
+			Project:        "host-proj",
+			Dataset:        "quarantine_ds",
+			SkipQuarantine: false,
+			Signals:        []Signal{SignalLogs},
+			Checks:         []Category{CategoryViews},
+			ClientOptions:  []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithHTTPClient(bqClient), option.WithoutAuthentication()},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+				{Alias: "b", Project: "tenant-b", Dataset: "ds_b"},
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		var incompleteChk *Check
+		for i := range r.Checks {
+			if r.Checks[i].Name == "validation incomplete" {
+				incompleteChk = &r.Checks[i]
+				break
+			}
+		}
+		if incompleteChk == nil {
+			t.Fatalf("expected validation incomplete check; checks=%+v", r.Checks)
+		}
+		if incompleteChk.Category != CategoryViews || incompleteChk.Resource != "tenant-b.ds_b" {
+			t.Errorf("incomplete check = %+v, want CategoryViews on tenant-b.ds_b", *incompleteChk)
+		}
+		if !strings.Contains(incompleteChk.Detail, "unchecked destinations: tenant-b.ds_b") {
+			t.Errorf("Detail = %q, want unchecked destinations: tenant-b.ds_b", incompleteChk.Detail)
+		}
+	})
+}
+
+func TestRunRoutedAutoCreateEmptyQuarantinePerms(t *testing.T) {
+	t.Run("cancel_before_offload_does_not_leak_quarantine_into_unchecked", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var hostBQHits atomic.Int32
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.URL.Path, "/projects/host-proj/") {
+				hostBQHits.Add(1)
+			}
+			switch r.URL.Path {
+			case "/bigquery/v2/projects/tenant-a/datasets/ds_a":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"datasetReference": map[string]any{"projectId": "tenant-a", "datasetId": "ds_a"},
+					"location":         "US",
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+			}
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		crmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"permissions": []string{permJobsCreate},
+			})
+		}))
+		t.Cleanup(crmSrv.Close)
+
+		crmClient := &http.Client{
+			Transport: &cancelAfterCloseTransport{
+				base:   crmSrv.Client().Transport,
+				should: func(*http.Request) bool { return true },
+				cancel: cancel,
+			},
+		}
+
+		var gcsCalls atomic.Int32
+		gcsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			gcsCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(gcsSrv.Close)
+
+		r, err := Run(ctx, Config{
+			Project:               "host-proj",
+			Dataset:               "quarantine_ds",
+			SkipQuarantine:        false,
+			Signals:               []Signal{SignalTraces},
+			AutoCreate:            true,
+			AutoCreatePermissions: []string{permJobsCreate},
+			Checks:                []Category{CategoryAutoCreate, CategoryOffload},
+			OffloadBucket:         "my-offload-bucket",
+			ClientOptions:         []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+			ResourceManagerClientOptions: []option.ClientOption{
+				option.WithEndpoint(crmSrv.URL),
+				option.WithHTTPClient(crmClient),
+				option.WithoutAuthentication(),
+			},
+			StorageClientOptions: []option.ClientOption{option.WithEndpoint(gcsSrv.URL), option.WithoutAuthentication()},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if gcsCalls.Load() != 0 {
+			t.Errorf("gcsCalls = %d, want 0", gcsCalls.Load())
+		}
+		if hostBQHits.Load() != 0 {
+			t.Errorf("hostBQHits = %d, want 0 (quarantine target has no auto-create work)", hostBQHits.Load())
+		}
+		var incompleteChk *Check
+		for i := range r.Checks {
+			if r.Checks[i].Name == "validation incomplete" {
+				incompleteChk = &r.Checks[i]
+				break
+			}
+		}
+		if incompleteChk == nil {
+			t.Fatalf("expected validation incomplete check; checks=%+v", r.Checks)
+		}
+		if incompleteChk.Category != CategoryOffload || incompleteChk.Resource != "my-offload-bucket" {
+			t.Errorf("incomplete check = %+v, want CategoryOffload on my-offload-bucket", *incompleteChk)
+		}
+		if strings.Contains(incompleteChk.Detail, "unchecked destinations") || strings.Contains(incompleteChk.Detail, "host-proj.quarantine_ds") {
+			t.Errorf("empty-work quarantine target leaked into detail: %+v", *incompleteChk)
+		}
+	})
+
+	t.Run("non_canceled_run_issues_zero_quarantine_metadata_rpcs", func(t *testing.T) {
+		var hostBQHits atomic.Int32
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.URL.Path, "/projects/host-proj/") {
+				hostBQHits.Add(1)
+			}
+			switch r.URL.Path {
+			case "/bigquery/v2/projects/tenant-a/datasets/ds_a":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"datasetReference": map[string]any{"projectId": "tenant-a", "datasetId": "ds_a"},
+					"location":         "US",
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+			}
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		crmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"permissions": []string{permJobsCreate},
+			})
+		}))
+		t.Cleanup(crmSrv.Close)
+
+		r, err := Run(context.Background(), Config{
+			Project:               "host-proj",
+			Dataset:               "quarantine_ds",
+			SkipQuarantine:        false,
+			Signals:               []Signal{SignalTraces},
+			AutoCreate:            true,
+			AutoCreatePermissions: []string{permJobsCreate},
+			Checks:                []Category{CategoryAutoCreate},
+			ClientOptions:         []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+			ResourceManagerClientOptions: []option.ClientOption{
+				option.WithEndpoint(crmSrv.URL),
+				option.WithoutAuthentication(),
+			},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if !r.Conforms {
+			t.Fatalf("expected conformant report; checks=%+v", r.Checks)
+		}
+		if hostBQHits.Load() != 0 {
+			t.Errorf("hostBQHits = %d, want 0 (quarantine target has no auto-create perms to probe)", hostBQHits.Load())
+		}
+	})
+
+	t.Run("direct_checkAutoCreate_empty_quarantine_perms_skips_metadata_rpcs", func(t *testing.T) {
+		var bqHits atomic.Int32
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			bqHits.Add(1)
+			http.NotFound(w, nil)
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		v := &validator{
+			cfg: Config{
+				Project:               "host-proj",
+				Dataset:               "quarantine_ds",
+				AutoCreate:            true,
+				AutoCreatePermissions: []string{permJobsCreate},
+				ClientOptions:         []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+			},
+			quarantineOnly: true,
+			dedupViewsOnly: true,
+			checks:         map[Category][]Check{},
+		}
+		v.checkAutoCreate(context.Background())
+		if bqHits.Load() != 0 {
+			t.Errorf("bqHits = %d, want 0 when quarantine-only auto-create has no effective perms", bqHits.Load())
+		}
+	})
+}
+
+func TestRunPreCanceledContextSkipsBigQueryClientCreation(t *testing.T) {
+	t.Run("single_destination_precanceled_skips_client_and_returns_report", func(t *testing.T) {
+		orig := newBigQueryClient
+		var clientCalls atomic.Int32
+		newBigQueryClient = func(ctx context.Context, _ string, _ ...option.ClientOption) (*bq.Client, error) {
+			clientCalls.Add(1)
+			return nil, fmt.Errorf("unexpected client creation: %w", ctx.Err())
+		}
+		t.Cleanup(func() { newBigQueryClient = orig })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		r, err := Run(ctx, Config{
+			Project:        testProject,
+			Dataset:        testDataset,
+			Signals:        []Signal{SignalTraces},
+			SkipQuarantine: true,
+			Checks:         []Category{CategorySchema},
+		})
+		if clientCalls.Load() != 0 {
+			t.Errorf("newBigQueryClient calls = %d, want 0 for pre-canceled ctx", clientCalls.Load())
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if r == nil || !r.Incomplete || r.Conforms || len(r.Checks) != 1 || r.Checks[0].Name != "validation incomplete" {
+			t.Fatalf("Run() report = %+v, want incomplete report with single validation incomplete check", r)
+		}
+	})
+
+	t.Run("routed_precanceled_skips_client_and_returns_report", func(t *testing.T) {
+		orig := newBigQueryClient
+		var clientCalls atomic.Int32
+		newBigQueryClient = func(ctx context.Context, _ string, _ ...option.ClientOption) (*bq.Client, error) {
+			clientCalls.Add(1)
+			return nil, fmt.Errorf("unexpected client creation: %w", ctx.Err())
+		}
+		t.Cleanup(func() { newBigQueryClient = orig })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		r, err := Run(ctx, Config{
+			Project:        "host-proj",
+			Dataset:        "quarantine_ds",
+			SkipQuarantine: true,
+			Signals:        []Signal{SignalTraces},
+			Checks:         []Category{CategorySchema, CategoryOffload},
+			OffloadBucket:  "my-offload-bucket",
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+				{Alias: "b", Project: "tenant-b", Dataset: "ds_b"},
+			},
+		})
+		if clientCalls.Load() != 0 {
+			t.Errorf("newBigQueryClient calls = %d, want 0 for pre-canceled ctx", clientCalls.Load())
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if r == nil || !r.Incomplete || r.Conforms || len(r.Checks) != 1 {
+			t.Fatalf("Run() report = %+v, want incomplete report with single validation incomplete check", r)
+		}
+		chk := r.Checks[0]
+		if chk.Category != CategorySchema || chk.Resource != "tenant-a.ds_a, tenant-b.ds_b" ||
+			!strings.Contains(chk.Detail, "unchecked destinations: tenant-a.ds_a, tenant-b.ds_b") ||
+			!strings.Contains(chk.Detail, "offload check skipped") {
+			t.Errorf("incomplete check = %+v, want CategorySchema on tenant-a.ds_a, tenant-b.ds_b with unchecked destinations and offload skipped", chk)
+		}
+	})
+}
+
+func TestRunIncompleteAttributionOffloadFirstOrder(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	r, err := Run(ctx, Config{
+		Project:        testProject,
+		Dataset:        testDataset,
+		Signals:        []Signal{SignalTraces},
+		SkipQuarantine: true,
+		Checks:         []Category{CategoryOffload, CategorySchema},
+		OffloadBucket:  "my-offload-bucket",
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want context.Canceled", err)
+	}
+	if r == nil || len(r.Checks) != 1 {
+		t.Fatalf("report = %+v, want single validation incomplete check", r)
+	}
+	chk := r.Checks[0]
+	if chk.Category != CategorySchema || chk.Resource != testProject+"."+testDataset {
+		t.Errorf("incomplete check = %+v, want CategorySchema on %s.%s (first non-offload category)", chk, testProject, testDataset)
+	}
+	if !strings.Contains(chk.Detail, "offload check skipped") {
+		t.Errorf("Detail = %q, want offload check skipped", chk.Detail)
+	}
 }

@@ -323,7 +323,7 @@ func targetHasPendingWork(
 		slices.Contains(cfg.Checks, CategoryIAM) ||
 		(target.hasSignals && slices.Contains(cfg.Checks, CategoryViews)) ||
 		slices.Contains(cfg.Checks, CategoryStorageWrite) ||
-		slices.Contains(cfg.Checks, CategoryAutoCreate) {
+		(slices.Contains(cfg.Checks, CategoryAutoCreate) && hasAutoCreateWork(cfg.AutoCreatePermissions, !target.hasSignals, true)) {
 		return true
 	}
 	return slices.Contains(cfg.Checks, CategoryCMEK) &&
@@ -363,6 +363,39 @@ func remainingPendingTargets(
 func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 	targets, routedLabels := buildRoutedTargets(cfg)
 
+	scopedCMEK := len(cfg.SignalKMSKeys) > 0 || len(cfg.QuarantineKMSKeys) > 0
+	projectKMSKeys := map[string][]string{}
+	if slices.Contains(cfg.Checks, CategoryCMEK) {
+		for _, target := range targets {
+			for _, k := range targetKMSKeys(target, cfg, scopedCMEK) {
+				if !slices.Contains(projectKMSKeys[target.project], k) {
+					projectKMSKeys[target.project] = append(projectKMSKeys[target.project], k)
+				}
+			}
+		}
+	}
+
+	preClientIncompleteReport := func(ctxErr error) (*Report, error) {
+		var unchecked []string
+		if hasNonOffloadChecks(cfg.Checks) {
+			unchecked = remainingPendingTargets(targets, cfg, projectKMSKeys, nil, "")
+		}
+		return buildReport(
+			cfg,
+			routedLabels,
+			map[Category][]Check{},
+			ctxErr,
+			"",
+			unchecked,
+			slices.Contains(cfg.Checks, CategoryOffload),
+			len(unchecked) > 0,
+			"",
+		), ctxErr
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return preClientIncompleteReport(ctxErr)
+	}
+
 	clients := map[string]*bq.Client{}
 	var cleanups []func()
 	defer func() {
@@ -375,8 +408,14 @@ func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 			if _, ok := clients[target.project]; ok {
 				continue
 			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return preClientIncompleteReport(ctxErr)
+			}
 			client, closeClient, err := newValidatorBQClient(ctx, target.project, cfg.ClientOptions)
 			if err != nil {
+				if isCtxInterrupted(ctx, err) {
+					return preClientIncompleteReport(ctx.Err())
+				}
 				return nil, err
 			}
 			clients[target.project] = client
@@ -398,17 +437,6 @@ func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 			for _, p := range autoCreateWantPerms(cfg.AutoCreatePermissions, true, !target.hasSignals, true) {
 				if !slices.Contains(entry.projectWant, p) {
 					entry.projectWant = append(entry.projectWant, p)
-				}
-			}
-		}
-	}
-	scopedCMEK := len(cfg.SignalKMSKeys) > 0 || len(cfg.QuarantineKMSKeys) > 0
-	projectKMSKeys := map[string][]string{}
-	if slices.Contains(cfg.Checks, CategoryCMEK) {
-		for _, target := range targets {
-			for _, k := range targetKMSKeys(target, cfg, scopedCMEK) {
-				if !slices.Contains(projectKMSKeys[target.project], k) {
-					projectKMSKeys[target.project] = append(projectKMSKeys[target.project], k)
 				}
 			}
 		}

@@ -41,6 +41,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -406,12 +407,31 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	if len(cfg.RoutedDestinations) > 0 {
 		return runRouted(ctx, cfg)
 	}
+	preClientIncompleteReport := func(ctxErr error) (*Report, error) {
+		return buildReport(
+			cfg,
+			nil,
+			map[Category][]Check{},
+			ctxErr,
+			"",
+			nil,
+			slices.Contains(cfg.Checks, CategoryOffload),
+			hasNonOffloadChecks(cfg.Checks),
+			"",
+		), ctxErr
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return preClientIncompleteReport(ctxErr)
+	}
 	var client *bq.Client
 	if cfg.needsRESTClient() {
 		var closeClient func()
 		var err error
 		client, closeClient, err = newValidatorBQClient(ctx, cfg.Project, cfg.ClientOptions)
 		if err != nil {
+			if isCtxInterrupted(ctx, err) {
+				return preClientIncompleteReport(ctx.Err())
+			}
 			return nil, err
 		}
 		defer closeClient()
@@ -620,6 +640,38 @@ type validator struct {
 
 const maxErrInspectDepth = 64
 
+func isSameErrorNode(err, target error) bool {
+	if err == nil || target == nil {
+		return false
+	}
+	t := reflect.TypeOf(target)
+	if reflect.TypeOf(err) != t {
+		return false
+	}
+	if t.Comparable() {
+		return any(err) == any(target)
+	}
+	return reflect.DeepEqual(err, target)
+}
+
+func matchesCtxCause(err, ctxCause error, depth int) bool {
+	if err == nil || ctxCause == nil || depth >= maxErrInspectDepth {
+		return false
+	}
+	if isSameErrorNode(err, ctxCause) || errors.Is(err, ctxCause) {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, sub := range multi.Unwrap() {
+			if matchesCtxCause(sub, ctxCause, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	return matchesCtxCause(errors.Unwrap(err), ctxCause, depth+1)
+}
+
 // hasNonContextCause reports whether err carries an underlying structured API,
 // HTTP, BigQuery, gRPC, or transport/OS failure rather than being caused solely
 // by context cancellation or deadline expiration. When a client retries
@@ -628,7 +680,7 @@ const maxErrInspectDepth = 64
 // context.DeadlineExceeded via Is() while unwrapping to the underlying API or
 // network error; returning true ensures callers surface that cause instead of
 // masking it as a plain timeout.
-func hasNonContextCause(err error, depth int) bool {
+func hasNonContextCause(err, ctxCause error, depth int) bool {
 	if err == nil || depth >= maxErrInspectDepth {
 		return false
 	}
@@ -640,23 +692,24 @@ func hasNonContextCause(err error, depth int) bool {
 	if errors.As(err, &gerr) || errors.As(err, &pe) || errors.As(err, &jobErr) {
 		return true
 	}
+	grpcCtxStatus := false
 	if gs, ok := err.(interface{ GRPCStatus() *status.Status }); ok {
 		if s := gs.GRPCStatus(); s != nil {
 			code := s.Code()
 			if code != codes.Canceled && code != codes.DeadlineExceeded {
 				return true
 			}
-			if sub := errors.Unwrap(err); sub != nil {
-				return hasNonContextCause(sub, depth+1)
-			}
-			return false
+			grpcCtxStatus = true
 		}
+	}
+	if isSameErrorNode(err, ctxCause) {
+		return false
 	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {
 		subs := multi.Unwrap()
 		if len(subs) > 0 {
 			for _, sub := range subs {
-				if sub != nil && hasNonContextCause(sub, depth+1) {
+				if sub != nil && hasNonContextCause(sub, ctxCause, depth+1) {
 					return true
 				}
 			}
@@ -664,9 +717,14 @@ func hasNonContextCause(err error, depth int) bool {
 		}
 	}
 	if sub := errors.Unwrap(err); sub != nil {
-		return hasNonContextCause(sub, depth+1)
+		return hasNonContextCause(sub, ctxCause, depth+1)
 	}
-	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+	if grpcCtxStatus {
+		return false
+	}
+	return !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) &&
+		!matchesCtxCause(err, ctxCause, 0)
 }
 
 // isCtxInterrupted reports whether err was caused solely by ctx ending rather
@@ -675,10 +733,17 @@ func isCtxInterrupted(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() == nil {
 		return false
 	}
-	if hasNonContextCause(err, 0) {
+	var ctxCause error
+	if cause := context.Cause(ctx); cause != nil &&
+		!isSameErrorNode(cause, context.Canceled) &&
+		!isSameErrorNode(cause, context.DeadlineExceeded) {
+		ctxCause = cause
+	}
+	if hasNonContextCause(err, ctxCause, 0) {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		matchesCtxCause(err, ctxCause, 0) {
 		return true
 	}
 	switch status.Code(err) {
@@ -812,6 +877,15 @@ func (c Config) needsRESTClient() bool {
 
 func hasNonOffloadChecks(checks []Category) bool {
 	return slices.ContainsFunc(checks, func(c Category) bool { return c != CategoryOffload })
+}
+
+func firstNonOffloadCategory(checks []Category) Category {
+	for _, c := range checks {
+		if c != CategoryOffload {
+			return c
+		}
+	}
+	return checks[0]
 }
 
 func (v *validator) run(ctx context.Context) {
@@ -1615,28 +1689,35 @@ func buildReport(
 	lastTarget string,
 ) *Report {
 	if ctxErr != nil {
-		cat := cfg.Checks[0]
+		cat := firstNonOffloadCategory(cfg.Checks)
 		resource := cfg.Project + "." + cfg.Dataset
 		targetChecksDone := len(uncheckedTargets) == 0 && interruptedTarget == "" && !targetChecksSkipped
 		if len(routedLabels) > 0 {
-			if targetChecksDone && lastTarget != "" {
-				resource = lastTarget
-			} else if cfg.SkipQuarantine {
-				resource = strings.Join(routedLabels, ", ")
+			if targetChecksDone {
+				if lastTarget != "" {
+					resource = lastTarget
+				} else if cfg.SkipQuarantine {
+					resource = strings.Join(routedLabels, ", ")
+				}
+			} else {
+				switch {
+				case interruptedTarget != "":
+					resource = interruptedTarget
+				case len(uncheckedTargets) > 0:
+					resource = strings.Join(uncheckedTargets, ", ")
+				case lastTarget != "":
+					resource = lastTarget
+				default:
+					resource = strings.Join(routedLabels, ", ")
+				}
 			}
 		}
 		firstPart := fmt.Sprintf("validation did not finish (%v)", ctxErr)
 		if interruptedTarget != "" {
 			firstPart += " during " + interruptedTarget
-			if len(uncheckedTargets) == 0 && !offloadSkipped {
-				resource = interruptedTarget
-			}
 		}
 		detailParts := []string{firstPart}
 		if len(uncheckedTargets) > 0 {
-			if len(uncheckedTargets) == 1 && interruptedTarget == "" && !offloadSkipped {
-				resource = uncheckedTargets[0]
-			}
 			detailParts = append(detailParts, "unchecked destinations: "+strings.Join(uncheckedTargets, ", "))
 		}
 		if offloadSkipped {
