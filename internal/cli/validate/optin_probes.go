@@ -511,6 +511,11 @@ func (v *validator) fetchBigQueryServiceAccount(ctx context.Context) (string, er
 	return email, nil
 }
 
+type cmekSACacheEntry struct {
+	email string
+	err   error
+}
+
 func (v *validator) checkCMEK(ctx context.Context) {
 	if ctx.Err() != nil {
 		v.interrupted = true
@@ -527,7 +532,22 @@ func (v *validator) checkCMEK(ctx context.Context) {
 		})
 	}
 
-	bqServiceAccount, err := v.fetchBigQueryServiceAccount(ctx)
+	var (
+		bqServiceAccount string
+		err              error
+	)
+	if v.cmekSACache != nil {
+		if entry := v.cmekSACache[v.cfg.Project]; entry != nil {
+			bqServiceAccount, err = entry.email, entry.err
+		} else {
+			bqServiceAccount, err = v.fetchBigQueryServiceAccount(ctx)
+			if !isCtxInterrupted(ctx, err) {
+				v.cmekSACache[v.cfg.Project] = &cmekSACacheEntry{email: bqServiceAccount, err: err}
+			}
+		}
+	} else {
+		bqServiceAccount, err = v.fetchBigQueryServiceAccount(ctx)
+	}
 	if err != nil {
 		if isCtxInterrupted(ctx, err) {
 			v.interrupted = true
@@ -1074,6 +1094,29 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 	// 2. Table-scoped permissions (bigquery.tables.update, bigquery.tables.createIndex).
 	if len(tablePerms) > 0 {
 		emittedPrimaryTableCheck := false
+		remainingPrimaryCandidates := 0
+		for _, cand := range tableCandidates {
+			if len(tableAutoCreatePerms(cand.spec, tablePerms)) == 0 {
+				continue
+			}
+			if isPrimaryTable(cand.spec) {
+				remainingPrimaryCandidates++
+			}
+		}
+		ctxPhrase := "before a signal table exists"
+		if v.quarantineOnly {
+			ctxPhrase = "before a table exists"
+		}
+		// Deferred after dataset-scoped creation permissions so LIFO runs
+		// table before dataset (preserving project -> table -> dataset order)
+		// while still surfacing completed CRM results when a non-primary table
+		// IAM probe (such as quarantine) is interrupted.
+		defer func() {
+			if !emittedPrimaryTableCheck && remainingPrimaryCandidates == 0 {
+				v.reportDatasetScopedAutoCreate("table auto-create permissions", tablePerms, crmRan, crmGranted, crmErr,
+					ctxPhrase)
+			}
+		}()
 		for idx, cand := range tableCandidates {
 			perms := tableAutoCreatePerms(cand.spec, tablePerms)
 			if len(perms) == 0 {
@@ -1098,9 +1141,15 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 				if emitTableMetaErr(idx) && primary {
 					emittedPrimaryTableCheck = true
 				}
+				if primary {
+					remainingPrimaryCandidates--
+				}
 				continue
 			}
 			if v.client == nil {
+				if primary {
+					remainingPrimaryCandidates--
+				}
 				continue
 			}
 			if ctx.Err() != nil {
@@ -1117,6 +1166,9 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 				}
 				e := describe(err)
 				if e.code == http.StatusNotFound {
+					if primary {
+						remainingPrimaryCandidates--
+					}
 					continue
 				}
 				switch e.code {
@@ -1132,14 +1184,9 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 			} else {
 				addTbl(StatusPass, strings.Join(perms, ", ")+" granted", "")
 			}
-		}
-		if !emittedPrimaryTableCheck {
-			ctxPhrase := "before a signal table exists"
-			if v.quarantineOnly {
-				ctxPhrase = "before a table exists"
+			if primary {
+				remainingPrimaryCandidates--
 			}
-			v.reportDatasetScopedAutoCreate("table auto-create permissions", tablePerms, crmRan, crmGranted, crmErr,
-				ctxPhrase)
 		}
 	}
 }

@@ -313,11 +313,35 @@ func targetKMSKeys(target *routedTarget, cfg Config, scopedCMEK bool) []string {
 	return keys
 }
 
+type projectKMSKey struct {
+	project string
+	key     string
+}
+
+func assignRoutedKMSKeys(targets []*routedTarget, cfg Config) map[*routedTarget][]string {
+	assigned := map[*routedTarget][]string{}
+	if !slices.Contains(cfg.Checks, CategoryCMEK) {
+		return assigned
+	}
+	scopedCMEK := len(cfg.SignalKMSKeys) > 0 || len(cfg.QuarantineKMSKeys) > 0
+	seen := map[projectKMSKey]bool{}
+	for _, target := range targets {
+		for _, k := range targetKMSKeys(target, cfg, scopedCMEK) {
+			pk := projectKMSKey{project: target.project, key: k}
+			if seen[pk] {
+				continue
+			}
+			seen[pk] = true
+			assigned[target] = append(assigned[target], k)
+		}
+	}
+	return assigned
+}
+
 func targetHasPendingWork(
 	target *routedTarget,
 	cfg Config,
-	projectKMSKeys map[string][]string,
-	cmekProjectsDone map[string]bool,
+	assignedKMSKeys map[*routedTarget][]string,
 ) bool {
 	if slices.Contains(cfg.Checks, CategorySchema) ||
 		slices.Contains(cfg.Checks, CategoryIAM) ||
@@ -326,36 +350,20 @@ func targetHasPendingWork(
 		(slices.Contains(cfg.Checks, CategoryAutoCreate) && hasAutoCreateWork(cfg.AutoCreatePermissions, !target.hasSignals, true)) {
 		return true
 	}
-	return slices.Contains(cfg.Checks, CategoryCMEK) &&
-		!cmekProjectsDone[target.project] &&
-		len(projectKMSKeys[target.project]) > 0
+	return slices.Contains(cfg.Checks, CategoryCMEK) && len(assignedKMSKeys[target]) > 0
 }
 
 func remainingPendingTargets(
 	remaining []*routedTarget,
 	cfg Config,
-	projectKMSKeys map[string][]string,
-	cmekProjectsDone map[string]bool,
-	interruptedProject string,
+	assignedKMSKeys map[*routedTarget][]string,
 ) []string {
-	seenCMEK := make(map[string]bool, len(cmekProjectsDone)+1)
-	for proj, done := range cmekProjectsDone {
-		if done {
-			seenCMEK[proj] = true
-		}
-	}
-	if interruptedProject != "" {
-		seenCMEK[interruptedProject] = true
-	}
 	var out []string
 	for _, rem := range remaining {
-		if !targetHasPendingWork(rem, cfg, projectKMSKeys, seenCMEK) {
+		if !targetHasPendingWork(rem, cfg, assignedKMSKeys) {
 			continue
 		}
 		out = append(out, rem.project+"."+rem.dataset)
-		if slices.Contains(cfg.Checks, CategoryCMEK) && len(projectKMSKeys[rem.project]) > 0 {
-			seenCMEK[rem.project] = true
-		}
 	}
 	return out
 }
@@ -363,22 +371,12 @@ func remainingPendingTargets(
 func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 	targets, routedLabels := buildRoutedTargets(cfg)
 
-	scopedCMEK := len(cfg.SignalKMSKeys) > 0 || len(cfg.QuarantineKMSKeys) > 0
-	projectKMSKeys := map[string][]string{}
-	if slices.Contains(cfg.Checks, CategoryCMEK) {
-		for _, target := range targets {
-			for _, k := range targetKMSKeys(target, cfg, scopedCMEK) {
-				if !slices.Contains(projectKMSKeys[target.project], k) {
-					projectKMSKeys[target.project] = append(projectKMSKeys[target.project], k)
-				}
-			}
-		}
-	}
+	assignedKMSKeys := assignRoutedKMSKeys(targets, cfg)
 
 	preClientIncompleteReport := func(ctxErr error) (*Report, error) {
 		var unchecked []string
 		if hasNonOffloadChecks(cfg.Checks) {
-			unchecked = remainingPendingTargets(targets, cfg, projectKMSKeys, nil, "")
+			unchecked = remainingPendingTargets(targets, cfg, assignedKMSKeys)
 		}
 		return buildReport(
 			cfg,
@@ -441,7 +439,7 @@ func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 			}
 		}
 	}
-	cmekProjectsDone := map[string]bool{}
+	cmekSACache := map[string]*cmekSACacheEntry{}
 
 	var (
 		interruptedTarget   string
@@ -453,12 +451,12 @@ func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 	hasTargetChecks := hasNonOffloadChecks(cfg.Checks)
 	if hasTargetChecks {
 		for i, target := range targets {
-			if !targetHasPendingWork(target, cfg, projectKMSKeys, cmekProjectsDone) {
+			if !targetHasPendingWork(target, cfg, assignedKMSKeys) {
 				continue
 			}
 			if ctx.Err() != nil {
 				targetChecksSkipped = true
-				uncheckedTargets = append(uncheckedTargets, remainingPendingTargets(targets[i:], cfg, projectKMSKeys, cmekProjectsDone, "")...)
+				uncheckedTargets = append(uncheckedTargets, remainingPendingTargets(targets[i:], cfg, assignedKMSKeys)...)
 				break
 			}
 			lastTarget = target.project + "." + target.dataset
@@ -485,6 +483,7 @@ func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 				dedupViewsOnly:     true,
 				quarantineOnly:     !target.hasSignals,
 				autoCreateCRMCache: crmCache,
+				cmekSACache:        cmekSACache,
 			}
 			project := target.project
 			v.jobsCreateCheck = func(callCtx context.Context) bool {
@@ -550,30 +549,27 @@ func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 					v.checkStorageWrite(ctx)
 				}
 			}
-			if v.enabled(CategoryAutoCreate) {
+			if v.enabled(CategoryAutoCreate) && hasAutoCreateWork(v.cfg.AutoCreatePermissions, v.quarantineOnly, v.dedupViewsOnly) {
 				if ctx.Err() != nil {
 					targetIncomplete = true
 				} else {
 					v.checkAutoCreate(ctx)
 				}
 			}
-			if v.enabled(CategoryCMEK) && !cmekProjectsDone[project] {
-				if keys := projectKMSKeys[project]; len(keys) == 0 {
-					cmekProjectsDone[project] = true
-				} else if ctx.Err() != nil {
-					targetIncomplete = true
-				} else {
-					v.cfg.KMSKeys = keys
-					v.checkCMEK(ctx)
-					if !v.interrupted {
-						cmekProjectsDone[project] = true
+			if v.enabled(CategoryCMEK) {
+				if keys := assignedKMSKeys[target]; len(keys) > 0 {
+					if ctx.Err() != nil {
+						targetIncomplete = true
+					} else {
+						v.cfg.KMSKeys = keys
+						v.checkCMEK(ctx)
 					}
 				}
 			}
 			if targetIncomplete || v.interrupted {
 				targetChecksSkipped = true
 				interruptedTarget = target.project + "." + target.dataset
-				uncheckedTargets = append(uncheckedTargets, remainingPendingTargets(targets[i+1:], cfg, projectKMSKeys, cmekProjectsDone, target.project)...)
+				uncheckedTargets = append(uncheckedTargets, remainingPendingTargets(targets[i+1:], cfg, assignedKMSKeys)...)
 				break
 			}
 		}

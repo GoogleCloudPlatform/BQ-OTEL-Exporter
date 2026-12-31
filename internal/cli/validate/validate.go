@@ -636,6 +636,7 @@ type validator struct {
 	offloadInterrupted  bool
 	jobsCreateCheck     func(context.Context) bool
 	autoCreateCRMCache  map[string]*crmProbeCacheEntry
+	cmekSACache         map[string]*cmekSACacheEntry
 }
 
 const maxErrInspectDepth = 64
@@ -644,11 +645,10 @@ func isSameErrorNode(err, target error) bool {
 	if err == nil || target == nil {
 		return false
 	}
-	t := reflect.TypeOf(target)
-	if reflect.TypeOf(err) != t {
+	if reflect.TypeOf(err) != reflect.TypeOf(target) {
 		return false
 	}
-	if t.Comparable() {
+	if reflect.ValueOf(err).Comparable() && reflect.ValueOf(target).Comparable() {
 		return any(err) == any(target)
 	}
 	return reflect.DeepEqual(err, target)
@@ -658,7 +658,14 @@ func matchesCtxCause(err, ctxCause error, depth int) bool {
 	if err == nil || ctxCause == nil || depth >= maxErrInspectDepth {
 		return false
 	}
-	if isSameErrorNode(err, ctxCause) || errors.Is(err, ctxCause) {
+	if isSameErrorNode(err, ctxCause) {
+		return true
+	}
+	if reflect.ValueOf(ctxCause).Comparable() {
+		if errors.Is(err, ctxCause) {
+			return true
+		}
+	} else if x, ok := err.(interface{ Is(error) bool }); ok && x.Is(ctxCause) {
 		return true
 	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {
@@ -670,6 +677,19 @@ func matchesCtxCause(err, ctxCause error, depth int) bool {
 		return false
 	}
 	return matchesCtxCause(errors.Unwrap(err), ctxCause, depth+1)
+}
+
+func isStructuredProbeErrorNode(err error) bool {
+	switch e := any(err).(type) {
+	case *googleapi.Error:
+		return e != nil
+	case *probeHTTPError:
+		return e != nil
+	case *bq.Error:
+		return e != nil
+	default:
+		return false
+	}
 }
 
 // hasNonContextCause reports whether err carries an underlying structured API,
@@ -684,12 +704,10 @@ func hasNonContextCause(err, ctxCause error, depth int) bool {
 	if err == nil || depth >= maxErrInspectDepth {
 		return false
 	}
-	var (
-		gerr   *googleapi.Error
-		pe     *probeHTTPError
-		jobErr *bq.Error
-	)
-	if errors.As(err, &gerr) || errors.As(err, &pe) || errors.As(err, &jobErr) {
+	if isSameErrorNode(err, ctxCause) {
+		return false
+	}
+	if isStructuredProbeErrorNode(err) {
 		return true
 	}
 	grpcCtxStatus := false
@@ -701,9 +719,6 @@ func hasNonContextCause(err, ctxCause error, depth int) bool {
 			}
 			grpcCtxStatus = true
 		}
-	}
-	if isSameErrorNode(err, ctxCause) {
-		return false
 	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {
 		subs := multi.Unwrap()
