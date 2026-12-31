@@ -414,9 +414,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		routedDestinations []validate.RoutingDestination
 	)
 	if defaults != nil {
-		if err := defaults.tablesAndCredentials(sigs, quarantine); err != nil {
-			return usage("%v", err)
-		}
 		if !explicit["project"] && !explicit["dataset"] {
 			routing, err := defaults.exporter.Routing()
 			if err != nil {
@@ -426,6 +423,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				routedDestinations = routing.AllowedDestinations
 				autoCreateTables = routing.AutoCreateTables
 			}
+		}
+		tableSignals := sigs
+		if len(routedDestinations) > 0 {
+			// Routed validation mirrors exporter startup collision checks across
+			// every signal table and auto-created dedup view, even when -signals
+			// narrows which BigQuery tables and probes run.
+			tableSignals = []validate.Signal{validate.SignalTraces, validate.SignalLogs, validate.SignalMetrics}
+		}
+		if err := defaults.tablesAndCredentials(tableSignals, quarantine); err != nil {
+			return usage("%v", err)
 		}
 		var err error
 		autoCreatePerms, signalKMSKeys, quarantineKMSKeys, err = defaults.optInDefaults(sigs, *quarantine, explicitChecks, cats)

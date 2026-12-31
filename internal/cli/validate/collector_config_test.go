@@ -2184,7 +2184,7 @@ exporters:
 				yaml: exporterBlock(
 					"routing:",
 					"  allowed_destinations:",
-					"    - project: p",
+					"    - project: proj-a",
 					"      dataset: d",
 				),
 				wantErr: "allowed_destinations requires",
@@ -2201,12 +2201,45 @@ exporters:
 				wantErr: "must not contain wildcards",
 			},
 			{
+				name: "numeric project number rejected",
+				yaml: exporterBlock(
+					"routing:",
+					"  from_resource_attribute: tenant.id",
+					"  allowed_destinations:",
+					`    - project: "123456789012"`,
+					"      dataset: d",
+				),
+				wantErr: "is not a valid BigQuery project ID",
+			},
+			{
+				name: "project starting with digit rejected",
+				yaml: exporterBlock(
+					"routing:",
+					"  from_resource_attribute: tenant.id",
+					"  allowed_destinations:",
+					"    - project: 9tenant-proj",
+					"      dataset: d",
+				),
+				wantErr: "is not a valid BigQuery project ID",
+			},
+			{
+				name: "project shorter than 6 chars rejected",
+				yaml: exporterBlock(
+					"routing:",
+					"  from_resource_attribute: tenant.id",
+					"  allowed_destinations:",
+					"    - project: short",
+					"      dataset: d",
+				),
+				wantErr: "is not a valid BigQuery project ID",
+			},
+			{
 				name: "wildcard in dataset",
 				yaml: exporterBlock(
 					"routing:",
 					"  from_resource_attribute: tenant.id",
 					"  allowed_destinations:",
-					"    - project: p",
+					"    - project: proj-a",
 					"      dataset: 'ds_*'",
 				),
 				wantErr: "must not contain wildcards",
@@ -2218,7 +2251,7 @@ exporters:
 					"  from_resource_attribute: tenant.id",
 					"  allowed_destinations:",
 					"    - alias: 'team-*'",
-					"      project: p",
+					"      project: proj-a",
 					"      dataset: d",
 				),
 				wantErr: "must not contain wildcards",
@@ -2230,10 +2263,10 @@ exporters:
 					"  from_resource_attribute: tenant.id",
 					"  allowed_destinations:",
 					"    - alias: acme",
-					"      project: p1",
+					"      project: proj-1",
 					"      dataset: d1",
 					"    - alias: acme",
-					"      project: p2",
+					"      project: proj-2",
 					"      dataset: d2",
 				),
 				wantErr: "duplicate match key",
@@ -2244,7 +2277,7 @@ exporters:
 					"auto_create::companion_views: true",
 					"routing::from_resource_attribute: tenant.id",
 					"routing::allowed_destinations:",
-					"  - project: p1",
+					"  - project: proj-1",
 					"    dataset: d1",
 				),
 				wantErr: "auto_create::companion_views is not supported",
@@ -2255,7 +2288,7 @@ exporters:
 					"auto_create::companion_tvfs: true",
 					"routing::from_resource_attribute: tenant.id",
 					"routing::allowed_destinations:",
-					"  - project: p1",
+					"  - project: proj-1",
 					"    dataset: d1",
 				),
 				wantErr: "auto_create::companion_tvfs is not supported",
@@ -2274,7 +2307,7 @@ exporters:
 					"routing:",
 					"  from_resource_attribute: tenant.id",
 					"  allowed_destinations:",
-					"    - project: p1",
+					"    - project: proj-1",
 					"      dataset: d1",
 					"      trace_table: custom_spans",
 				),
@@ -2324,8 +2357,55 @@ func TestExporterSettingsScopedKMSKeys(t *testing.T) {
 		}
 	})
 
-	t.Run("top-level kms_key_name applies to both signals and enabled quarantine", func(t *testing.T) {
+	t.Run("per-signal and quarantine overrides suppress default kms_key_name when auto_create.dataset is false", func(t *testing.T) {
 		s := exporterSettings(t, nil, exporterBlock(
+			"kms_key_name: "+keyDefault,
+			"traces::kms_key_name: "+keyTraces,
+			"quarantine::kms_key_name: "+keyQuar,
+		))
+		sigKeys, qKeys, err := s.ScopedKMSKeys([]Signal{SignalTraces}, true)
+		if err != nil {
+			t.Fatalf("ScopedKMSKeys: %v", err)
+		}
+		if !slices.Equal(sigKeys, []string{keyTraces}) {
+			t.Errorf("signalKeys = %v, want [%s]", sigKeys, keyTraces)
+		}
+		if !slices.Equal(qKeys, []string{keyQuar}) {
+			t.Errorf("quarantineKeys = %v, want [%s]", qKeys, keyQuar)
+		}
+	})
+
+	t.Run("unoverridden signal or quarantine inherits default kms_key_name", func(t *testing.T) {
+		s := exporterSettings(t, nil, exporterBlock(
+			"kms_key_name: "+keyDefault,
+			"traces::kms_key_name: "+keyTraces,
+		))
+		sigKeys, qKeys, err := s.ScopedKMSKeys([]Signal{SignalTraces}, true)
+		if err != nil {
+			t.Fatalf("ScopedKMSKeys([traces], true): %v", err)
+		}
+		if !slices.Equal(sigKeys, []string{keyTraces}) {
+			t.Errorf("signalKeys([traces]) = %v, want [%s]", sigKeys, keyTraces)
+		}
+		if !slices.Equal(qKeys, []string{keyDefault}) {
+			t.Errorf("quarantineKeys = %v, want [%s]", qKeys, keyDefault)
+		}
+
+		sigBoth, qBoth, err := s.ScopedKMSKeys([]Signal{SignalTraces, SignalLogs}, true)
+		if err != nil {
+			t.Fatalf("ScopedKMSKeys([traces, logs], true): %v", err)
+		}
+		if !slices.Equal(sigBoth, []string{keyTraces, keyDefault}) {
+			t.Errorf("signalKeys([traces, logs]) = %v, want [%s %s]", sigBoth, keyTraces, keyDefault)
+		}
+		if !slices.Equal(qBoth, []string{keyDefault}) {
+			t.Errorf("quarantineKeys([traces, logs]) = %v, want [%s]", qBoth, keyDefault)
+		}
+	})
+
+	t.Run("auto_create.dataset true retains default kms_key_name even when overridden", func(t *testing.T) {
+		s := exporterSettings(t, nil, exporterBlock(
+			"auto_create::dataset: true",
 			"kms_key_name: "+keyDefault,
 			"traces::kms_key_name: "+keyTraces,
 			"quarantine::kms_key_name: "+keyQuar,
@@ -2339,6 +2419,89 @@ func TestExporterSettingsScopedKMSKeys(t *testing.T) {
 		}
 		if !slices.Equal(qKeys, []string{keyDefault, keyQuar}) {
 			t.Errorf("quarantineKeys = %v, want [%s %s]", qKeys, keyDefault, keyQuar)
+		}
+	})
+
+	t.Run("unset default kms_key_name skips reading auto_create.dataset", func(t *testing.T) {
+		s := exporterSettings(t, testEnv{}, exporterBlock(
+			"auto_create::dataset: ${env:UNSET_AUTO_CREATE_DATASET}",
+			"traces::kms_key_name: "+keyTraces,
+		))
+		sigKeys, qKeys, err := s.ScopedKMSKeys([]Signal{SignalTraces}, false)
+		if err != nil {
+			t.Fatalf("ScopedKMSKeys: %v", err)
+		}
+		if !slices.Equal(sigKeys, []string{keyTraces}) || len(qKeys) != 0 {
+			t.Errorf("ScopedKMSKeys = (%v, %v), want ([%s], nil)", sigKeys, qKeys, keyTraces)
+		}
+	})
+
+	t.Run("malformed whitespace and comma kms_key_name scalars fail closed without echoing value", func(t *testing.T) {
+		const secretVal = "SUPER_SECRET_KMS_SCALAR_9942"
+		cases := []struct {
+			name        string
+			lines       []string
+			signals     []Signal
+			quarantine  bool
+			wantKeyPath string
+		}{
+			{
+				name:        "whitespace default kms_key_name",
+				lines:       []string{`kms_key_name: "   "`},
+				signals:     []Signal{SignalTraces},
+				quarantine:  false,
+				wantKeyPath: "exporters::bigquery::kms_key_name",
+			},
+			{
+				name:        "comma-separated default kms_key_name",
+				lines:       []string{"kms_key_name: " + keyDefault + "," + keyTraces},
+				signals:     []Signal{SignalTraces},
+				quarantine:  false,
+				wantKeyPath: "exporters::bigquery::kms_key_name",
+			},
+			{
+				name:        "comma suffix in single kms_key_name",
+				lines:       []string{"kms_key_name: " + keyDefault + "," + secretVal},
+				signals:     []Signal{SignalTraces},
+				quarantine:  false,
+				wantKeyPath: "exporters::bigquery::kms_key_name",
+			},
+			{
+				name:        "malformed default kms_key_name rejected even when overridden",
+				lines:       []string{"kms_key_name: " + secretVal, "traces::kms_key_name: " + keyTraces, "quarantine::kms_key_name: " + keyQuar},
+				signals:     []Signal{SignalTraces},
+				quarantine:  true,
+				wantKeyPath: "exporters::bigquery::kms_key_name",
+			},
+			{
+				name:        "whitespace signal kms_key_name",
+				lines:       []string{`traces::kms_key_name: "   "`, "logs::kms_key_name: " + keyDefault},
+				signals:     []Signal{SignalTraces, SignalLogs},
+				quarantine:  false,
+				wantKeyPath: "exporters::bigquery::traces::kms_key_name",
+			},
+			{
+				name:        "malformed quarantine kms_key_name",
+				lines:       []string{"quarantine::kms_key_name: " + secretVal},
+				signals:     []Signal{SignalTraces},
+				quarantine:  true,
+				wantKeyPath: "exporters::bigquery::quarantine::kms_key_name",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				s := exporterSettings(t, nil, exporterBlock(tc.lines...))
+				_, _, err := s.ScopedKMSKeys(tc.signals, tc.quarantine)
+				if err == nil {
+					t.Fatalf("ScopedKMSKeys succeeded for %s, want error", tc.name)
+				}
+				if !strings.Contains(err.Error(), tc.wantKeyPath) {
+					t.Errorf("error = %q, want key path %q", err.Error(), tc.wantKeyPath)
+				}
+				if strings.Contains(err.Error(), secretVal) {
+					t.Errorf("error leaked raw YAML value %q: %v", secretVal, err)
+				}
+			})
 		}
 	})
 }

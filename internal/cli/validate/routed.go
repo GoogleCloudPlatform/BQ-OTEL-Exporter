@@ -61,10 +61,13 @@ func (c *Config) normalizeRoutedDestinations() error {
 			return ""
 		}
 	}
-	seenPhysical := make(map[physicalKey]physicalOwner, len(dests)*len(c.Signals))
+	if err := c.checkDistinctTableNamesForSignals(allSignals); err != nil {
+		return err
+	}
+	seenPhysical := make(map[physicalKey]physicalOwner, len(dests)*len(allSignals))
 	for i := range dests {
 		d := &dests[i]
-		if !projectIDPattern.MatchString(d.Project) {
+		if !routedProjectIDPattern.MatchString(d.Project) {
 			return fmt.Errorf("routed destination[%d]: invalid BigQuery project ID %q", i, d.Project)
 		}
 		if !datasetIDPattern.MatchString(d.Dataset) {
@@ -92,7 +95,7 @@ func (c *Config) normalizeRoutedDestinations() error {
 			id     string
 		}
 		var checked []checkedTable
-		for _, sig := range c.Signals {
+		for _, sig := range allSignals {
 			checked = append(checked, checkedTable{
 				signal: sig,
 				label:  string(sig) + " table",
@@ -150,7 +153,7 @@ func (c *Config) normalizeRoutedDestinations() error {
 	}
 	if c.AutoCreateTables {
 		for _, d := range dests {
-			for _, sig := range c.Signals {
+			for _, sig := range allSignals {
 				tbl := d.tableForSignal(sig, *c)
 				dedupView := tbl + "_dedup"
 				dedupPK := physicalKey{
@@ -163,7 +166,7 @@ func (c *Config) normalizeRoutedDestinations() error {
 						string(sig)+" table", tbl, dedupView, owner.signal, owner.table, d.Project, d.Dataset)
 				}
 				if d.Project == c.Project && strings.EqualFold(d.Dataset, c.Dataset) {
-					for _, defSig := range c.Signals {
+					for _, defSig := range allSignals {
 						defTbl := defaultSignalTable(defSig)
 						if strings.EqualFold(dedupView, defTbl) {
 							return fmt.Errorf("%s %q auto-created dedup view %q collides case-insensitively with default %s table %q in %s.%s",

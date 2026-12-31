@@ -1606,4 +1606,148 @@ func TestConfigDynamicRoutingValidation(t *testing.T) {
 			t.Errorf("stdout did not validate exact-case default routed destination:\n%s", stdout)
 		}
 	})
+
+	t.Run("routed_signals_subset_loads_unselected_tables_for_collision_validation", func(t *testing.T) {
+		t.Run("valid_swapped_traces_and_logs_tables_pass_under_signals_logs", func(t *testing.T) {
+			f := startMultiDatasetFake(t)
+			seedRoutedTenant(t, f, "tenant-a-proj", "tenant_a", "custom_spans", "otel_spans", "otel_metrics")
+			cfgText := bigqueryExporterConfig(
+				"project: "+testProject,
+				"dataset: "+testDataset,
+				"traces:",
+				"  table: custom_spans",
+				"logs:",
+				"  table: otel_spans",
+				"quarantine:",
+				"  enabled: false",
+				"routing:",
+				"  from_resource_attribute: tenant.id",
+				"  allowed_destinations:",
+				"    - alias: tenant-a",
+				"      project: tenant-a-proj",
+				"      dataset: tenant_a",
+			)
+			config := writeCollectorConfig(t, cfgText)
+			code, stdout, stderr := runCommand(t, "-config="+config, "-signals=logs", "-checks=schema")
+			if code != 0 || stderr != "" {
+				t.Fatalf("exit %d, stderr %q, stdout:\n%s; want exit 0", code, stderr, stdout)
+			}
+			if !strings.Contains(stdout, "PASS  schema         logs table (tenant-a-proj.tenant_a.otel_spans)") || !strings.Contains(stdout, "CONFORMANT:") {
+				t.Errorf("stdout did not validate logs table on routed tenant:\n%s", stdout)
+			}
+		})
+
+		t.Run("colliding_unselected_default_tables_rejected_under_signals_logs", func(t *testing.T) {
+			_ = startMultiDatasetFake(t)
+			cfgText := bigqueryExporterConfig(
+				"project: "+testProject,
+				"dataset: "+testDataset,
+				"traces:",
+				"  table: dup_default",
+				"metrics:",
+				"  table: DUP_DEFAULT",
+				"quarantine:",
+				"  enabled: false",
+				"routing:",
+				"  from_resource_attribute: tenant.id",
+				"  allowed_destinations:",
+				"    - alias: tenant-a",
+				"      project: tenant-a-proj",
+				"      dataset: tenant_a",
+			)
+			config := writeCollectorConfig(t, cfgText)
+			code, stdout, stderr := runCommand(t, "-config="+config, "-signals=logs", "-checks=schema")
+			if code != 2 || stdout != "" || !strings.Contains(stderr, "must differ case-insensitively") {
+				t.Fatalf("exit %d, stdout %q, stderr %q; want exit 2 with duplicate table error", code, stdout, stderr)
+			}
+		})
+
+		t.Run("inherited_unselected_traces_table_auto_create_dedup_collision_rejected_under_signals_logs", func(t *testing.T) {
+			_ = startMultiDatasetFake(t)
+			cfgText := bigqueryExporterConfig(
+				"project: "+testProject,
+				"dataset: "+testDataset,
+				"traces:",
+				"  table: foo",
+				"auto_create:",
+				"  tables: true",
+				"quarantine:",
+				"  enabled: false",
+				"routing:",
+				"  from_resource_attribute: tenant.id",
+				"  allowed_destinations:",
+				"    - alias: tenant-a",
+				"      project: tenant-a-proj",
+				"      dataset: tenant_a",
+				"      logs_table: foo_dedup",
+			)
+			config := writeCollectorConfig(t, cfgText)
+			code, stdout, stderr := runCommand(t, "-config="+config, "-signals=logs", "-checks=schema")
+			if code != 2 || stdout != "" || !strings.Contains(stderr, "auto-created dedup view") {
+				t.Fatalf("exit %d, stdout %q, stderr %q; want exit 2 with dedup view collision error", code, stdout, stderr)
+			}
+		})
+	})
+
+	t.Run("invalid_kms_key_name_scalars_rejected_in_non_routed_config_without_echoing_secret", func(t *testing.T) {
+		const (
+			validKey1     = "projects/kms-proj/locations/us/keyRings/r/cryptoKeys/k1"
+			validKey2     = "projects/kms-proj/locations/us/keyRings/r/cryptoKeys/k2"
+			secretInvalid = "SUPER_SECRET_INVALID_KMS_KEY_9942"
+		)
+		cases := []struct {
+			name        string
+			extraLines  []string
+			wantKeyPath string
+		}{
+			{
+				name:        "whitespace_only_default_kms_key_name",
+				extraLines:  []string{`kms_key_name: "   "`},
+				wantKeyPath: "exporters::bigquery::kms_key_name",
+			},
+			{
+				name:        "comma_separated_default_kms_key_name",
+				extraLines:  []string{"kms_key_name: " + validKey1 + "," + validKey2},
+				wantKeyPath: "exporters::bigquery::kms_key_name",
+			},
+			{
+				name:        "whitespace_traces_kms_key_name_with_valid_logs_key",
+				extraLines:  []string{"traces:", `  kms_key_name: "   "`, "logs:", "  kms_key_name: " + validKey1},
+				wantKeyPath: "exporters::bigquery::traces::kms_key_name",
+			},
+			{
+				name:        "malformed_secret_kms_key_name_not_echoed",
+				extraLines:  []string{"kms_key_name: " + secretInvalid},
+				wantKeyPath: "exporters::bigquery::kms_key_name",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_ = startFake(t)
+				lines := append([]string{
+					"project: " + testProject,
+					"dataset: " + testDataset,
+					"quarantine:",
+					"  enabled: false",
+				}, tc.extraLines...)
+				config := writeCollectorConfig(t, bigqueryExporterConfig(lines...))
+				for _, extraArg := range []string{"", "-checks=schema,cmek"} {
+					args := []string{"-config=" + config}
+					if extraArg != "" {
+						args = append(args, extraArg)
+					}
+					code, stdout, stderr := runCommand(t, args...)
+					if code != 2 || stdout != "" {
+						t.Fatalf("args=%v: exit %d, stdout %q, stderr %q; want exit 2", args, code, stdout, stderr)
+					}
+					if !strings.Contains(stderr, tc.wantKeyPath) {
+						t.Errorf("args=%v: stderr = %q, want key path %q", args, stderr, tc.wantKeyPath)
+					}
+					if strings.Contains(stderr, secretInvalid) {
+						t.Errorf("args=%v: stderr leaked raw YAML scalar %q: %q", args, secretInvalid, stderr)
+					}
+				}
+			})
+		}
+	})
 }

@@ -130,7 +130,12 @@ var (
 	// projectIDPattern accepts project IDs, including domain-scoped ones
 	// such as "example.com:my-project".
 	projectIDPattern = regexp.MustCompile(`^([a-z0-9.-]+:)?[a-z0-9][a-z0-9-]*$`)
-	datasetIDPattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+	// routedProjectIDPattern mirrors exporter Config.Validate's projectPattern
+	// for routing.allowed_destinations entries: 6-30 chars starting with a
+	// lowercase letter, with an optional domain prefix (rejecting numeric
+	// project numbers).
+	routedProjectIDPattern = regexp.MustCompile(`^(?:[a-z0-9.-]+\.[a-z]{2,}:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
+	datasetIDPattern       = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 	// tableIDPattern is BigQuery's table name character set: letters,
 	// marks, numbers, connectors (including "_"), dashes, and spaces,
 	// requiring at least one non-space character.
@@ -554,6 +559,10 @@ func (c *Config) normalize() error {
 // colliding pair is reported on one line, in traces, logs, metrics,
 // quarantine order.
 func (c *Config) checkDistinctTableNames() error {
+	return c.checkDistinctTableNamesForSignals(c.Signals)
+}
+
+func (c *Config) checkDistinctTableNamesForSignals(signals []Signal) error {
 	type checkedTable struct{ label, id string }
 	var checked []checkedTable
 	for _, t := range []struct {
@@ -564,7 +573,7 @@ func (c *Config) checkDistinctTableNames() error {
 		{SignalLogs, c.LogsTable},
 		{SignalMetrics, c.MetricsTable},
 	} {
-		if slices.Contains(c.Signals, t.signal) {
+		if slices.Contains(signals, t.signal) {
 			checked = append(checked, checkedTable{string(t.signal) + " table", t.id})
 		}
 	}

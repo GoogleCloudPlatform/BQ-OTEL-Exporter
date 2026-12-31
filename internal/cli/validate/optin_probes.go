@@ -772,7 +772,7 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 			Resource:    v.cfg.Project + "." + v.cfg.Dataset,
 			Status:      StatusFail,
 			Detail:      "could not create BigQuery client for auto-create checks: " + resolved.clientErr.Error(),
-			Remediation: "Verify BigQuery credentials, universe domain, and -rest-endpoint configuration.",
+			Remediation: "Verify BigQuery credentials, universe domain, and -bigquery-endpoint configuration.",
 		})
 		return
 	}

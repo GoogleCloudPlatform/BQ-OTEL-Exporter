@@ -39,6 +39,20 @@ func TestConfigValidateRoutedDestinations(t *testing.T) {
 			wantErr: "invalid BigQuery project ID",
 		},
 		{
+			name: "numeric routed project number rejected",
+			mutate: func(c *Config) {
+				c.RoutedDestinations = []RoutingDestination{{Project: "123456789012", Dataset: "ds"}}
+			},
+			wantErr: "invalid BigQuery project ID",
+		},
+		{
+			name: "short routed project ID rejected",
+			mutate: func(c *Config) {
+				c.RoutedDestinations = []RoutingDestination{{Project: "short", Dataset: "ds"}}
+			},
+			wantErr: "invalid BigQuery project ID",
+		},
+		{
 			name: "invalid routed dataset",
 			mutate: func(c *Config) {
 				c.RoutedDestinations = []RoutingDestination{{Project: "tenant-a", Dataset: "bad.ds"}}
@@ -153,6 +167,81 @@ func TestConfigValidateRoutedDestinations(t *testing.T) {
 				}}
 			},
 			wantErr: "default logs auto-created dedup view",
+		},
+		{
+			name: "same-destination traces vs logs collision rejected under logs-only signals",
+			mutate: func(c *Config) {
+				c.Signals = []Signal{SignalLogs}
+				c.RoutedDestinations = []RoutingDestination{{
+					Project: "tenant-a", Dataset: "ds", TracesTable: "shared_tbl", LogsTable: "SHARED_TBL",
+				}}
+			},
+			wantErr: "must differ case-insensitively",
+		},
+		{
+			name: "same-destination traces vs metrics collision rejected under logs-only signals",
+			mutate: func(c *Config) {
+				c.Signals = []Signal{SignalLogs}
+				c.RoutedDestinations = []RoutingDestination{{
+					Project: "tenant-a", Dataset: "ds", TracesTable: "shared_tbl", MetricsTable: "SHARED_TBL",
+				}}
+			},
+			wantErr: "must differ case-insensitively",
+		},
+		{
+			name: "cross-destination traces vs logs collision rejected under logs-only signals",
+			mutate: func(c *Config) {
+				c.Signals = []Signal{SignalLogs}
+				c.RoutedDestinations = []RoutingDestination{
+					{Alias: "a", Project: "tenant-a", Dataset: "ds", TracesTable: "shared_tbl"},
+					{Alias: "b", Project: "tenant-a", Dataset: "ds", LogsTable: "shared_tbl"},
+				}
+			},
+			wantErr: "must differ case-insensitively",
+		},
+		{
+			name: "routed traces table colliding with quarantine table rejected under logs-only signals",
+			mutate: func(c *Config) {
+				c.Signals = []Signal{SignalLogs}
+				c.RoutedDestinations = []RoutingDestination{{
+					Project: "host-proj", Dataset: "host_ds", TracesTable: "otel_quarantine",
+				}}
+			},
+			wantErr: "quarantine table",
+		},
+		{
+			name: "routed traces dedup view colliding with logs table rejected under logs-only signals",
+			mutate: func(c *Config) {
+				c.Signals = []Signal{SignalLogs}
+				c.AutoCreateTables = true
+				c.RoutedDestinations = []RoutingDestination{{
+					Project: "tenant-a", Dataset: "ds", TracesTable: "foo", LogsTable: "foo_dedup",
+				}}
+			},
+			wantErr: "auto-created dedup view",
+		},
+		{
+			name: "routed logs table colliding with default traces dedup view rejected under logs-only signals",
+			mutate: func(c *Config) {
+				c.Signals = []Signal{SignalLogs}
+				c.AutoCreateTables = true
+				c.RoutedDestinations = []RoutingDestination{{
+					Project: "host-proj", Dataset: "host_ds", TracesTable: "custom_spans", LogsTable: "otel_spans_dedup",
+				}}
+			},
+			wantErr: "default traces auto-created dedup view",
+		},
+		{
+			name: "duplicate default traces and metrics tables rejected in routed mode under logs-only signals",
+			mutate: func(c *Config) {
+				c.Signals = []Signal{SignalLogs}
+				c.TracesTable = "dup_default"
+				c.MetricsTable = "DUP_DEFAULT"
+				c.RoutedDestinations = []RoutingDestination{{
+					Project: "tenant-a", Dataset: "ds", TracesTable: "a_spans", LogsTable: "a_logs", MetricsTable: "a_metrics",
+				}}
+			},
+			wantErr: "must differ case-insensitively",
 		},
 	}
 	for _, tc := range cases {
@@ -892,8 +981,8 @@ func TestRunRoutedCaseSensitiveDatasets(t *testing.T) {
 			Checks:         []Category{CategorySchema},
 			ClientOptions:  []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
 			RoutedDestinations: []RoutingDestination{
-				{Alias: "upper", Project: "tenant-proj", Dataset: "Tenant_DS", TracesTable: "a_spans"},
-				{Alias: "lower", Project: "tenant-proj", Dataset: "tenant_ds", TracesTable: "b_spans"},
+				{Alias: "upper", Project: "tenant-proj", Dataset: "Tenant_DS", TracesTable: "a_spans", LogsTable: "a_logs", MetricsTable: "a_metrics"},
+				{Alias: "lower", Project: "tenant-proj", Dataset: "tenant_ds", TracesTable: "b_spans", LogsTable: "b_logs", MetricsTable: "b_metrics"},
 			},
 		}
 		report, err := Run(context.Background(), cfg)
@@ -996,7 +1085,7 @@ func TestRunRoutedCaseSensitiveDatasets(t *testing.T) {
 			QuarantineKMSKeys: []string{keyQuarantine},
 			ClientOptions:     []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
 			RoutedDestinations: []RoutingDestination{
-				{Alias: "lower", Project: "host-proj", Dataset: "telemetry", TracesTable: "a_spans"},
+				{Alias: "lower", Project: "host-proj", Dataset: "telemetry", TracesTable: "a_spans", LogsTable: "a_logs", MetricsTable: "a_metrics"},
 			},
 		}
 		report, err := Run(context.Background(), cfg)
@@ -2039,6 +2128,9 @@ func TestRunRoutedAutoCreateTableMetadataErrors(t *testing.T) {
 				c.Resource == "tenant-proj.shared_ds" &&
 				strings.Contains(c.Detail, "could not create BigQuery client") {
 				sawClientFail = true
+				if !strings.Contains(c.Remediation, "-bigquery-endpoint") || strings.Contains(c.Remediation, "-rest-endpoint") {
+					t.Errorf("unexpected Remediation = %q, want -bigquery-endpoint and no -rest-endpoint", c.Remediation)
+				}
 			}
 		}
 		if !sawClientFail {
@@ -2047,4 +2139,129 @@ func TestRunRoutedAutoCreateTableMetadataErrors(t *testing.T) {
 			t.Fatalf("expected StatusFail for BigQuery client creation error, got:\n%s", b.String())
 		}
 	})
+}
+
+func TestRunRoutedCMEKFromConfigExcludesOverriddenDefaultKey(t *testing.T) {
+	const (
+		keyHost   = "projects/host-proj/locations/us/keyRings/r/cryptoKeys/host-default"
+		keyTenant = "projects/tenant-proj/locations/us/keyRings/r/cryptoKeys/tenant-sig"
+	)
+	saByProject := map[string]string{
+		"host-proj":   "bq-111111@bigquery-encryption.iam.gserviceaccount.com",
+		"tenant-proj": "bq-222222@bigquery-encryption.iam.gserviceaccount.com",
+	}
+
+	cases := []struct {
+		name              string
+		autoCreateDataset string
+		wantWarns         int
+		wantHostKeyCalls  int
+	}{
+		{
+			name:              "auto_create.dataset false skips host default key on tenant project",
+			autoCreateDataset: "false",
+			wantWarns:         0,
+			wantHostKeyCalls:  1,
+		},
+		{
+			name:              "auto_create.dataset true checks host default key on tenant project",
+			autoCreateDataset: "true",
+			wantWarns:         1,
+			wantHostKeyCalls:  2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := exporterSettings(t, nil, exporterBlock(
+				"project: host-proj",
+				"dataset: quarantine_ds",
+				"kms_key_name: "+keyHost,
+				"auto_create::dataset: "+tc.autoCreateDataset,
+				"traces::kms_key_name: "+keyTenant,
+				"logs::kms_key_name: "+keyTenant,
+				"metrics::kms_key_name: "+keyTenant,
+				"quarantine::enabled: true",
+			))
+			sigKeys, qKeys, err := s.ScopedKMSKeys(allSignals, true)
+			if err != nil {
+				t.Fatalf("ScopedKMSKeys: %v", err)
+			}
+			allKeys, err := s.KMSKeys(allSignals, true)
+			if err != nil {
+				t.Fatalf("KMSKeys: %v", err)
+			}
+
+			var mu sync.Mutex
+			kmsCalls := map[string]int{}
+			bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/serviceAccount") {
+					parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/bigquery/v2/projects/"), "/")
+					proj := parts[0]
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"email": saByProject[proj]})
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			t.Cleanup(bqSrv.Close)
+
+			kmsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				keyPath := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/"), ":getIamPolicy")
+				mu.Lock()
+				kmsCalls[keyPath]++
+				mu.Unlock()
+				var member string
+				switch keyPath {
+				case keyHost:
+					member = "serviceAccount:" + saByProject["host-proj"]
+				case keyTenant:
+					member = "serviceAccount:" + saByProject["tenant-proj"]
+				default:
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"bindings": []map[string]any{{
+						"role":    roleKMSEncrypterDecrypter,
+						"members": []string{member},
+					}},
+				})
+			}))
+			t.Cleanup(kmsSrv.Close)
+
+			report, err := Run(context.Background(), Config{
+				Project:           "host-proj",
+				Dataset:           "quarantine_ds",
+				Signals:           allSignals,
+				Checks:            []Category{CategoryCMEK},
+				KMSKeys:           allKeys,
+				SignalKMSKeys:     sigKeys,
+				QuarantineKMSKeys: qKeys,
+				ClientOptions:     []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+				KMSClientOptions:  []option.ClientOption{option.WithEndpoint(kmsSrv.URL), option.WithoutAuthentication()},
+				RoutedDestinations: []RoutingDestination{
+					{Alias: "t", Project: "tenant-proj", Dataset: "tenant_ds"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if !report.Conforms || report.Summary.Fail != 0 || report.Summary.Pass != 2 || report.Summary.Warn != tc.wantWarns {
+				var b strings.Builder
+				_ = report.WriteText(&b)
+				t.Fatalf("summary = (conforms=%v pass=%d warn=%d fail=%d), want (true, 2, %d, 0):\n%s",
+					report.Conforms, report.Summary.Pass, report.Summary.Warn, report.Summary.Fail, tc.wantWarns, b.String())
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if kmsCalls[keyHost] != tc.wantHostKeyCalls {
+				t.Errorf("kmsCalls[keyHost] = %d, want %d (all=%v)", kmsCalls[keyHost], tc.wantHostKeyCalls, kmsCalls)
+			}
+			if kmsCalls[keyTenant] != 1 {
+				t.Errorf("kmsCalls[keyTenant] = %d, want 1 (all=%v)", kmsCalls[keyTenant], kmsCalls)
+			}
+		})
+	}
 }

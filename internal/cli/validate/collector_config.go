@@ -575,10 +575,10 @@ func (s *ExporterSettings) LimitsOnOversize() (value string, ok bool, err error)
 	}
 }
 
-// KMSKeys returns the unique Cloud KMS key resource names configured across
-// the exporter's default kms_key_name, the checked signals' kms_key_name
-// overrides, and (when enabled) quarantine.kms_key_name. Unchecked signals and
-// disabled quarantine sections are not read.
+// KMSKeys returns the unique effective Cloud KMS key resource names used across
+// the checked signals, enabled quarantine, and (when auto_create.dataset is
+// true) dataset default encryption. Unchecked signals and disabled quarantine
+// sections are not read.
 func (s *ExporterSettings) KMSKeys(signals []Signal, includeQuarantine bool) ([]string, error) {
 	sigKeys, qKeys, err := s.ScopedKMSKeys(signals, includeQuarantine)
 	if err != nil {
@@ -593,20 +593,39 @@ func (s *ExporterSettings) KMSKeys(signals []Signal, includeQuarantine bool) ([]
 	return keys, nil
 }
 
-// ScopedKMSKeys returns the Cloud KMS key resource names separated by role:
-// signalKeys includes the exporter's default kms_key_name (which also sets
-// dataset default encryption) and the checked signals' kms_key_name overrides;
-// quarantineKeys includes the exporter's default kms_key_name and
-// quarantine.kms_key_name when includeQuarantine is true.
+func (s *ExporterSettings) validateKMSKeyField(val string, path ...string) error {
+	if strings.ContainsRune(val, ',') || validateKMSKey(val) != nil {
+		return fmt.Errorf("%s is not a valid Cloud KMS crypto key resource name: want projects/{project}/locations/{location}/keyRings/{keyRing}/cryptoKeys/{cryptoKey}", s.keyName(path...))
+	}
+	return nil
+}
+
+// ScopedKMSKeys returns the effective Cloud KMS key resource names separated by
+// role: signalKeys holds the effective key for each checked signal (its own
+// kms_key_name override, or the exporter's default kms_key_name when unset),
+// and quarantineKeys holds quarantine's effective key when includeQuarantine is
+// true. When auto_create.dataset is true, the top-level kms_key_name is also
+// retained because dataset creation configures DefaultEncryptionConfig with it.
 func (s *ExporterSettings) ScopedKMSKeys(signals []Signal, includeQuarantine bool) (signalKeys, quarantineKeys []string, err error) {
 	defaultKey, hasDefault, err := s.optional("kms_key_name")
 	if err != nil {
 		return nil, nil, err
 	}
 	if hasDefault {
-		signalKeys = append(signalKeys, defaultKey)
-		if includeQuarantine {
-			quarantineKeys = append(quarantineKeys, defaultKey)
+		if err := s.validateKMSKeyField(defaultKey, "kms_key_name"); err != nil {
+			return nil, nil, err
+		}
+		autoCreateDataset, err := s.boolean("auto_create", "dataset")
+		if err != nil {
+			return nil, nil, err
+		}
+		if autoCreateDataset {
+			if len(signals) > 0 {
+				signalKeys = append(signalKeys, defaultKey)
+			}
+			if includeQuarantine {
+				quarantineKeys = append(quarantineKeys, defaultKey)
+			}
 		}
 	}
 	for _, sig := range []Signal{SignalTraces, SignalLogs, SignalMetrics} {
@@ -617,8 +636,17 @@ func (s *ExporterSettings) ScopedKMSKeys(signals []Signal, includeQuarantine boo
 		if err != nil {
 			return nil, nil, err
 		}
-		if ok && !slices.Contains(signalKeys, val) {
-			signalKeys = append(signalKeys, val)
+		if ok {
+			if err := s.validateKMSKeyField(val, string(sig), "kms_key_name"); err != nil {
+				return nil, nil, err
+			}
+		}
+		key := val
+		if !ok && hasDefault {
+			key = defaultKey
+		}
+		if key != "" && !slices.Contains(signalKeys, key) {
+			signalKeys = append(signalKeys, key)
 		}
 	}
 	if includeQuarantine {
@@ -626,8 +654,17 @@ func (s *ExporterSettings) ScopedKMSKeys(signals []Signal, includeQuarantine boo
 		if err != nil {
 			return nil, nil, err
 		}
-		if ok && !slices.Contains(quarantineKeys, val) {
-			quarantineKeys = append(quarantineKeys, val)
+		if ok {
+			if err := s.validateKMSKeyField(val, "quarantine", "kms_key_name"); err != nil {
+				return nil, nil, err
+			}
+		}
+		key := val
+		if !ok && hasDefault {
+			key = defaultKey
+		}
+		if key != "" && !slices.Contains(quarantineKeys, key) {
+			quarantineKeys = append(quarantineKeys, key)
 		}
 	}
 	return signalKeys, quarantineKeys, nil
@@ -949,7 +986,7 @@ func (s *ExporterSettings) validateRoutingDestination(itemPrefix string, d Routi
 		return fmt.Errorf("%s must not be empty", s.keyName("routing", itemPrefix, "project"))
 	case strings.Contains(d.Project, "*"):
 		return fmt.Errorf("%s must not contain wildcards", s.keyName("routing", itemPrefix, "project"))
-	case !projectIDPattern.MatchString(d.Project):
+	case !routedProjectIDPattern.MatchString(d.Project):
 		return fmt.Errorf("%s is not a valid BigQuery project ID", s.keyName("routing", itemPrefix, "project"))
 	}
 	switch {
