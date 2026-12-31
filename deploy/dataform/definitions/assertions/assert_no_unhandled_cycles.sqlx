@@ -15,7 +15,13 @@
  * Spans are compared by (trace_id, service_name, span_id), the identity the
  * trajectory canonicalizes on. Both staged and emitted spans are read across
  * the 24-hour context window anchored at stg_run_window.window_start
- * (window_start - 24h), matching the trajectory mart's recursion reach.
+ * (window_start - 24h), matching the trajectory mart's recursion reach, plus a
+ * bounded 7-day lookback in stg_spans_dedup before context_start
+ * ([context_start - 7 days, context_start)) to exclude cross-window duplicate
+ * redeliveries from staged and flag any emitted mart row that is dominated by
+ * an earlier staged row (or any duplicate multi-row emitted span absent from
+ * staged, while allowing valid single-row expired protected mart rows) as
+ * span_in_trajectory_more_than_once.
  */
 config {
   type: "assertion",
@@ -24,30 +30,75 @@ config {
   description: "Fails when a span staged in the 24-hour context window anchored at stg_run_window.window_start is missing from, or repeated in, the trajectory mart."
 }
 
-WITH staged AS (
-  SELECT DISTINCT
-    trace_id,
-    service_name,
-    span_id
-  FROM ${ref("stg_spans_dedup")}
-  WHERE start_time >= TIMESTAMP_SUB(
-    (SELECT rw.window_start FROM ${ref("stg_run_window")} AS rw),
-    INTERVAL 24 HOUR
+WITH
+  staged_raw AS (
+    SELECT DISTINCT
+      s.trace_id,
+      s.service_name,
+      s.span_id
+    FROM ${ref("stg_spans_dedup")} AS s
+    WHERE s.start_time >= TIMESTAMP_SUB(
+      (SELECT rw.window_start FROM ${ref("stg_run_window")} AS rw),
+      INTERVAL 24 HOUR
+    )
+  ),
+  emitted AS (
+    SELECT
+      trace_id,
+      service_name,
+      span_id,
+      COUNT(*) AS emitted_rows
+    FROM ${ref("m_gen_ai_agent_trajectory")}
+    WHERE start_time >= TIMESTAMP_SUB(
+      (SELECT rw.window_start FROM ${ref("stg_run_window")} AS rw),
+      INTERVAL 24 HOUR
+    )
+    GROUP BY trace_id, service_name, span_id
+  ),
+  prior_candidates AS (
+    SELECT trace_id, service_name, span_id FROM staged_raw
+    UNION DISTINCT
+    SELECT trace_id, service_name, span_id FROM emitted
+  ),
+  prior_dominated_spans AS (
+    SELECT DISTINCT
+      k.trace_id,
+      k.service_name,
+      k.span_id
+    FROM prior_candidates AS k
+    WHERE EXISTS (
+      SELECT 1
+      FROM ${ref("stg_spans_dedup")} AS prior
+      WHERE prior.start_time >= TIMESTAMP_SUB(
+        TIMESTAMP_SUB(
+          (SELECT rw.window_start FROM ${ref("stg_run_window")} AS rw),
+          INTERVAL 24 HOUR
+        ),
+        INTERVAL 7 DAY
+      )
+        AND prior.start_time < TIMESTAMP_SUB(
+          (SELECT rw.window_start FROM ${ref("stg_run_window")} AS rw),
+          INTERVAL 24 HOUR
+        )
+        AND prior.trace_id = k.trace_id
+        AND prior.service_name IS NOT DISTINCT FROM k.service_name
+        AND prior.span_id = k.span_id
+    )
+  ),
+  staged AS (
+    SELECT
+      s.trace_id,
+      s.service_name,
+      s.span_id
+    FROM staged_raw AS s
+    WHERE NOT EXISTS (
+      SELECT 1
+      FROM prior_dominated_spans AS prior
+      WHERE prior.trace_id = s.trace_id
+        AND prior.service_name IS NOT DISTINCT FROM s.service_name
+        AND prior.span_id = s.span_id
+    )
   )
-),
-emitted AS (
-  SELECT
-    trace_id,
-    service_name,
-    span_id,
-    COUNT(*) AS emitted_rows
-  FROM ${ref("m_gen_ai_agent_trajectory")}
-  WHERE start_time >= TIMESTAMP_SUB(
-    (SELECT rw.window_start FROM ${ref("stg_run_window")} AS rw),
-    INTERVAL 24 HOUR
-  )
-  GROUP BY trace_id, service_name, span_id
-)
 SELECT
   staged.trace_id,
   staged.service_name,
@@ -61,3 +112,28 @@ LEFT JOIN emitted
   AND staged.span_id = emitted.span_id
 WHERE emitted.emitted_rows IS NULL
   OR emitted.emitted_rows != 1
+UNION ALL
+SELECT
+  emitted.trace_id,
+  emitted.service_name,
+  emitted.span_id,
+  emitted.emitted_rows,
+  'span_in_trajectory_more_than_once' AS violation
+FROM emitted
+WHERE EXISTS (
+  SELECT 1
+  FROM prior_dominated_spans AS prior
+  WHERE prior.trace_id = emitted.trace_id
+    AND prior.service_name IS NOT DISTINCT FROM emitted.service_name
+    AND prior.span_id = emitted.span_id
+)
+  OR (
+    emitted.emitted_rows > 1
+    AND NOT EXISTS (
+      SELECT 1
+      FROM staged AS s
+      WHERE s.trace_id = emitted.trace_id
+        AND s.service_name IS NOT DISTINCT FROM emitted.service_name
+        AND s.span_id = emitted.span_id
+    )
+  )
