@@ -53,7 +53,61 @@ var (
 		"metric_type",
 		"point_fingerprint",
 	}
+	quarantineClusteringColumns = []string{
+		"signal",
+		"error_code",
+		"service_name",
+	}
 )
+
+func validateBigQueryTableRef(project, dataset, table string) error {
+	if !ddlProjectPattern.MatchString(project) {
+		return fmt.Errorf("invalid BigQuery project identifier %q", project)
+	}
+	if !ddlIdentPattern.MatchString(dataset) {
+		return fmt.Errorf("invalid BigQuery dataset identifier %q", dataset)
+	}
+	if !ddlIdentPattern.MatchString(table) {
+		return fmt.Errorf("invalid BigQuery table identifier %q", table)
+	}
+	return nil
+}
+
+func validateQuarantineClustering(cols []string) error {
+	if len(cols) == 0 {
+		return nil
+	}
+	if len(cols) > MaxClusteringColumns {
+		return fmt.Errorf("clustering supports at most %d columns, got %d (%v)", MaxClusteringColumns, len(cols), cols)
+	}
+	allowedSet := make(map[string]struct{}, len(quarantineClusteringColumns))
+	for _, col := range quarantineClusteringColumns {
+		allowedSet[col] = struct{}{}
+	}
+	fieldTypes := make(map[string]storagepb.TableFieldSchema_Type, len(QuarantineTableSchema().GetFields()))
+	for _, f := range QuarantineTableSchema().GetFields() {
+		fieldTypes[f.GetName()] = f.GetType()
+	}
+	seen := make(map[string]struct{}, len(cols))
+	for _, col := range cols {
+		if col == "" {
+			return fmt.Errorf("clustering column must not be empty (allowed columns: %s)", strings.Join(quarantineClusteringColumns, ", "))
+		}
+		if _, dup := seen[col]; dup {
+			return fmt.Errorf("duplicate clustering column %q", col)
+		}
+		seen[col] = struct{}{}
+		if _, ok := allowedSet[col]; !ok {
+			if typ, exists := fieldTypes[col]; exists && typ == storagepb.TableFieldSchema_JSON {
+				return fmt.Errorf("clustering column %q has type JSON and is rejected by BigQuery; allowed quarantine columns: %s",
+					col, strings.Join(quarantineClusteringColumns, ", "))
+			}
+			return fmt.Errorf("clustering column %q is outside the quarantine table's allowed clustering columns (allowed: %s)",
+				col, strings.Join(quarantineClusteringColumns, ", "))
+		}
+	}
+	return nil
+}
 
 // SearchIndexConfig configures the single create-only BigQuery search index
 // on a signal table (one index per base table, one analyzer per index).
@@ -289,14 +343,8 @@ func ValidateSearchIndexConfig(in *storagepb.TableSchema, cfg SearchIndexConfig)
 func BuildSearchIndexDDL(
 	in *storagepb.TableSchema, project, dataset, table string, cfg SearchIndexConfig,
 ) (string, error) {
-	if !ddlProjectPattern.MatchString(project) {
-		return "", fmt.Errorf("invalid BigQuery project identifier %q", project)
-	}
-	if !ddlIdentPattern.MatchString(dataset) {
-		return "", fmt.Errorf("invalid BigQuery dataset identifier %q", dataset)
-	}
-	if !ddlIdentPattern.MatchString(table) {
-		return "", fmt.Errorf("invalid BigQuery table identifier %q", table)
+	if err := validateBigQueryTableRef(project, dataset, table); err != nil {
+		return "", err
 	}
 	if err := ValidateSearchIndexConfig(in, cfg); err != nil {
 		return "", err
@@ -425,6 +473,13 @@ func QuarantineDestinationMetadataForContract(c Contract, opts DestinationOption
 	if err := validatePartitionExpirationDays(opts.PartitionExpirationDays); err != nil {
 		return nil, err
 	}
+	granularity, err := ValidatePartitionGranularity(string(opts.PartitionGranularity))
+	if err != nil {
+		return nil, err
+	}
+	if err := validateQuarantineClustering(opts.Clustering); err != nil {
+		return nil, err
+	}
 	bqs, err := ToBigQuery(QuarantineTableSchemaForContract(c))
 	if err != nil {
 		return nil, err
@@ -433,15 +488,23 @@ func QuarantineDestinationMetadataForContract(c Contract, opts DestinationOption
 	if opts.PartitionExpirationDays > 0 {
 		expiration = time.Duration(opts.PartitionExpirationDays) * 24 * time.Hour
 	}
+	partType := bq.DayPartitioningType
+	if granularity != "" {
+		partType = granularity
+	}
+	clustering := slices.Clone(quarantineClusteringColumns)
+	if len(opts.Clustering) > 0 {
+		clustering = slices.Clone(opts.Clustering)
+	}
 	md := &bq.TableMetadata{
 		Schema:                 bqs,
 		RequirePartitionFilter: opts.RequirePartitionFilter,
 		TimePartitioning: &bq.TimePartitioning{
-			Type:       bq.DayPartitioningType,
+			Type:       partType,
 			Field:      "ingest_time",
 			Expiration: expiration,
 		},
-		Clustering: &bq.Clustering{Fields: []string{"signal", "error_code", "service_name"}},
+		Clustering: &bq.Clustering{Fields: clustering},
 	}
 	if err := applyGovernanceOptionsForContract(md, opts, c); err != nil {
 		return nil, err
@@ -876,10 +939,11 @@ func fieldsFromBigQuery(in bq.Schema) ([]*storagepb.TableFieldSchema, error) {
 	return out, nil
 }
 
-// CompatibilityDifferences reports missing or incompatible fields in have,
-// matching column names case-insensitively as BigQuery does. Extra destination
-// fields are allowed because older exporters leave additive nullable columns
-// unset.
+// CompatibilityDifferences reports missing, incompatible, or duplicate ASCII
+// case-insensitive fields in have, matching column names case-insensitively as
+// BigQuery does. Extra destination fields are allowed because older exporters
+// leave additive nullable columns unset, provided they are not REQUIRED and do
+// not introduce duplicate case-insensitive column names.
 func CompatibilityDifferences(want, have *storagepb.TableSchema) []string {
 	if want == nil {
 		return nil
@@ -898,16 +962,20 @@ func CompatibilityDifferences(want, have *storagepb.TableSchema) []string {
 // table path.
 func fieldDifferences(prefix, havePrefix string, want, have []*storagepb.TableFieldSchema) []string {
 	byName := make(map[string]*storagepb.TableFieldSchema, len(have))
+	var differences []string
 	for _, field := range have {
-		if field != nil {
-			key := asciiLower(field.GetName())
-			if _, exists := byName[key]; !exists {
-				byName[key] = field
-			}
+		if field == nil {
+			continue
 		}
+		key := asciiLower(field.GetName())
+		if first, exists := byName[key]; exists {
+			havePath := strings.TrimPrefix(havePrefix+"."+field.GetName(), ".")
+			differences = append(differences, fmt.Sprintf("%s is a duplicate column (conflicts with %q)", havePath, first.GetName()))
+			continue
+		}
+		byName[key] = field
 	}
 	wantedNames := make(map[string]bool, len(want))
-	var differences []string
 	for _, expected := range want {
 		if expected == nil {
 			continue
@@ -966,11 +1034,37 @@ func fieldDifferences(prefix, havePrefix string, want, have []*storagepb.TableFi
 			fieldDifferences(path, havePath, expected.GetFields(), actual.GetFields())...)
 	}
 	for _, actual := range have {
-		if actual == nil || wantedNames[asciiLower(actual.GetName())] || actual.GetMode() != storagepb.TableFieldSchema_REQUIRED {
+		if actual == nil || wantedNames[asciiLower(actual.GetName())] {
 			continue
 		}
 		havePath := strings.TrimPrefix(havePrefix+"."+actual.GetName(), ".")
-		differences = append(differences, havePath+" is an extra REQUIRED field")
+		if actual.GetMode() == storagepb.TableFieldSchema_REQUIRED {
+			differences = append(differences, havePath+" is an extra REQUIRED field")
+		}
+		if len(actual.GetFields()) > 0 {
+			differences = append(differences, duplicateFieldDifferences(havePath, actual.GetFields())...)
+		}
+	}
+	return differences
+}
+
+func duplicateFieldDifferences(havePrefix string, fields []*storagepb.TableFieldSchema) []string {
+	seen := make(map[string]string, len(fields))
+	var differences []string
+	for _, field := range fields {
+		if field == nil {
+			continue
+		}
+		havePath := strings.TrimPrefix(havePrefix+"."+field.GetName(), ".")
+		key := asciiLower(field.GetName())
+		if first, exists := seen[key]; exists {
+			differences = append(differences, fmt.Sprintf("%s is a duplicate column (conflicts with %q)", havePath, first))
+		} else {
+			seen[key] = field.GetName()
+		}
+		if len(field.GetFields()) > 0 {
+			differences = append(differences, duplicateFieldDifferences(havePath, field.GetFields())...)
+		}
 	}
 	return differences
 }
