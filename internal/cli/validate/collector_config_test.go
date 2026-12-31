@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"go.opentelemetry.io/collector/confmap"
+	"go.yaml.in/yaml/v3"
 
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 )
@@ -1648,6 +1649,152 @@ exporters:
 		}
 	})
 
+	t.Run("symmetric disjoint parent mappings and :: leaves succeed and match confmap", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			exporterID string
+			yamlCfg    string
+			wantProj   string
+			wantDS     string
+			wantLogs   string
+			wantExp    int
+		}{
+			{
+				name:       "root_in_exporters_leaf_in_top_delimited",
+				exporterID: "bigquery/prod",
+				yamlCfg: `
+exporters::bigquery/prod::dataset: prod_ds
+exporters:
+  bigquery/prod:
+    project: prod-proj
+`,
+				wantProj: "prod-proj",
+				wantDS:   "prod_ds",
+			},
+			{
+				name:       "root_in_top_delimited_leaf_in_exporters",
+				exporterID: "bigquery/prod",
+				yamlCfg: `
+exporters::bigquery/prod:
+  project: prod-proj
+exporters:
+  bigquery/prod::dataset: prod_ds
+`,
+				wantProj: "prod-proj",
+				wantDS:   "prod_ds",
+			},
+			{
+				name:       "nested_map_in_exporters_leaf_in_top_delimited",
+				exporterID: "bigquery",
+				yamlCfg: `
+exporters:
+  bigquery::logs:
+    partition_expiration_days: 30
+exporters::bigquery::logs::table: custom_logs
+`,
+				wantLogs: "custom_logs",
+				wantExp:  30,
+			},
+			{
+				name:       "nested_map_in_top_delimited_leaf_in_exporters",
+				exporterID: "bigquery",
+				yamlCfg: `
+exporters:
+  bigquery::logs::table: custom_logs
+exporters::bigquery::logs:
+  partition_expiration_days: 30
+`,
+				wantLogs: "custom_logs",
+				wantExp:  30,
+			},
+			{
+				name:       "nested_explicit_logs_map_inside_top_delimited_root_after_exporters_leaf",
+				exporterID: "bigquery",
+				yamlCfg: `
+exporters:
+  bigquery::logs::table: custom_logs
+exporters::bigquery:
+  project: sym-proj
+  logs:
+    partition_expiration_days: 30
+`,
+				wantProj: "sym-proj",
+				wantLogs: "custom_logs",
+				wantExp:  30,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				s, err := parseExporterSettings([]byte(tc.yamlCfg), tc.exporterID, testEnv{}.lookup)
+				if err != nil {
+					t.Fatalf("parseExporterSettings: %v", err)
+				}
+				var rawRoot map[string]any
+				if err := yaml.Unmarshal([]byte(tc.yamlCfg), &rawRoot); err != nil {
+					t.Fatalf("yaml.Unmarshal: %v", err)
+				}
+				var otelRoot struct {
+					Exporters map[string]*bigqueryexporter.Config `mapstructure:"exporters"`
+				}
+				if err := confmap.NewFromStringMap(rawRoot).Unmarshal(&otelRoot); err != nil {
+					t.Fatalf("otel confmap Unmarshal: %v", err)
+				}
+				otelCfg := otelRoot.Exporters[tc.exporterID]
+				if otelCfg == nil {
+					t.Fatalf("otel confmap missing exporter %q in %+v", tc.exporterID, otelRoot.Exporters)
+				}
+				parsedCfg := &bigqueryexporter.Config{}
+				if err := confmap.NewFromStringMap(s.block).Unmarshal(parsedCfg); err != nil {
+					t.Fatalf("parsed block confmap Unmarshal: %v", err)
+				}
+				if tc.wantProj != "" {
+					if p, _, err := s.Project(); err != nil || p != tc.wantProj || otelCfg.Project != tc.wantProj {
+						t.Errorf("project = (%q, %v), otel=%q, want %q", p, err, otelCfg.Project, tc.wantProj)
+					}
+				}
+				if tc.wantDS != "" {
+					if d, _, err := s.Dataset(); err != nil || d != tc.wantDS || otelCfg.Dataset != tc.wantDS {
+						t.Errorf("dataset = (%q, %v), otel=%q, want %q", d, err, otelCfg.Dataset, tc.wantDS)
+					}
+				}
+				if tc.wantLogs != "" {
+					if tbl, _, err := s.LogsTable(); err != nil || tbl != tc.wantLogs || otelCfg.Logs.Table != tc.wantLogs {
+						t.Errorf("logs.table = (%q, %v), otel=%q, want %q", tbl, err, otelCfg.Logs.Table, tc.wantLogs)
+					}
+				}
+				if tc.wantExp != 0 {
+					if parsedCfg.Logs.PartitionExpirationDays != tc.wantExp || otelCfg.Logs.PartitionExpirationDays != tc.wantExp {
+						t.Errorf("logs.partition_expiration_days parsed=%d otel=%d, want %d",
+							parsedCfg.Logs.PartitionExpirationDays, otelCfg.Logs.PartitionExpirationDays, tc.wantExp)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("sibling :: leaf keys under same parent succeed and match confmap", func(t *testing.T) {
+		const yamlCfg = `
+exporters::bigquery::project: sibling-proj
+exporters::bigquery::dataset: sibling_ds
+exporters::bigquery::logs::table: custom_logs
+exporters::bigquery::logs::partition_expiration_days: 30
+`
+		s, err := parseExporterSettings([]byte(yamlCfg), "", testEnv{}.lookup)
+		if err != nil {
+			t.Fatalf("parseExporterSettings: %v", err)
+		}
+		if tbl, _, err := s.LogsTable(); err != nil || tbl != "custom_logs" {
+			t.Errorf("LogsTable() = (%q, %v), want custom_logs", tbl, err)
+		}
+		cfg := &bigqueryexporter.Config{}
+		if err := confmap.NewFromStringMap(s.block).Unmarshal(cfg); err != nil {
+			t.Fatalf("confmap unmarshal failed: %v", err)
+		}
+		if cfg.Logs.Table != "custom_logs" || cfg.Logs.PartitionExpirationDays != 30 {
+			t.Errorf("confmap parity mismatch: logs=%+v", cfg.Logs)
+		}
+	})
+
 	t.Run("unsupported delimited credentials and endpoint keys fail closed without leaking secrets", func(t *testing.T) {
 		const secret = "INLINE_SECRET_MATERIAL_9991"
 		cases := []struct {
@@ -1769,6 +1916,57 @@ func TestExporterSettingsConfmapDoubleColonFailClosed(t *testing.T) {
 			name:    "colliding top-level and exporters map leaf",
 			yaml:    "exporters::bigquery::project: " + secret + "\nexporters:\n  bigquery:\n    project: " + secret + "\n",
 			wantErr: "exporters::bigquery::project is defined more than once",
+		},
+		{
+			name:    "overlapping top-level :: map and nested exporter logs map",
+			yaml:    "exporters::bigquery::logs:\n  partition_expiration_days: 30\n  secret_note: " + secret + "\nexporters:\n  bigquery:\n    logs:\n      table: custom_logs\n",
+			wantErr: "exporters::bigquery::logs is defined more than once",
+		},
+		{
+			name:    "overlapping exporter-level :: logs map and top-level exporters::bigquery nested logs map",
+			yaml:    "exporters:\n  bigquery::logs:\n    partition_expiration_days: 30\nexporters::bigquery:\n  logs:\n    table: " + secret + "\n",
+			wantErr: "exporters::bigquery::logs is defined more than once",
+		},
+		{
+			name:    "duplicate leaf when explicit :: map arrives after :: leaf",
+			yaml:    "exporters:\n  bigquery::logs::table: " + secret + "\nexporters::bigquery::logs:\n  table: " + secret + "-2\n",
+			wantErr: "exporters::bigquery::logs::table is defined more than once",
+		},
+		{
+			name:    "duplicate leaf when explicit root map arrives after :: leaf",
+			yaml:    "exporters:\n  bigquery::dataset: " + secret + "\nexporters::bigquery:\n  dataset: " + secret + "-2\n",
+			wantErr: "exporters::bigquery::dataset is defined more than once",
+		},
+		{
+			name:    "null top-level exporter after exporter-level :: leaf",
+			yaml:    "exporters:\n  bigquery::project: " + secret + "\nexporters::bigquery: null\n",
+			wantErr: "exporters::bigquery is defined as both a mapping and a non-mapping value",
+		},
+		{
+			name:    "null exporter-level exporter before top-level :: leaf",
+			yaml:    "exporters:\n  bigquery: null\nexporters::bigquery::project: " + secret + "\n",
+			wantErr: "exporters::bigquery is defined as both a mapping and a non-mapping value",
+		},
+		{
+			name:    "overlapping top-level exporters::bigquery map and exporters.bigquery map",
+			yaml:    "exporters::bigquery:\n  dataset: " + secret + "\nexporters:\n  bigquery:\n    project: p\n",
+			wantErr: "exporters::bigquery is defined more than once",
+		},
+		{
+			name: "overlapping nested :: map inside exporter block",
+			yaml: exporterBlock(
+				"logs:",
+				"  nested:",
+				"    table: custom_logs",
+				"logs::nested:",
+				"  secret_note: "+secret,
+			),
+			wantErr: "exporters::bigquery::logs::nested is defined more than once",
+		},
+		{
+			name:    "overlapping exporter-level :: map and top-level :: map",
+			yaml:    "exporters:\n  bigquery::logs:\n    table: custom_logs\nexporters::bigquery::logs:\n  secret_note: " + secret + "\n",
+			wantErr: "exporters::bigquery::logs is defined more than once",
 		},
 		{
 			name: "null vs mapping collision on credentials",

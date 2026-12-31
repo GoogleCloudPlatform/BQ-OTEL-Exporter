@@ -278,33 +278,32 @@ func collectBigQueryExporterEntries(root map[string]any) (map[string][]exporterR
 // a freshly allocated, confmap-normalized mapping without mutating input maps.
 func buildExporterBlock(selected string, entries []exporterRawEntry) (map[string]any, error) {
 	prefix := "exporters::" + selected
+	b := newConfmapBuilder()
 	var (
-		block    map[string]any
-		hasNull  bool
-		hasValue bool
+		block   map[string]any
+		hasNull bool
 	)
 	for _, entry := range entries {
 		if len(entry.subParts) == 0 {
 			switch val := entry.value.(type) {
 			case nil:
-				if hasValue || hasNull {
+				if hasNull {
 					return nil, fmt.Errorf("%s is defined more than once", prefix)
+				}
+				if block != nil {
+					return nil, fmt.Errorf("%s is defined as both a mapping and a non-mapping value", prefix)
 				}
 				hasNull = true
 			case map[string]any:
 				if hasNull {
 					return nil, fmt.Errorf("%s is defined as both a mapping and a non-mapping value", prefix)
 				}
-				expanded, err := expandConfmapMap(val, prefix, 1)
-				if err != nil {
-					return nil, err
-				}
 				if block == nil {
-					block = expanded
-				} else if err := mergeConfmapMaps(block, expanded, prefix, 1); err != nil {
+					block = map[string]any{}
+				}
+				if err := b.mergeRawMap(block, val, prefix, 1); err != nil {
 					return nil, err
 				}
-				hasValue = true
 			default:
 				return nil, fmt.Errorf("%s is not a mapping", prefix)
 			}
@@ -313,18 +312,12 @@ func buildExporterBlock(selected string, entries []exporterRawEntry) (map[string
 		if hasNull {
 			return nil, fmt.Errorf("%s is defined as both a mapping and a non-mapping value", prefix)
 		}
-		leafPrefix := prefix + "::" + strings.Join(entry.subParts, "::")
-		expandedVal, err := expandConfmapValue(entry.value, leafPrefix, len(entry.subParts)+1)
-		if err != nil {
-			return nil, err
-		}
 		if block == nil {
 			block = map[string]any{}
 		}
-		if err := insertConfmapPath(block, entry.subParts, expandedVal, prefix, 1); err != nil {
+		if err := b.insertRawPath(block, entry.subParts, entry.value, prefix, 1); err != nil {
 			return nil, err
 		}
-		hasValue = true
 	}
 	return block, nil
 }
@@ -344,55 +337,46 @@ func splitConfmapKey(key, prefix string) ([]string, error) {
 	return parts, nil
 }
 
-// expandConfmapValue recursively expands "::"-delimited mapping keys in fresh
-// maps and slices without mutating YAML-decoded inputs (which may share alias
-// nodes) and without expanding ${...} references.
-func expandConfmapValue(v any, prefix string, depth int) (any, error) {
-	if depth > maxConfmapDepth {
-		return nil, fmt.Errorf("%s exceeds maximum nesting depth", prefix)
-	}
-	switch val := v.(type) {
-	case map[string]any:
-		return expandConfmapMap(val, prefix, depth)
-	case []any:
-		out := make([]any, len(val))
-		for i, elem := range val {
-			expanded, err := expandConfmapValue(elem, fmt.Sprintf("%s[%d]", prefix, i), depth+1)
-			if err != nil {
-				return nil, err
-			}
-			out[i] = expanded
-		}
-		return out, nil
-	default:
-		return v, nil
-	}
+// confmapBuilder recursively expands "::"-delimited mapping keys into freshly
+// allocated maps and slices without mutating YAML-decoded inputs (which may
+// share alias nodes) and without expanding ${...} references.
+//
+// explicitMaps records canonical paths where a YAML mapping was explicitly
+// declared, distinguishing them from intermediate container maps auto-created
+// while walking deeper "::" paths. That allows disjoint parent mappings and
+// child "::" leaves to combine cleanly regardless of key or section order
+// while failing closed whenever two explicit mappings target the same path.
+type confmapBuilder struct {
+	explicitMaps map[string]bool
 }
 
-func expandConfmapMap(src map[string]any, prefix string, depth int) (map[string]any, error) {
+func newConfmapBuilder() *confmapBuilder {
+	return &confmapBuilder{explicitMaps: map[string]bool{}}
+}
+
+func (b *confmapBuilder) mergeRawMap(dst, src map[string]any, prefix string, depth int) error {
 	if depth > maxConfmapDepth {
-		return nil, fmt.Errorf("%s exceeds maximum nesting depth", prefix)
+		return fmt.Errorf("%s exceeds maximum nesting depth", prefix)
 	}
-	dst := make(map[string]any, len(src))
+	if b.explicitMaps[prefix] {
+		return fmt.Errorf("%s is defined more than once", prefix)
+	}
+	b.explicitMaps[prefix] = true
 	for _, k := range slices.Sorted(maps.Keys(src)) {
 		parts, err := splitConfmapKey(k, prefix)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		childPrefix := prefix + "::" + strings.Join(parts, "::")
-		expandedVal, err := expandConfmapValue(src[k], childPrefix, depth+len(parts))
-		if err != nil {
-			return nil, err
-		}
-		if err := insertConfmapPath(dst, parts, expandedVal, prefix, depth); err != nil {
-			return nil, err
+		if err := b.insertRawPath(dst, parts, src[k], prefix, depth); err != nil {
+			return err
 		}
 	}
-	return dst, nil
+	return nil
 }
 
-func insertConfmapPath(dst map[string]any, parts []string, val any, prefix string, depth int) error {
-	if depth+len(parts) > maxConfmapDepth {
+func (b *confmapBuilder) insertRawPath(dst map[string]any, parts []string, rawVal any, prefix string, depth int) error {
+	leafDepth := depth + len(parts)
+	if leafDepth > maxConfmapDepth {
 		return fmt.Errorf("%s exceeds maximum nesting depth", prefix)
 	}
 	cur := dst
@@ -414,36 +398,62 @@ func insertConfmapPath(dst map[string]any, parts []string, val any, prefix strin
 	}
 	leaf := parts[len(parts)-1]
 	leafPrefix := pathPrefix + "::" + leaf
-	return mergeConfmapEntry(cur, leaf, val, leafPrefix, depth+len(parts))
-}
 
-func mergeConfmapEntry(dst map[string]any, key string, val any, keyPrefix string, depth int) error {
-	existing, exists := dst[key]
+	if rawMap, isMap := rawVal.(map[string]any); isMap {
+		existing, exists := cur[leaf]
+		if !exists {
+			child := map[string]any{}
+			cur[leaf] = child
+			return b.mergeRawMap(child, rawMap, leafPrefix, leafDepth)
+		}
+		child, ok := existing.(map[string]any)
+		if !ok {
+			return fmt.Errorf("%s is defined as both a mapping and a non-mapping value", leafPrefix)
+		}
+		return b.mergeRawMap(child, rawMap, leafPrefix, leafDepth)
+	}
+
+	expanded, err := expandConfmapValue(rawVal, leafPrefix, leafDepth)
+	if err != nil {
+		return err
+	}
+	existing, exists := cur[leaf]
 	if !exists {
-		dst[key] = val
+		cur[leaf] = expanded
 		return nil
 	}
-	existingMap, existingIsMap := existing.(map[string]any)
-	valMap, valIsMap := val.(map[string]any)
-	if existingIsMap && valIsMap {
-		return mergeConfmapMaps(existingMap, valMap, keyPrefix, depth)
+	if _, existingIsMap := existing.(map[string]any); existingIsMap {
+		return fmt.Errorf("%s is defined as both a mapping and a non-mapping value", leafPrefix)
 	}
-	if existingIsMap != valIsMap {
-		return fmt.Errorf("%s is defined as both a mapping and a non-mapping value", keyPrefix)
-	}
-	return fmt.Errorf("%s is defined more than once", keyPrefix)
+	return fmt.Errorf("%s is defined more than once", leafPrefix)
 }
 
-func mergeConfmapMaps(dst, src map[string]any, prefix string, depth int) error {
+// expandConfmapValue recursively expands non-root values (such as slices that
+// may contain mappings with "::" keys) in freshly allocated containers.
+func expandConfmapValue(v any, prefix string, depth int) (any, error) {
 	if depth > maxConfmapDepth {
-		return fmt.Errorf("%s exceeds maximum nesting depth", prefix)
+		return nil, fmt.Errorf("%s exceeds maximum nesting depth", prefix)
 	}
-	for _, k := range slices.Sorted(maps.Keys(src)) {
-		if err := mergeConfmapEntry(dst, k, src[k], prefix+"::"+k, depth+1); err != nil {
-			return err
+	switch val := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		if err := newConfmapBuilder().mergeRawMap(out, val, prefix, depth); err != nil {
+			return nil, err
 		}
+		return out, nil
+	case []any:
+		out := make([]any, len(val))
+		for i, elem := range val {
+			expanded, err := expandConfmapValue(elem, fmt.Sprintf("%s[%d]", prefix, i), depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = expanded
+		}
+		return out, nil
+	default:
+		return v, nil
 	}
-	return nil
 }
 
 // describeYAMLError summarizes a YAML decoding error. The decoder's own
@@ -695,6 +705,32 @@ var (
 		"metrics_table": true,
 	}
 )
+
+// HasRouting reports whether the exporter block declares dynamic routing
+// settings (from_resource_attribute or allowed_destinations) without expanding
+// ${...} placeholders inside the routing section.
+func (s *ExporterSettings) HasRouting() bool {
+	if s == nil || s.block == nil {
+		return false
+	}
+	raw, ok := s.block["routing"]
+	if !ok || raw == nil {
+		return false
+	}
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return true
+	}
+	if from, ok := m["from_resource_attribute"]; ok && from != nil && strings.TrimSpace(fmt.Sprint(from)) != "" {
+		return true
+	}
+	if dests, ok := m["allowed_destinations"]; ok && dests != nil {
+		if list, isList := dests.([]any); !isList || len(list) > 0 {
+			return true
+		}
+	}
+	return false
+}
 
 // Routing returns the exporter's dynamic multi-tenant routing settings,
 // validating them against the exporter's routing configuration rules. When

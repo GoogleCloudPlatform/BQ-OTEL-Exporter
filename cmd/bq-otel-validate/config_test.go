@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/validate"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cliauth"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
@@ -1407,8 +1408,9 @@ func TestConfigDynamicRoutingValidation(t *testing.T) {
 		)
 		config := writeCollectorConfig(t, cfgText)
 		code, stdout, stderr := runCommand(t, "-config="+config, "-project=missing-cli-proj", "-dataset=missing_cli_ds")
-		if code != 1 || stderr != "" {
-			t.Fatalf("exit %d, stderr %q, stdout:\n%s; want exit 1", code, stderr, stdout)
+		wantNote := `bq-otel-validate: note: passing -project and -dataset skips exporter "bigquery" routing.allowed_destinations; validating only missing-cli-proj.missing_cli_ds`
+		if code != 1 || !strings.Contains(stderr, wantNote) {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s; want exit 1 with stderr note %q", code, stderr, stdout, wantNote)
 		}
 		if !strings.Contains(stdout, "FAIL  schema         dataset (missing-cli-proj.missing_cli_ds): dataset not found") {
 			t.Errorf("stdout did not probe explicit CLI destination:\n%s", stdout)
@@ -1437,11 +1439,26 @@ func TestConfigDynamicRoutingValidation(t *testing.T) {
 		)
 		config := writeCollectorConfig(t, cfgText)
 		code, stdout, stderr := runCommand(t, "-config="+config, "-project="+testProject, "-dataset="+testDataset, "-checks=schema")
-		if code != 0 || stderr != "" {
-			t.Fatalf("exit %d, stderr %q, stdout:\n%s; want exit 0", code, stderr, stdout)
+		wantNote := `bq-otel-validate: note: passing -project and -dataset skips exporter "bigquery" routing.allowed_destinations; validating only test-project.telemetry`
+		if code != 0 || !strings.Contains(stderr, wantNote) {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s; want exit 0 with stderr note %q", code, stderr, stdout, wantNote)
 		}
 		if !strings.Contains(stdout, "PASS  schema         traces table (test-project.telemetry.otel_spans)") || !strings.Contains(stdout, "CONFORMANT:") {
 			t.Errorf("stdout did not validate explicit CLI destination:\n%s", stdout)
+		}
+
+		// Verify -format=json keeps stdout valid JSON while printing the routing-override note to stderr.
+		codeJSON, stdoutJSON, stderrJSON := runCommand(t, "-config="+config, "-project="+testProject, "-checks=schema", "-format=json")
+		wantSingleNote := `bq-otel-validate: note: passing -project skips exporter "bigquery" routing.allowed_destinations; validating only test-project.telemetry`
+		if codeJSON != 0 || !strings.Contains(stderrJSON, wantSingleNote) {
+			t.Fatalf("json exit %d, stderr %q, stdout:\n%s; want exit 0 with stderr note %q", codeJSON, stderrJSON, stdoutJSON, wantSingleNote)
+		}
+		var rep validate.Report
+		if err := json.Unmarshal([]byte(stdoutJSON), &rep); err != nil {
+			t.Fatalf("stdout is not valid JSON when override note is emitted: %v\n%s", err, stdoutJSON)
+		}
+		if !rep.Conforms || len(rep.RoutedDestinations) != 0 {
+			t.Errorf("JSON report = %+v, want Conforms=true and empty RoutedDestinations", rep)
 		}
 	})
 
@@ -1522,6 +1539,71 @@ func TestConfigDynamicRoutingValidation(t *testing.T) {
 		}
 		if !strings.Contains(stdout, "CONFORMANT: 2 passed, 0 warnings, 0 failed, 0 skipped") {
 			t.Errorf("expected 2 passed and 0 warnings for role-scoped CMEK, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("routed_case_only_default_destination_collision_rejected", func(t *testing.T) {
+		_ = startMultiDatasetFake(t)
+		cfgText := bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"quarantine:",
+			"  enabled: false",
+			"routing:",
+			"  from_resource_attribute: tenant.id",
+			"  allowed_destinations:",
+			"    - alias: case-collide-table",
+			"      project: "+testProject,
+			"      dataset: "+testDataset,
+			"      traces_table: OTEL_SPANS",
+		)
+		config := writeCollectorConfig(t, cfgText)
+		code, stdout, stderr := runCommand(t, "-config="+config, "-signals=traces", "-checks=schema")
+		if code != 2 || stdout != "" || !strings.Contains(stderr, "differs only by case from default traces destination") {
+			t.Fatalf("exit %d, stdout %q, stderr %q; want exit 2 with default-destination case-only error", code, stdout, stderr)
+		}
+
+		cfgDatasetCase := bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"quarantine:",
+			"  enabled: false",
+			"routing:",
+			"  from_resource_attribute: tenant.id",
+			"  allowed_destinations:",
+			"    - alias: case-collide-ds",
+			"      project: "+testProject,
+			"      dataset: "+strings.ToUpper(testDataset),
+		)
+		configDS := writeCollectorConfig(t, cfgDatasetCase)
+		code, stdout, stderr = runCommand(t, "-config="+configDS, "-signals=traces", "-checks=schema")
+		if code != 2 || stdout != "" || !strings.Contains(stderr, "differs only by case from default traces destination") {
+			t.Fatalf("exit %d, stdout %q, stderr %q; want exit 2 with default-destination dataset case-only error", code, stdout, stderr)
+		}
+	})
+
+	t.Run("routed_exact_case_default_destination_allowed", func(t *testing.T) {
+		f := startMultiDatasetFake(t)
+		seedRoutedTenant(t, f, testProject, testDataset, "otel_spans", "otel_logs", "otel_metrics")
+		cfgText := bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"quarantine:",
+			"  enabled: false",
+			"routing:",
+			"  from_resource_attribute: tenant.id",
+			"  allowed_destinations:",
+			"    - alias: exact-default",
+			"      project: "+testProject,
+			"      dataset: "+testDataset,
+		)
+		config := writeCollectorConfig(t, cfgText)
+		code, stdout, stderr := runCommand(t, "-config="+config, "-signals=traces", "-checks=schema")
+		if code != 0 || stderr != "" {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s; want exit 0", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, "PASS  schema         traces table (test-project.telemetry.otel_spans)") || !strings.Contains(stdout, "CONFORMANT:") {
+			t.Errorf("stdout did not validate exact-case default routed destination:\n%s", stdout)
 		}
 	})
 }

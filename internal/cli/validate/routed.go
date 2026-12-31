@@ -49,6 +49,18 @@ func (c *Config) normalizeRoutedDestinations() error {
 		dataset string
 		table   string
 	}
+	defaultSignalTable := func(sig Signal) string {
+		switch sig {
+		case SignalTraces:
+			return c.TracesTable
+		case SignalLogs:
+			return c.LogsTable
+		case SignalMetrics:
+			return c.MetricsTable
+		default:
+			return ""
+		}
+	}
 	seenPhysical := make(map[physicalKey]physicalOwner, len(dests)*len(c.Signals))
 	for i := range dests {
 		d := &dests[i]
@@ -118,6 +130,15 @@ func (c *Config) normalizeRoutedDestinations() error {
 			} else {
 				seenPhysical[pk] = physicalOwner{signal: t.signal, dataset: d.Dataset, table: t.id}
 			}
+			if defaultTable := defaultSignalTable(t.signal); defaultTable != "" &&
+				d.Project == c.Project &&
+				strings.EqualFold(d.Dataset, c.Dataset) &&
+				strings.EqualFold(t.id, defaultTable) &&
+				(d.Dataset != c.Dataset || t.id != defaultTable) {
+				return fmt.Errorf(
+					"%s (%s.%s.%s) differs only by case from default %s destination (%s.%s.%s); use identical casing if targeting the same table or choose distinct names",
+					t.label, d.Project, d.Dataset, t.id, t.signal, c.Project, c.Dataset, defaultTable)
+			}
 			if !c.SkipQuarantine &&
 				d.Project == c.Project &&
 				strings.EqualFold(d.Dataset, c.Dataset) &&
@@ -132,18 +153,6 @@ func (c *Config) normalizeRoutedDestinations() error {
 		slices.Contains(c.Checks, CategoryAutoCreate) ||
 		slices.Contains(c.AutoCreatePermissions, permTablesCreate)
 	if checkDedupCollisions {
-		defaultSignalTable := func(sig Signal) string {
-			switch sig {
-			case SignalTraces:
-				return c.TracesTable
-			case SignalLogs:
-				return c.LogsTable
-			case SignalMetrics:
-				return c.MetricsTable
-			default:
-				return ""
-			}
-		}
 		for _, d := range dests {
 			for _, sig := range c.Signals {
 				tbl := d.tableForSignal(sig, *c)
@@ -197,7 +206,7 @@ func buildRoutedTargets(cfg Config) ([]*routedTarget, []string) {
 	seenLabels := map[string]bool{}
 
 	getTarget := func(project, dataset string) *routedTarget {
-		key := project + "\x00" + strings.ToLower(dataset)
+		key := project + "\x00" + dataset
 		if t, ok := byKey[key]; ok {
 			return t
 		}
@@ -291,6 +300,20 @@ func buildRoutedTargets(cfg Config) ([]*routedTarget, []string) {
 	return targets, routedLabels
 }
 
+func targetKMSKeys(target *routedTarget, cfg Config, scopedCMEK bool) []string {
+	if !scopedCMEK {
+		return cfg.KMSKeys
+	}
+	var keys []string
+	if target.hasSignals {
+		keys = append(keys, cfg.SignalKMSKeys...)
+	}
+	if !cfg.SkipQuarantine && target.project == cfg.Project && target.dataset == cfg.Dataset {
+		keys = append(keys, cfg.QuarantineKMSKeys...)
+	}
+	return keys
+}
+
 func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 	targets, routedLabels := buildRoutedTargets(cfg)
 
@@ -337,18 +360,7 @@ func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 	projectKMSKeys := map[string][]string{}
 	if slices.Contains(cfg.Checks, CategoryCMEK) {
 		for _, target := range targets {
-			var keys []string
-			if !scopedCMEK {
-				keys = cfg.KMSKeys
-			} else {
-				if target.hasSignals {
-					keys = append(keys, cfg.SignalKMSKeys...)
-				}
-				if !cfg.SkipQuarantine && target.project == cfg.Project && strings.EqualFold(target.dataset, cfg.Dataset) {
-					keys = append(keys, cfg.QuarantineKMSKeys...)
-				}
-			}
-			for _, k := range keys {
+			for _, k := range targetKMSKeys(target, cfg, scopedCMEK) {
 				if !slices.Contains(projectKMSKeys[target.project], k) {
 					projectKMSKeys[target.project] = append(projectKMSKeys[target.project], k)
 				}

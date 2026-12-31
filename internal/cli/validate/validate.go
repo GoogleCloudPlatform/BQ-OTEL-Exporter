@@ -460,12 +460,13 @@ func (c *Config) normalize() error {
 			return fmt.Errorf("unknown signal %q", s)
 		}
 	}
+	if err := c.checkDistinctTableNames(); err != nil {
+		return err
+	}
 	if len(c.RoutedDestinations) > 0 {
 		if err := c.normalizeRoutedDestinations(); err != nil {
 			return err
 		}
-	} else if err := c.checkDistinctTableNames(); err != nil {
-		return err
 	}
 	c.OffloadBucket = strings.TrimSpace(c.OffloadBucket)
 	normalizeKeyList := func(rawKeys []string) ([]string, error) {

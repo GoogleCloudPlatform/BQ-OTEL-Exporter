@@ -233,9 +233,15 @@ func TestOptInChecksOnlyAndSpellings(t *testing.T) {
 			if code != 0 || stderr != "" {
 				t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
 			}
-			// offload (1) + cmek (1) + auto_create (project + table + dataset = 3) = 5 passing checks.
-			if !strings.Contains(stdout, "CONFORMANT: 5 passed, 0 warnings, 0 failed, 0 skipped") {
+			// offload (1) + cmek (1) + auto_create (project + 3 existing signal tables + dataset = 5) = 7 passing checks.
+			if !strings.Contains(stdout, "CONFORMANT: 7 passed, 0 warnings, 0 failed, 0 skipped") {
 				t.Errorf("unexpected stdout:\n%s", stdout)
+			}
+			for _, tbl := range []string{"otel_spans", "otel_logs", "otel_metrics"} {
+				wantLine := "PASS  auto_create    table auto-create permissions (" + testProject + "." + testDataset + "." + tbl + ")"
+				if !strings.Contains(stdout, wantLine) {
+					t.Errorf("stdout missing %q:\n%s", wantLine, stdout)
+				}
 			}
 		})
 	}

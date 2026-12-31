@@ -106,6 +106,45 @@ func TestConfigValidateRoutedDestinations(t *testing.T) {
 			wantErr: "quarantine table",
 		},
 		{
+			name: "duplicate default signal table names rejected even in routed mode",
+			mutate: func(c *Config) {
+				c.TracesTable = "shared_tbl"
+				c.LogsTable = "SHARED_TBL"
+				c.RoutedDestinations = []RoutingDestination{{
+					Project: "tenant-a", Dataset: "ds", TracesTable: "a_spans", LogsTable: "a_logs", MetricsTable: "a_metrics",
+				}}
+			},
+			wantErr: "must differ case-insensitively",
+		},
+		{
+			name: "default signal table colliding with quarantine table rejected in routed mode",
+			mutate: func(c *Config) {
+				c.TracesTable = "otel_quarantine"
+				c.RoutedDestinations = []RoutingDestination{{
+					Project: "tenant-a", Dataset: "ds", TracesTable: "a_spans", LogsTable: "a_logs", MetricsTable: "a_metrics",
+				}}
+			},
+			wantErr: "must differ case-insensitively",
+		},
+		{
+			name: "routed table differs only by case from default signal table in static dataset",
+			mutate: func(c *Config) {
+				c.RoutedDestinations = []RoutingDestination{{
+					Project: "host-proj", Dataset: "host_ds", TracesTable: "OTEL_SPANS",
+				}}
+			},
+			wantErr: "differs only by case from default traces destination",
+		},
+		{
+			name: "routed dataset differs only by case from static dataset with default signal table",
+			mutate: func(c *Config) {
+				c.RoutedDestinations = []RoutingDestination{{
+					Project: "host-proj", Dataset: "HOST_DS",
+				}}
+			},
+			wantErr: "differs only by case from default traces destination",
+		},
+		{
 			name: "routed table collides with default signal dedup view in static dataset",
 			mutate: func(c *Config) {
 				c.AutoCreateTables = true
@@ -132,6 +171,26 @@ func TestConfigValidateRoutedDestinations(t *testing.T) {
 		cfg.Checks = []Category{CategorySchema}
 		cfg.RoutedDestinations = []RoutingDestination{{
 			Project: "tenant-a", Dataset: "ds", TracesTable: "foo", LogsTable: "foo_dedup",
+		}}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() unexpected error = %v", err)
+		}
+	})
+
+	t.Run("routed destination matching default signal destination with identical casing is allowed", func(t *testing.T) {
+		cfg := base
+		cfg.RoutedDestinations = []RoutingDestination{{
+			Project: "host-proj", Dataset: "host_ds", TracesTable: DefaultTracesTable, LogsTable: DefaultLogsTable, MetricsTable: DefaultMetricsTable,
+		}}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() unexpected error = %v", err)
+		}
+	})
+
+	t.Run("routed case-differing dataset with distinct signal tables is allowed", func(t *testing.T) {
+		cfg := base
+		cfg.RoutedDestinations = []RoutingDestination{{
+			Project: "host-proj", Dataset: "HOST_DS", TracesTable: "a_spans", LogsTable: "a_logs", MetricsTable: "a_metrics",
 		}}
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("Validate() unexpected error = %v", err)
@@ -506,11 +565,13 @@ func TestRunRoutedAutoCreateQuarantineOnlyAndCRMCache(t *testing.T) {
 		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			path := strings.TrimPrefix(r.URL.Path, "/bigquery/v2/projects/")
 			parts := strings.Split(path, "/")
-			if len(parts) >= 3 && parts[0] == "tenant-proj" && parts[1] == "datasets" && parts[2] == "existing_ds" {
+			if len(parts) >= 3 && parts[0] == "tenant-proj" && parts[1] == "datasets" &&
+				(parts[2] == "existing_ds" || parts[2] == "existing_ds_2") {
+				ds := parts[2]
 				if len(parts) == 3 {
 					w.Header().Set("Content-Type", "application/json")
 					_ = json.NewEncoder(w).Encode(&bigqueryapi.Dataset{
-						DatasetReference: &bigqueryapi.DatasetReference{ProjectId: "tenant-proj", DatasetId: "existing_ds"},
+						DatasetReference: &bigqueryapi.DatasetReference{ProjectId: "tenant-proj", DatasetId: ds},
 						Location:         "US",
 					})
 					return
@@ -525,7 +586,7 @@ func TestRunRoutedAutoCreateQuarantineOnlyAndCRMCache(t *testing.T) {
 				if len(parts) == 5 && parts[3] == "tables" && parts[4] == "otel_spans" {
 					w.Header().Set("Content-Type", "application/json")
 					_ = json.NewEncoder(w).Encode(&bigqueryapi.Table{
-						TableReference: &bigqueryapi.TableReference{ProjectId: "tenant-proj", DatasetId: "existing_ds", TableId: "otel_spans"},
+						TableReference: &bigqueryapi.TableReference{ProjectId: "tenant-proj", DatasetId: ds, TableId: "otel_spans"},
 					})
 					return
 				}
@@ -576,6 +637,7 @@ func TestRunRoutedAutoCreateQuarantineOnlyAndCRMCache(t *testing.T) {
 			},
 			RoutedDestinations: []RoutingDestination{
 				{Alias: "existing", Project: "tenant-proj", Dataset: "existing_ds"},
+				{Alias: "existing2", Project: "tenant-proj", Dataset: "existing_ds_2"},
 				{Alias: "missing", Project: "tenant-proj", Dataset: "missing_ds"},
 			},
 		}
@@ -599,16 +661,26 @@ func TestRunRoutedAutoCreateQuarantineOnlyAndCRMCache(t *testing.T) {
 			t.Errorf("CRM request %v did not include %s up front", gotReq, permDatasetsCreate)
 		}
 		foundMissingDSCreate := false
+		jobsCreateEmitCount := 0
 		for _, c := range report.Checks {
-			if c.Category == CategoryAutoCreate && c.Name == "project auto-create permissions" &&
-				c.Resource == "tenant-proj" && c.Status == StatusFail && strings.Contains(c.Detail, permDatasetsCreate) {
-				foundMissingDSCreate = true
+			if c.Category == CategoryAutoCreate && c.Name == "project auto-create permissions" && c.Resource == "tenant-proj" {
+				if c.Status == StatusFail && strings.Contains(c.Detail, permDatasetsCreate) {
+					foundMissingDSCreate = true
+				}
+				if strings.Contains(c.Detail, permJobsCreate) {
+					jobsCreateEmitCount++
+				}
 			}
 		}
 		if !foundMissingDSCreate {
 			var b strings.Builder
 			_ = report.WriteText(&b)
 			t.Fatalf("expected FAIL check for missing %s on tenant-proj, got:\n%s", permDatasetsCreate, b.String())
+		}
+		if jobsCreateEmitCount != 1 {
+			var b strings.Builder
+			_ = report.WriteText(&b)
+			t.Fatalf("project auto-create permissions emitted %s %d times for tenant-proj, want 1:\n%s", permJobsCreate, jobsCreateEmitCount, b.String())
 		}
 	})
 }
@@ -701,5 +773,425 @@ func TestRunRoutedScopedCMEK(t *testing.T) {
 	}
 	if kmsCalls[keySignal] != 1 || kmsCalls[keyQuarantine] != 1 {
 		t.Errorf("kmsCalls = %v, want 1 each (no cross-project probing)", kmsCalls)
+	}
+}
+
+func TestRunRoutedCaseSensitiveDatasets(t *testing.T) {
+	makeTable := func(project, dataset, id string, ts *storagepb.TableSchema, quarantine bool) *bigqueryapi.Table {
+		t.Helper()
+		write := bqfake.NewServer(t)
+		if err := write.SeedTable(project, dataset, id, ts); err != nil {
+			t.Fatal(err)
+		}
+		tbl, ok := write.Table(project, dataset, id)
+		if !ok {
+			t.Fatalf("missing bqfake table %s.%s.%s", project, dataset, id)
+		}
+		md, _, err := schema.DestinationMetadata(ts, project, dataset, id)
+		if quarantine {
+			md, err = schema.QuarantineDestinationMetadata()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if md.TimePartitioning != nil {
+			tbl.TimePartitioning = &bigqueryapi.TimePartitioning{
+				Type: string(md.TimePartitioning.Type), Field: md.TimePartitioning.Field,
+			}
+		}
+		if md.Clustering != nil {
+			tbl.Clustering = &bigqueryapi.Clustering{Fields: md.Clustering.Fields}
+		}
+		tbl.Labels = md.Labels
+		return tbl
+	}
+
+	t.Run("distinct_case_differing_routed_datasets_probed_separately", func(t *testing.T) {
+		type dsKey struct{ project, dataset string }
+		datasets := map[dsKey]map[string]*bigqueryapi.Table{
+			{project: "tenant-proj", dataset: "Tenant_DS"}: {
+				"a_spans": makeTable("tenant-proj", "Tenant_DS", "a_spans", schema.SpansTableSchema(), false),
+			},
+			{project: "tenant-proj", dataset: "tenant_ds"}: {
+				"b_spans": makeTable("tenant-proj", "tenant_ds", "b_spans", schema.SpansTableSchema(), false),
+			},
+		}
+		var (
+			mu      sync.Mutex
+			dsGets  = map[string]int{}
+			tblGets = map[string]int{}
+		)
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			path := strings.TrimPrefix(r.URL.Path, "/bigquery/v2/projects/")
+			parts := strings.Split(path, "/")
+			if len(parts) < 3 || parts[1] != "datasets" {
+				http.NotFound(w, r)
+				return
+			}
+			project, dataset := parts[0], parts[2]
+			objs, ok := datasets[dsKey{project, dataset}]
+			if len(parts) == 3 && r.Method == http.MethodGet {
+				mu.Lock()
+				dsGets[dataset]++
+				mu.Unlock()
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(&bigqueryapi.Dataset{
+					DatasetReference: &bigqueryapi.DatasetReference{ProjectId: project, DatasetId: dataset},
+					Location:         "US",
+				})
+				return
+			}
+			if len(parts) == 5 && parts[3] == "tables" && r.Method == http.MethodGet {
+				tblID := parts[4]
+				mu.Lock()
+				tblGets[dataset+"."+tblID]++
+				mu.Unlock()
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+					return
+				}
+				tbl, exists := objs[tblID]
+				if !exists {
+					w.WriteHeader(http.StatusNotFound)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(tbl)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		cfg := Config{
+			Project:        "host-proj",
+			Dataset:        "host_ds",
+			SkipQuarantine: true,
+			Signals:        []Signal{SignalTraces},
+			Checks:         []Category{CategorySchema},
+			ClientOptions:  []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "upper", Project: "tenant-proj", Dataset: "Tenant_DS", TracesTable: "a_spans"},
+				{Alias: "lower", Project: "tenant-proj", Dataset: "tenant_ds", TracesTable: "b_spans"},
+			},
+		}
+		report, err := Run(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if !report.Conforms || report.Summary.Fail != 0 || report.Summary.Pass != 4 {
+			var b strings.Builder
+			_ = report.WriteText(&b)
+			t.Fatalf("expected 4 PASS and 0 FAIL across both case-distinct datasets, got:\n%s", b.String())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if dsGets["Tenant_DS"] != 1 || dsGets["tenant_ds"] != 1 {
+			t.Errorf("dsGets = %v, want Tenant_DS=1 and tenant_ds=1", dsGets)
+		}
+		if tblGets["Tenant_DS.a_spans"] != 1 || tblGets["tenant_ds.b_spans"] != 1 {
+			t.Errorf("tblGets = %v, want Tenant_DS.a_spans=1 and tenant_ds.b_spans=1", tblGets)
+		}
+		if tblGets["Tenant_DS.b_spans"] != 0 || tblGets["tenant_ds.a_spans"] != 0 {
+			t.Errorf("tblGets folded tables across case-distinct datasets: %v", tblGets)
+		}
+	})
+
+	t.Run("static_quarantine_dataset_case_distinct_from_routed_signal_dataset", func(t *testing.T) {
+		const (
+			keySignal     = "projects/kms-proj/locations/us/keyRings/r/cryptoKeys/sig-key"
+			keyQuarantine = "projects/kms-proj/locations/us/keyRings/r/cryptoKeys/quar-key"
+		)
+		type dsKey struct{ project, dataset string }
+		datasets := map[dsKey]map[string]*bigqueryapi.Table{
+			{project: "host-proj", dataset: "Telemetry"}: {
+				"otel_quarantine": makeTable("host-proj", "Telemetry", "otel_quarantine", schema.QuarantineTableSchema(), true),
+			},
+			{project: "host-proj", dataset: "telemetry"}: {
+				"a_spans": makeTable("host-proj", "telemetry", "a_spans", schema.SpansTableSchema(), false),
+			},
+		}
+		var (
+			mu      sync.Mutex
+			dsGets  = map[string]int{}
+			tblGets = map[string]int{}
+		)
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			path := strings.TrimPrefix(r.URL.Path, "/bigquery/v2/projects/")
+			parts := strings.Split(path, "/")
+			if len(parts) < 3 || parts[1] != "datasets" {
+				http.NotFound(w, r)
+				return
+			}
+			project, dataset := parts[0], parts[2]
+			objs, ok := datasets[dsKey{project, dataset}]
+			if len(parts) == 3 && r.Method == http.MethodGet {
+				mu.Lock()
+				dsGets[dataset]++
+				mu.Unlock()
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(&bigqueryapi.Dataset{
+					DatasetReference: &bigqueryapi.DatasetReference{ProjectId: project, DatasetId: dataset},
+					Location:         "US",
+				})
+				return
+			}
+			if len(parts) == 5 && parts[3] == "tables" && r.Method == http.MethodGet {
+				tblID := parts[4]
+				mu.Lock()
+				tblGets[dataset+"."+tblID]++
+				mu.Unlock()
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+					return
+				}
+				tbl, exists := objs[tblID]
+				if !exists {
+					w.WriteHeader(http.StatusNotFound)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(tbl)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		cfg := Config{
+			Project:           "host-proj",
+			Dataset:           "Telemetry",
+			Signals:           []Signal{SignalTraces},
+			Checks:            []Category{CategorySchema},
+			KMSKeys:           []string{keySignal, keyQuarantine},
+			SignalKMSKeys:     []string{keySignal},
+			QuarantineKMSKeys: []string{keyQuarantine},
+			ClientOptions:     []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "lower", Project: "host-proj", Dataset: "telemetry", TracesTable: "a_spans"},
+			},
+		}
+		report, err := Run(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if !report.Conforms || report.Summary.Fail != 0 || report.Summary.Pass != 4 {
+			var b strings.Builder
+			_ = report.WriteText(&b)
+			t.Fatalf("expected 4 PASS and 0 FAIL for Telemetry quarantine + telemetry routed signal, got:\n%s", b.String())
+		}
+		mu.Lock()
+		gotDS := map[string]int{"Telemetry": dsGets["Telemetry"], "telemetry": dsGets["telemetry"]}
+		gotTbl := map[string]int{
+			"Telemetry.otel_quarantine": tblGets["Telemetry.otel_quarantine"],
+			"telemetry.otel_quarantine": tblGets["telemetry.otel_quarantine"],
+			"telemetry.a_spans":         tblGets["telemetry.a_spans"],
+		}
+		mu.Unlock()
+		if gotDS["Telemetry"] != 1 || gotDS["telemetry"] != 1 {
+			t.Errorf("dsGets = %v, want Telemetry=1 and telemetry=1", gotDS)
+		}
+		if gotTbl["Telemetry.otel_quarantine"] != 1 || gotTbl["telemetry.otel_quarantine"] != 0 || gotTbl["telemetry.a_spans"] != 1 {
+			t.Errorf("tblGets = %v, want Telemetry.otel_quarantine=1, telemetry.otel_quarantine=0, telemetry.a_spans=1", gotTbl)
+		}
+
+		// Verify targetKMSKeys attaches QuarantineKMSKeys only to exact cfg.Dataset ("Telemetry"), not "telemetry".
+		if err := cfg.normalize(); err != nil {
+			t.Fatalf("normalize: %v", err)
+		}
+		targets, _ := buildRoutedTargets(cfg)
+		if len(targets) != 2 {
+			t.Fatalf("len(targets) = %d, want 2 (telemetry and Telemetry)", len(targets))
+		}
+		gotKeysByDS := map[string][]string{}
+		for _, target := range targets {
+			gotKeysByDS[target.dataset] = targetKMSKeys(target, cfg, true)
+		}
+		if !slices.Equal(gotKeysByDS["telemetry"], []string{keySignal}) {
+			t.Errorf("targetKMSKeys(telemetry) = %v, want [%s] (must not include QuarantineKMSKeys)", gotKeysByDS["telemetry"], keySignal)
+		}
+		if !slices.Equal(gotKeysByDS["Telemetry"], []string{keyQuarantine}) {
+			t.Errorf("targetKMSKeys(Telemetry) = %v, want [%s]", gotKeysByDS["Telemetry"], keyQuarantine)
+		}
+	})
+}
+
+func TestRunRoutedAutoCreateMultipleTablesSameDataset(t *testing.T) {
+	makeLogsTable := func(project, dataset, id string) *bigqueryapi.Table {
+		t.Helper()
+		write := bqfake.NewServer(t)
+		if err := write.SeedTable(project, dataset, id, schema.LogsTableSchema()); err != nil {
+			t.Fatal(err)
+		}
+		tbl, ok := write.Table(project, dataset, id)
+		if !ok {
+			t.Fatalf("missing bqfake table %s.%s.%s", project, dataset, id)
+		}
+		md, _, err := schema.DestinationMetadata(schema.LogsTableSchema(), project, dataset, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if md.TimePartitioning != nil {
+			tbl.TimePartitioning = &bigqueryapi.TimePartitioning{
+				Type: string(md.TimePartitioning.Type), Field: md.TimePartitioning.Field,
+			}
+		}
+		if md.Clustering != nil {
+			tbl.Clustering = &bigqueryapi.Clustering{Fields: md.Clustering.Fields}
+		}
+		tbl.Labels = md.Labels
+		return tbl
+	}
+
+	tables := map[string]*bigqueryapi.Table{
+		"logs_a": makeLogsTable("tenant-proj", "shared_ds", "logs_a"),
+		"logs_b": makeLogsTable("tenant-proj", "shared_ds", "logs_b"),
+	}
+	// logs_a has both update + createIndex; logs_b is missing createIndex.
+	grantedByTable := map[string][]string{
+		"logs_a": {permTablesUpdate, permTablesCreateIndex},
+		"logs_b": {permTablesUpdate},
+	}
+
+	var (
+		mu             sync.Mutex
+		probedTableIAM = map[string]int{}
+	)
+	bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/bigquery/v2/projects/")
+		parts := strings.Split(path, "/")
+		if len(parts) < 3 || parts[0] != "tenant-proj" || parts[1] != "datasets" || parts[2] != "shared_ds" {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+			return
+		}
+		if len(parts) == 3 && r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(&bigqueryapi.Dataset{
+				DatasetReference: &bigqueryapi.DatasetReference{ProjectId: "tenant-proj", DatasetId: "shared_ds"},
+				Location:         "US",
+			})
+			return
+		}
+		if len(parts) == 5 && parts[3] == "tables" {
+			rawTbl := parts[4]
+			if strings.HasSuffix(rawTbl, ":testIamPermissions") && r.Method == http.MethodPost {
+				tblID := strings.TrimSuffix(rawTbl, ":testIamPermissions")
+				var req bigqueryapi.TestIamPermissionsRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				mu.Lock()
+				probedTableIAM[tblID]++
+				mu.Unlock()
+				var granted []string
+				for _, p := range req.Permissions {
+					if slices.Contains(grantedByTable[tblID], p) {
+						granted = append(granted, p)
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(&bigqueryapi.TestIamPermissionsResponse{Permissions: granted})
+				return
+			}
+			tbl, ok := tables[rawTbl]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(tbl)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(bqSrv.Close)
+
+	crmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Permissions []string `json:"permissions"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"permissions": req.Permissions})
+	}))
+	t.Cleanup(crmSrv.Close)
+
+	for _, tc := range []struct {
+		name   string
+		checks []Category
+	}{
+		{name: "auto_create_only", checks: []Category{CategoryAutoCreate}},
+		{name: "schema_and_auto_create", checks: []Category{CategorySchema, CategoryAutoCreate}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			probedTableIAM = map[string]int{}
+			mu.Unlock()
+
+			cfg := Config{
+				Project:        "host-proj",
+				Dataset:        "host_ds",
+				SkipQuarantine: true,
+				Signals:        []Signal{SignalLogs},
+				Checks:         tc.checks,
+				AutoCreatePermissions: []string{
+					permTablesCreate, permTablesUpdate, permTablesCreateIndex, permJobsCreate,
+				},
+				ClientOptions: []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+				ResourceManagerClientOptions: []option.ClientOption{
+					option.WithEndpoint(crmSrv.URL),
+					option.WithoutAuthentication(),
+				},
+				RoutedDestinations: []RoutingDestination{
+					{Alias: "a", Project: "tenant-proj", Dataset: "shared_ds", LogsTable: "logs_a"},
+					{Alias: "b", Project: "tenant-proj", Dataset: "shared_ds", LogsTable: "logs_b"},
+				},
+			}
+			report, err := Run(context.Background(), cfg)
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if report.Conforms {
+				var b strings.Builder
+				_ = report.WriteText(&b)
+				t.Fatalf("expected NOT CONFORMANT when second routed table logs_b lacks %s, got:\n%s", permTablesCreateIndex, b.String())
+			}
+			mu.Lock()
+			gotA, gotB := probedTableIAM["logs_a"], probedTableIAM["logs_b"]
+			mu.Unlock()
+			if gotA != 1 || gotB != 1 {
+				t.Errorf("probedTableIAM = {logs_a:%d, logs_b:%d}, want 1 each", gotA, gotB)
+			}
+			var passA, failB bool
+			for _, c := range report.Checks {
+				if c.Category == CategoryAutoCreate && c.Name == "table auto-create permissions" {
+					if c.Resource == "tenant-proj.shared_ds.logs_a" && c.Status == StatusPass {
+						passA = true
+					}
+					if c.Resource == "tenant-proj.shared_ds.logs_b" && c.Status == StatusFail && strings.Contains(c.Detail, permTablesCreateIndex) {
+						failB = true
+					}
+				}
+			}
+			if !passA || !failB {
+				var b strings.Builder
+				_ = report.WriteText(&b)
+				t.Fatalf("expected PASS on logs_a and FAIL missing %s on logs_b, got:\n%s", permTablesCreateIndex, b.String())
+			}
+		})
 	}
 }

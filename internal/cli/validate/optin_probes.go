@@ -657,7 +657,7 @@ func autoCreateWantPerms(cfgPerms []string, datasetNotFound, quarantineOnly, ded
 	return want
 }
 
-func (v *validator) resolveDatasetAndSignalTableForAutoCreate(ctx context.Context) (datasetNotFound bool, existingTable *tableSpec, cleanup func()) {
+func (v *validator) resolveDatasetAndTablesForAutoCreate(ctx context.Context) (datasetNotFound bool, existingTables []*tableSpec, cleanup func()) {
 	cleanup = func() {}
 	matchesTable := func(t *tableSpec) bool {
 		if v.quarantineOnly {
@@ -669,10 +669,10 @@ func (v *validator) resolveDatasetAndSignalTableForAutoCreate(ctx context.Contex
 		if v.datasetExists {
 			for _, t := range v.tables {
 				if matchesTable(t) && t.err == nil && t.md != nil {
-					return false, t, cleanup
+					existingTables = append(existingTables, t)
 				}
 			}
-			return false, nil, cleanup
+			return false, existingTables, cleanup
 		}
 		return v.datasetNotFound, nil, cleanup
 	}
@@ -704,10 +704,10 @@ func (v *validator) resolveDatasetAndSignalTableForAutoCreate(ctx context.Contex
 		md, err := client.Dataset(v.cfg.Dataset).Table(t.id).Metadata(ctx)
 		if err == nil && md != nil {
 			t.md = md
-			return false, t, cleanup
+			existingTables = append(existingTables, t)
 		}
 	}
-	return false, nil, cleanup
+	return false, existingTables, cleanup
 }
 
 type crmProbeCacheEntry struct {
@@ -720,7 +720,7 @@ type crmProbeCacheEntry struct {
 }
 
 func (v *validator) checkAutoCreate(ctx context.Context) {
-	datasetNotFound, existingTable, closeBQ := v.resolveDatasetAndSignalTableForAutoCreate(ctx)
+	datasetNotFound, existingTables, closeBQ := v.resolveDatasetAndTablesForAutoCreate(ctx)
 	defer closeBQ()
 
 	wantPerms := autoCreateWantPerms(v.cfg.AutoCreatePermissions, datasetNotFound, v.quarantineOnly, v.dedupViewsOnly)
@@ -745,7 +745,7 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 	var targetCRMWant []string
 	targetCRMWant = append(targetCRMWant, projectPerms...)
 	targetCRMWant = append(targetCRMWant, datasetCreatePerms...)
-	if existingTable == nil {
+	if len(existingTables) == 0 {
 		targetCRMWant = append(targetCRMWant, tablePerms...)
 	}
 
@@ -851,33 +851,35 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 
 	// 2. Table-scoped permissions (bigquery.tables.update, bigquery.tables.createIndex).
 	if len(tablePerms) > 0 {
-		if existingTable != nil && v.client != nil {
-			res := v.qualify(existingTable.id)
-			addTbl := func(status Status, detail, remediation string) {
-				v.add(Check{
-					Category:    CategoryAutoCreate,
-					Name:        "table auto-create permissions",
-					Resource:    res,
-					Status:      status,
-					Detail:      detail,
-					Remediation: remediation,
-				})
-			}
-			granted, err := v.client.Dataset(v.cfg.Dataset).Table(existingTable.id).IAM().TestPermissions(ctx, tablePerms)
-			if err != nil {
-				e := describe(err)
-				switch e.code {
-				case http.StatusUnauthorized:
-					addTbl(StatusFail, "credentials were rejected: "+e.message, unauthenticatedRemediation)
-				case http.StatusForbidden:
-					addTbl(StatusFail, "permission denied testing table permissions: "+e.message, v.datasetAutoCreateRemediation(tablePerms))
-				default:
-					addTbl(StatusFail, "could not check table auto-create permissions: "+e.message, "")
+		if len(existingTables) > 0 && v.client != nil {
+			for _, existingTable := range existingTables {
+				res := v.qualify(existingTable.id)
+				addTbl := func(status Status, detail, remediation string) {
+					v.add(Check{
+						Category:    CategoryAutoCreate,
+						Name:        "table auto-create permissions",
+						Resource:    res,
+						Status:      status,
+						Detail:      detail,
+						Remediation: remediation,
+					})
 				}
-			} else if missing := missingPermissions(tablePerms, granted); len(missing) > 0 {
-				addTbl(StatusFail, "missing "+strings.Join(missing, ", "), v.datasetAutoCreateRemediation(missing))
-			} else {
-				addTbl(StatusPass, strings.Join(tablePerms, ", ")+" granted", "")
+				granted, err := v.client.Dataset(v.cfg.Dataset).Table(existingTable.id).IAM().TestPermissions(ctx, tablePerms)
+				if err != nil {
+					e := describe(err)
+					switch e.code {
+					case http.StatusUnauthorized:
+						addTbl(StatusFail, "credentials were rejected: "+e.message, unauthenticatedRemediation)
+					case http.StatusForbidden:
+						addTbl(StatusFail, "permission denied testing table permissions: "+e.message, v.datasetAutoCreateRemediation(tablePerms))
+					default:
+						addTbl(StatusFail, "could not check table auto-create permissions: "+e.message, "")
+					}
+				} else if missing := missingPermissions(tablePerms, granted); len(missing) > 0 {
+					addTbl(StatusFail, "missing "+strings.Join(missing, ", "), v.datasetAutoCreateRemediation(missing))
+				} else {
+					addTbl(StatusPass, strings.Join(tablePerms, ", ")+" granted", "")
+				}
 			}
 		} else {
 			ctxPhrase := "before a signal table exists"

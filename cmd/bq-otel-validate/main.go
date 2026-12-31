@@ -520,6 +520,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := restAuth.Validate(); err != nil {
 		return invalidValue(err)
 	}
+	if defaults != nil && (explicit["project"] || explicit["dataset"]) && defaults.exporter.HasRouting() {
+		var overrides []string
+		if explicit["project"] {
+			overrides = append(overrides, "-project")
+		}
+		if explicit["dataset"] {
+			overrides = append(overrides, "-dataset")
+		}
+		_, _ = fmt.Fprintf(stderr, "bq-otel-validate: note: passing %s skips exporter %q routing.allowed_destinations; validating only %s.%s\n",
+			strings.Join(overrides, " and "), defaults.exporter.ID(), *project, *dataset)
+	}
 
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
