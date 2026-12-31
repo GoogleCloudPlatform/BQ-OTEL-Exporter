@@ -155,9 +155,10 @@ type wireFieldPlan struct {
 }
 
 type wireMsgPlan struct {
-	fields  []wireFieldPlan
-	byName  map[string]int
-	byLower map[string]int
+	fields    []wireFieldPlan
+	byName    map[string]int
+	byLower   map[string]int
+	hasNested bool
 }
 
 func compileWirePlan(md protoreflect.MessageDescriptor) *wireMsgPlan {
@@ -182,6 +183,7 @@ func compileWirePlan(md protoreflect.MessageDescriptor) *wireMsgPlan {
 		}
 		if fd.Kind() == protoreflect.MessageKind && !fd.IsMap() {
 			fp.nested = compileWirePlan(fd.Message())
+			plan.hasNested = true
 		}
 		plan.fields = append(plan.fields, fp)
 	}
@@ -212,7 +214,27 @@ func encodeRowWithPlan(plan *wireMsgPlan, row transform.Row) ([]byte, error) {
 	return out, nil
 }
 
+func fastPathMatchesAll(plan *wireMsgPlan, row transform.Row) bool {
+	matched := 0
+	for i := range plan.fields {
+		f := &plan.fields[i]
+		if _, ok := row[f.name]; ok {
+			matched++
+			continue
+		}
+		if f.lower != f.name {
+			if _, ok := row[f.lower]; ok {
+				matched++
+			}
+		}
+	}
+	return matched == len(row)
+}
+
 func appendWireRow(dst []byte, plan *wireMsgPlan, row transform.Row) ([]byte, error) {
+	if plan.hasNested && len(row) > 0 && !fastPathMatchesAll(plan, row) {
+		return appendWireRowFolded(dst, plan, row)
+	}
 	startLen := len(dst)
 	matched := 0
 	var missingReq string

@@ -83,9 +83,10 @@ func New(ts *storagepb.TableSchema) (*Encoder, error) {
 }
 
 // asciiLower returns s with ASCII letters A-Z lower-cased and every other byte
-// unchanged. BigQuery column matching is ASCII case-insensitive; strings.ToLower
-// would fold non-ASCII letters (such as U+212A Kelvin sign -> "k" or U+017F
-// long s -> "s") onto distinct ASCII column names.
+// unchanged. BigQuery column matching is ASCII case-insensitive; Unicode
+// case folding (strings.ToLower for U+212A Kelvin sign -> "k", or
+// strings.EqualFold for U+017F long s -> "s") would fold non-ASCII letters
+// onto distinct ASCII column names.
 func asciiLower(s string) string {
 	for i := 0; i < len(s); i++ {
 		if c := s[i]; 'A' <= c && c <= 'Z' {

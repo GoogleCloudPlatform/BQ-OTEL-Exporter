@@ -13,6 +13,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
@@ -45,6 +47,80 @@ func assertMessagesEqual(t *testing.T, label string, enc *Encoder, a, b []byte) 
 	if !proto.Equal(ma, mb) {
 		t.Fatalf("%s wire mismatch:\na=%v\nb=%v", label, ma, mb)
 	}
+}
+
+func fieldByColumnName(t *testing.T, md protoreflect.MessageDescriptor, colName string) protoreflect.FieldDescriptor {
+	t.Helper()
+	fds := md.Fields()
+	for i := 0; i < fds.Len(); i++ {
+		fd := fds.Get(i)
+		if fieldColumnName(fd) == colName {
+			return fd
+		}
+	}
+	t.Fatalf("message %q has no field with column name %q", md.FullName(), colName)
+	return nil
+}
+
+func collectDescriptorColumnNames(dp *descriptorpb.DescriptorProto) map[string]string {
+	out := make(map[string]string)
+	var walk func(prefix string, d *descriptorpb.DescriptorProto)
+	walk = func(prefix string, d *descriptorpb.DescriptorProto) {
+		nestedByType := make(map[string]*descriptorpb.DescriptorProto, len(d.GetNestedType()))
+		for _, nt := range d.GetNestedType() {
+			nestedByType[nt.GetName()] = nt
+		}
+		for _, f := range d.GetField() {
+			colName := ""
+			if opts := f.GetOptions(); opts != nil && proto.HasExtension(opts, storagepb.E_ColumnName) {
+				if v, ok := proto.GetExtension(opts, storagepb.E_ColumnName).(string); ok {
+					colName = v
+				}
+			}
+			key := prefix + f.GetName()
+			if colName != "" {
+				out[prefix+colName] = f.GetName()
+				key = prefix + colName
+			}
+			if f.GetType() == descriptorpb.FieldDescriptorProto_TYPE_MESSAGE {
+				typeName := f.GetTypeName()
+				if idx := strings.LastIndex(typeName, "."); idx >= 0 {
+					typeName = typeName[idx+1:]
+				}
+				if nt, ok := nestedByType[typeName]; ok {
+					walk(key+".", nt)
+				}
+			}
+		}
+	}
+	walk("", dp)
+	return out
+}
+
+func nestedStructSchema(depth int) *storagepb.TableSchema {
+	leaf := col("val", tString, nullable)
+	cur := col("child", tStruct, nullable, leaf, col("tag", tString, nullable))
+	for level := depth - 1; level >= 1; level-- {
+		cur = col("child", tStruct, nullable, cur, col("tag", tString, nullable))
+	}
+	return &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+		cur,
+		col("tag", tString, nullable),
+	}}
+}
+
+func nestedMixedCaseRow(depth int) transform.Row {
+	cur := transform.Row{
+		"Tag": "leaf",
+		"val": "deep-value",
+	}
+	for level := depth - 1; level >= 0; level-- {
+		cur = transform.Row{
+			"Tag":   "lvl",
+			"child": cur,
+		}
+	}
+	return cur
 }
 
 func TestCaseInsensitiveColumnLookupAndStreaming(t *testing.T) {
@@ -206,9 +282,14 @@ func TestCaseInsensitiveColumnLookupAndStreaming(t *testing.T) {
 		upperSchema := uppercaseTableSchema(lowerSchema)
 
 		for _, tc := range []struct {
-			name string
-			ts   *storagepb.TableSchema
-			row  transform.Row
+			name    string
+			ts      *storagepb.TableSchema
+			row     transform.Row
+			spanCol string
+			resCol  string
+			attrCol string
+			evCol   string
+			evNmCol string
 		}{
 			{
 				name: "mixed row against lower schema",
@@ -218,6 +299,11 @@ func TestCaseInsensitiveColumnLookupAndStreaming(t *testing.T) {
 					"ReSoUrCe": transform.Row{"AtTrIbUtEs": `{"k":"v"}`},
 					"EvEnTs":   []transform.Row{{"NaMe": "e1"}},
 				},
+				spanCol: "span_id",
+				resCol:  "resource",
+				attrCol: "attributes",
+				evCol:   "events",
+				evNmCol: "name",
 			},
 			{
 				name: "lower row against upper schema",
@@ -227,6 +313,11 @@ func TestCaseInsensitiveColumnLookupAndStreaming(t *testing.T) {
 					"resource": transform.Row{"attributes": `{"k":"v"}`},
 					"events":   []transform.Row{{"name": "e1"}},
 				},
+				spanCol: "SPAN_ID",
+				resCol:  "RESOURCE",
+				attrCol: "ATTRIBUTES",
+				evCol:   "EVENTS",
+				evNmCol: "NAME",
 			},
 			{
 				name: "mixed row against upper schema",
@@ -236,6 +327,11 @@ func TestCaseInsensitiveColumnLookupAndStreaming(t *testing.T) {
 					"Resource": transform.Row{"Attributes": `{"k":"v"}`},
 					"Events":   []transform.Row{{"Name": "e1"}},
 				},
+				spanCol: "SPAN_ID",
+				resCol:  "RESOURCE",
+				attrCol: "ATTRIBUTES",
+				evCol:   "EVENTS",
+				evNmCol: "NAME",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -252,7 +348,91 @@ func TestCaseInsensitiveColumnLookupAndStreaming(t *testing.T) {
 					t.Fatalf("encodeDynamicPB: %v", err)
 				}
 				assertMessagesEqual(t, tc.name, enc, gotPlan, gotDyn)
+
+				norm := decodeNormalized(t, enc, gotPlan)
+				spanFD := fieldByColumnName(t, norm.Descriptor(), tc.spanCol)
+				if got := norm.Get(spanFD).String(); got != "abc" {
+					t.Errorf("%s = %q, want %q", tc.spanCol, got, "abc")
+				}
+				resFD := fieldByColumnName(t, norm.Descriptor(), tc.resCol)
+				if !norm.Has(resFD) {
+					t.Fatalf("%s unset", tc.resCol)
+				}
+				resMsg := norm.Get(resFD).Message()
+				attrFD := fieldByColumnName(t, resMsg.Descriptor(), tc.attrCol)
+				if got := resMsg.Get(attrFD).String(); got != `{"k":"v"}` {
+					t.Errorf("%s.%s = %q, want %q", tc.resCol, tc.attrCol, got, `{"k":"v"}`)
+				}
+				evFD := fieldByColumnName(t, norm.Descriptor(), tc.evCol)
+				evList := norm.Get(evFD).List()
+				if evList.Len() != 1 {
+					t.Fatalf("%s len = %d, want 1", tc.evCol, evList.Len())
+				}
+				evMsg := evList.Get(0).Message()
+				evNmFD := fieldByColumnName(t, evMsg.Descriptor(), tc.evNmCol)
+				if got := evMsg.Get(evNmFD).String(); got != "e1" {
+					t.Errorf("%s[0].%s = %q, want %q", tc.evCol, tc.evNmCol, got, "e1")
+				}
 			})
+		}
+	})
+
+	t.Run("lowercase top-level with uppercase nested field enables streaming without mutating input", func(t *testing.T) {
+		have := proto.Clone(schema.SpansTableSchema()).(*storagepb.TableSchema)
+		mutatedNested := false
+		for _, f := range have.GetFields() {
+			if f.GetName() == "resource" {
+				for _, nf := range f.GetFields() {
+					if nf.GetName() == "attributes" {
+						nf.Name = "ATTRIBUTES"
+						mutatedNested = true
+					}
+				}
+			}
+		}
+		if !mutatedNested {
+			t.Fatal("failed to locate resource.attributes in canonical spans schema")
+		}
+		before := proto.Clone(have).(*storagepb.TableSchema)
+
+		enc, err := New(have)
+		if err != nil {
+			t.Fatalf("New(nested uppercase spans): %v", err)
+		}
+		if !enc.SupportsStreaming(schema.SignalSpans) {
+			t.Fatal("SupportsStreaming(spans) = false for nested uppercase canonical schema, want true")
+		}
+		if !proto.Equal(have, before) {
+			t.Fatal("New mutated caller TableSchema in place")
+		}
+
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "orders")
+		sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{9, 8, 7, 6})
+		sp.SetSpanID(pcommon.SpanID{5, 4, 3, 2})
+		sp.SetName("POST /order")
+		sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_001_000_000_000))
+
+		o := opts()
+		rows, rej := transform.SpanRows(td, o)
+		if len(rej) != 0 || len(rows) != 1 {
+			t.Fatalf("SpanRows rej=%+v len=%d", rej, len(rows))
+		}
+		planBytes, err := enc.Encode(rows[0])
+		if err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		streamed, _, sRej, sDrops := transform.StreamSpanRows(td, o, 0, enc)
+		if len(sRej) != 0 || len(sDrops) != 0 || len(streamed) != 1 {
+			t.Fatalf("StreamSpanRows rej=%+v drops=%+v len=%d", sRej, sDrops, len(streamed))
+		}
+		assertMessagesEqual(t, "nested uppercase plan vs stream", enc, planBytes, streamed[0])
+		norm := decodeNormalized(t, enc, planBytes)
+		if got := get(t, norm, "resource.ATTRIBUTES").String(); got != `{"service.name":"orders"}` {
+			t.Errorf("resource.ATTRIBUTES = %q, want %q", got, `{"service.name":"orders"}`)
 		}
 	})
 
@@ -271,6 +451,7 @@ func TestCaseInsensitiveColumnLookupAndStreaming(t *testing.T) {
 	t.Run("duplicate case variant row keys rejected", func(t *testing.T) {
 		ts := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
 			col("SPAN_ID", tString, required),
+			col("NOTE", tString, nullable),
 			col("RESOURCE", tStruct, nullable,
 				col("ATTRIBUTES", tJSON, nullable),
 			),
@@ -280,8 +461,9 @@ func TestCaseInsensitiveColumnLookupAndStreaming(t *testing.T) {
 			t.Fatalf("New: %v", err)
 		}
 		cases := []struct {
-			name string
-			row  transform.Row
+			name     string
+			row      transform.Row
+			wantSubs []string
 		}{
 			{
 				name: "top-level exact and lowercase duplicate",
@@ -289,6 +471,7 @@ func TestCaseInsensitiveColumnLookupAndStreaming(t *testing.T) {
 					"SPAN_ID": "a",
 					"span_id": "b",
 				},
+				wantSubs: []string{`duplicate column "SPAN_ID" and "span_id" for schema column "SPAN_ID"`},
 			},
 			{
 				name: "top-level mixed duplicates",
@@ -296,6 +479,7 @@ func TestCaseInsensitiveColumnLookupAndStreaming(t *testing.T) {
 					"Span_Id": "a",
 					"span_ID": "b",
 				},
+				wantSubs: []string{`duplicate column "Span_Id" and "span_ID" for schema column "SPAN_ID"`},
 			},
 			{
 				name: "nested struct duplicate",
@@ -306,15 +490,93 @@ func TestCaseInsensitiveColumnLookupAndStreaming(t *testing.T) {
 						"ATTRIBUTES": `{"x":1}`,
 					},
 				},
+				wantSubs: []string{`column "RESOURCE":`, `duplicate column "ATTRIBUTES" and "attributes" for schema column "ATTRIBUTES"`},
+			},
+			{
+				name: "top-level nil and non-nil scalar duplicate",
+				row: transform.Row{
+					"SPAN_ID": "a",
+					"NOTE":    nil,
+					"note":    "hello",
+				},
+				wantSubs: []string{`duplicate column "NOTE" and "note" for schema column "NOTE"`},
+			},
+			{
+				name: "top-level non-nil and nil scalar duplicate",
+				row: transform.Row{
+					"SPAN_ID": "a",
+					"NOTE":    "hello",
+					"note":    nil,
+				},
+				wantSubs: []string{`duplicate column "NOTE" and "note" for schema column "NOTE"`},
+			},
+			{
+				name: "top-level both nil scalar duplicate",
+				row: transform.Row{
+					"SPAN_ID": "a",
+					"NOTE":    nil,
+					"note":    nil,
+				},
+				wantSubs: []string{`duplicate column "NOTE" and "note" for schema column "NOTE"`},
+			},
+			{
+				name: "nested nil and non-nil attributes duplicate",
+				row: transform.Row{
+					"span_id": "a",
+					"resource": transform.Row{
+						"ATTRIBUTES": nil,
+						"attributes": "{}",
+					},
+				},
+				wantSubs: []string{`column "RESOURCE":`, `duplicate column "ATTRIBUTES" and "attributes" for schema column "ATTRIBUTES"`},
+			},
+			{
+				name: "nested non-nil and nil attributes duplicate",
+				row: transform.Row{
+					"span_id": "a",
+					"resource": transform.Row{
+						"ATTRIBUTES": "{}",
+						"attributes": nil,
+					},
+				},
+				wantSubs: []string{`column "RESOURCE":`, `duplicate column "ATTRIBUTES" and "attributes" for schema column "ATTRIBUTES"`},
+			},
+			{
+				name: "nullable struct nil and non-nil duplicate",
+				row: transform.Row{
+					"SPAN_ID":  "a",
+					"RESOURCE": nil,
+					"resource": transform.Row{"attributes": "{}"},
+				},
+				wantSubs: []string{`duplicate column "RESOURCE" and "resource" for schema column "RESOURCE"`},
+			},
+			{
+				name: "nullable struct non-nil and nil duplicate",
+				row: transform.Row{
+					"SPAN_ID":  "a",
+					"RESOURCE": transform.Row{"attributes": "{}"},
+					"resource": nil,
+				},
+				wantSubs: []string{`duplicate column "RESOURCE" and "resource" for schema column "RESOURCE"`},
 			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				if _, err := enc.Encode(tc.row); err == nil {
+				_, errPlan := enc.Encode(tc.row)
+				if errPlan == nil {
 					t.Fatalf("Encode(%+v) succeeded, want duplicate column error", tc.row)
 				}
-				if _, err := enc.encodeDynamicPB(tc.row); err == nil {
+				_, errDyn := enc.encodeDynamicPB(tc.row)
+				if errDyn == nil {
 					t.Fatalf("encodeDynamicPB(%+v) succeeded, want duplicate column error", tc.row)
+				}
+				for _, sub := range tc.wantSubs {
+					if !strings.Contains(errPlan.Error(), sub) {
+						t.Errorf("Encode error = %q, want substring %q", errPlan.Error(), sub)
+					}
+					if !strings.Contains(errDyn.Error(), sub) {
+						t.Errorf("encodeDynamicPB error = %q, want substring %q", errDyn.Error(), sub)
+					}
 				}
 			})
 		}
@@ -327,6 +589,8 @@ func TestCaseInsensitiveColumnLookupAndStreaming(t *testing.T) {
 		}}
 		if _, err := New(topDup); err == nil {
 			t.Fatal("New(top-level duplicate ASCII-folded columns) succeeded, want error")
+		} else if !strings.Contains(err.Error(), `duplicate column "SPAN_ID" (case-insensitive conflict with "span_id")`) {
+			t.Errorf("New(top-level dup) error = %q, want duplicate conflict details", err.Error())
 		}
 		nestedDup := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
 			col("resource", tStruct, nullable,
@@ -336,12 +600,15 @@ func TestCaseInsensitiveColumnLookupAndStreaming(t *testing.T) {
 		}}
 		if _, err := New(nestedDup); err == nil {
 			t.Fatal("New(nested duplicate ASCII-folded columns) succeeded, want error")
+		} else if !strings.Contains(err.Error(), `column "resource": duplicate column "ATTRIBUTES" (case-insensitive conflict with "attributes")`) {
+			t.Errorf("New(nested dup) error = %q, want wrapped nested duplicate error", err.Error())
 		}
 	})
 
 	t.Run("non-ASCII homoglyphs do not fold onto ASCII", func(t *testing.T) {
 		// U+212A (Kelvin sign) folds to "k" under strings.ToLower, and U+017F
-		// (long s) folds to "s". BigQuery folding is ASCII-only.
+		// (long s, already lowercase) folds to "s" under strings.EqualFold.
+		// BigQuery folding is ASCII-only.
 		ts := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
 			col("k", tString, nullable),
 			col("s", tString, nullable),
@@ -351,11 +618,16 @@ func TestCaseInsensitiveColumnLookupAndStreaming(t *testing.T) {
 			t.Fatalf("New: %v", err)
 		}
 		for _, key := range []string{"\u212a", "\u017f"} {
+			wantErr := `column "` + key + `" is not present in the destination table schema`
 			if _, err := enc.Encode(transform.Row{key: "val"}); err == nil {
 				t.Fatalf("Encode accepted non-ASCII homoglyph %q for ASCII column", key)
+			} else if !strings.Contains(err.Error(), wantErr) {
+				t.Errorf("Encode(%q) error = %q, want substring %q", key, err.Error(), wantErr)
 			}
 			if _, err := enc.encodeDynamicPB(transform.Row{key: "val"}); err == nil {
 				t.Fatalf("encodeDynamicPB accepted non-ASCII homoglyph %q for ASCII column", key)
+			} else if !strings.Contains(err.Error(), wantErr) {
+				t.Errorf("encodeDynamicPB(%q) error = %q, want substring %q", key, err.Error(), wantErr)
 			}
 		}
 
@@ -378,6 +650,215 @@ func TestCaseInsensitiveColumnLookupAndStreaming(t *testing.T) {
 			t.Fatalf("encodeDynamicPB(k and Kelvin): %v", err)
 		}
 		assertMessagesEqual(t, "k and Kelvin", encDistinct, pBytes, dBytes)
+
+		colNames := collectDescriptorColumnNames(encDistinct.Descriptor())
+		if _, ok := colNames["\u212a"]; !ok {
+			t.Errorf("normalized Descriptor() missing E_ColumnName for U+212A: %+v", colNames)
+		}
+		norm := decodeNormalized(t, encDistinct, pBytes)
+		kFD := fieldByColumnName(t, norm.Descriptor(), "k")
+		if got := norm.Get(kFD).String(); got != "ascii" {
+			t.Errorf("k = %q, want %q", got, "ascii")
+		}
+		kelvinFD := fieldByColumnName(t, norm.Descriptor(), "\u212a")
+		if got := norm.Get(kelvinFD).String(); got != "kelvin" {
+			t.Errorf("U+212A = %q, want %q", got, "kelvin")
+		}
+	})
+
+	t.Run("folded fallback rolls back partial wire bytes without duplicating repeated fields", func(t *testing.T) {
+		t.Run("flat repeated scalar plus mixed-case sibling", func(t *testing.T) {
+			ts := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+				col("tags", tString, repeated),
+				col("label", tString, nullable),
+			}}
+			enc, err := New(ts)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			for _, f := range enc.plan.fields {
+				if f.nested != nil {
+					t.Fatalf("expected flat schema without nested plans, found %q", f.name)
+				}
+			}
+			row := transform.Row{
+				"tags":  []string{"t1"},
+				"Label": "ok",
+			}
+			gotPlan, err := enc.Encode(row)
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			gotDyn, err := enc.encodeDynamicPB(row)
+			if err != nil {
+				t.Fatalf("encodeDynamicPB: %v", err)
+			}
+			assertMessagesEqual(t, "flat rollback plan vs dyn", enc, gotPlan, gotDyn)
+			norm := decodeNormalized(t, enc, gotPlan)
+			tagsFD := fieldByColumnName(t, norm.Descriptor(), "tags")
+			list := norm.Get(tagsFD).List()
+			if list.Len() != 1 || list.Get(0).String() != "t1" {
+				t.Fatalf("tags = len %d, want single element [t1]", list.Len())
+			}
+			labelFD := fieldByColumnName(t, norm.Descriptor(), "label")
+			if got := norm.Get(labelFD).String(); got != "ok" {
+				t.Errorf("label = %q, want %q", got, "ok")
+			}
+		})
+
+		t.Run("repeated nested struct plus mixed-case sibling", func(t *testing.T) {
+			ts := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+				col("events", tStruct, repeated,
+					col("name", tString, nullable),
+				),
+				col("label", tString, nullable),
+			}}
+			enc, err := New(ts)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			row := transform.Row{
+				"events": []transform.Row{{"name": "e1"}},
+				"Label":  "ok",
+			}
+			gotPlan, err := enc.Encode(row)
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			gotDyn, err := enc.encodeDynamicPB(row)
+			if err != nil {
+				t.Fatalf("encodeDynamicPB: %v", err)
+			}
+			assertMessagesEqual(t, "nested repeated rollback plan vs dyn", enc, gotPlan, gotDyn)
+			norm := decodeNormalized(t, enc, gotPlan)
+			evFD := fieldByColumnName(t, norm.Descriptor(), "events")
+			list := norm.Get(evFD).List()
+			if list.Len() != 1 {
+				t.Fatalf("events len = %d, want 1", list.Len())
+			}
+			evMsg := list.Get(0).Message()
+			nmFD := fieldByColumnName(t, evMsg.Descriptor(), "name")
+			if got := evMsg.Get(nmFD).String(); got != "e1" {
+				t.Errorf("events[0].name = %q, want %q", got, "e1")
+			}
+			labelFD := fieldByColumnName(t, norm.Descriptor(), "label")
+			if got := norm.Get(labelFD).String(); got != "ok" {
+				t.Errorf("label = %q, want %q", got, "ok")
+			}
+		})
+	})
+
+	t.Run("folded fallback enforces missing REQUIRED fields", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			ts      *storagepb.TableSchema
+			row     transform.Row
+			wantSub string
+		}{
+			{
+				name: "standard missing required scalar with mixed-case sibling",
+				ts: &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+					col("span_id", tString, required),
+					col("label", tString, nullable),
+				}},
+				row:     transform.Row{"Label": "ok"},
+				wantSub: `required field "span_id" not set`,
+			},
+			{
+				name: "flexible missing required scalar with mixed-case sibling",
+				ts: &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+					col("trace-id", tString, required),
+					col("label-col", tString, nullable),
+				}},
+				row:     transform.Row{"Label-Col": "ok"},
+				wantSub: `required field "trace-id" not set`,
+			},
+			{
+				name: "folded nil required struct with mixed-case sibling",
+				ts: &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+					col("meta", tStruct, required,
+						col("id", tString, nullable),
+					),
+					col("label", tString, nullable),
+				}},
+				row:     transform.Row{"Label": "ok", "meta": nil},
+				wantSub: `required field "meta" not set`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				enc, err := New(tc.ts)
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				_, errPlan := enc.Encode(tc.row)
+				if errPlan == nil {
+					t.Fatalf("Encode(%+v) succeeded, want missing required error", tc.row)
+				}
+				if !strings.Contains(errPlan.Error(), tc.wantSub) {
+					t.Errorf("Encode error = %q, want substring %q", errPlan.Error(), tc.wantSub)
+				}
+				if strings.Contains(errPlan.Error(), "col_") {
+					t.Errorf("Encode error = %q leaked synthetic proto name", errPlan.Error())
+				}
+				if _, errDyn := enc.encodeDynamicPB(tc.row); errDyn == nil {
+					t.Fatalf("encodeDynamicPB(%+v) succeeded, want missing required error", tc.row)
+				}
+			})
+		}
+	})
+
+	t.Run("deep nested structs with mixed-case siblings scale linearly", func(t *testing.T) {
+		const depth = 15
+		enc, err := New(nestedStructSchema(depth))
+		if err != nil {
+			t.Fatalf("New(depth=%d): %v", depth, err)
+		}
+		row := nestedMixedCaseRow(depth)
+
+		gotPlan, err := enc.Encode(row)
+		if err != nil {
+			t.Fatalf("Encode(depth=%d): %v", depth, err)
+		}
+		gotDyn, err := enc.encodeDynamicPB(row)
+		if err != nil {
+			t.Fatalf("encodeDynamicPB(depth=%d): %v", depth, err)
+		}
+		assertMessagesEqual(t, "deep nested mixed-case", enc, gotPlan, gotDyn)
+
+		norm := decodeNormalized(t, enc, gotPlan)
+		cur := norm
+		for level := 0; level < depth; level++ {
+			tagFD := fieldByColumnName(t, cur.Descriptor(), "tag")
+			if got := cur.Get(tagFD).String(); got != "lvl" {
+				t.Fatalf("level %d tag = %q, want %q", level, got, "lvl")
+			}
+			childFD := fieldByColumnName(t, cur.Descriptor(), "child")
+			if !cur.Has(childFD) {
+				t.Fatalf("level %d child unset", level)
+			}
+			cur = cur.Get(childFD).Message()
+		}
+		leafTagFD := fieldByColumnName(t, cur.Descriptor(), "tag")
+		if got := cur.Get(leafTagFD).String(); got != "leaf" {
+			t.Errorf("leaf tag = %q, want %q", got, "leaf")
+		}
+		valFD := fieldByColumnName(t, cur.Descriptor(), "val")
+		if got := cur.Get(valFD).String(); got != "deep-value" {
+			t.Errorf("leaf val = %q, want %q", got, "deep-value")
+		}
+
+		// Linear encoding allocates O(depth) scratch slices across the 15 levels;
+		// exponential O(2^depth) re-encoding would allocate >100,000 objects.
+		allocs := testing.AllocsPerRun(5, func() {
+			if _, err := enc.Encode(row); err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+		})
+		const maxLinearAllocs = float64(depth * 20)
+		if allocs > maxLinearAllocs {
+			t.Fatalf("Encode(depth=%d) allocated %.0f objects/op (want <= %.0f for linear O(D) scaling)", depth, allocs, maxLinearAllocs)
+		}
 	})
 }
 
@@ -460,9 +941,27 @@ func TestSchemaMismatchExtraRequiredAndASCIIFolding(t *testing.T) {
 		}}
 		got := SchemaMismatch(wantASCII, haveUnicode)
 		joined := strings.Join(got, "; ")
-		for _, sub := range []string{"k", "s", "\u212a"} {
+		for _, sub := range []string{"k", "s", "\u212a (extra REQUIRED column)"} {
 			if !strings.Contains(joined, sub) {
-				t.Fatalf("SchemaMismatch = %v, want %q reported", got, sub)
+				t.Fatalf("SchemaMismatch(wantASCII, haveUnicode) = %v, want %q reported", got, sub)
+			}
+		}
+
+		// Symmetric direction: homoglyphs on the want side must not match ASCII
+		// columns in have either.
+		wantUnicode := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+			col("\u212a", tString, nullable),
+			col("\u017f", tString, nullable),
+		}}
+		haveASCII := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+			col("k", tString, required),
+			col("s", tString, nullable),
+		}}
+		gotRev := SchemaMismatch(wantUnicode, haveASCII)
+		joinedRev := strings.Join(gotRev, "; ")
+		for _, sub := range []string{"\u212a", "\u017f", "k (extra REQUIRED column)"} {
+			if !strings.Contains(joinedRev, sub) {
+				t.Fatalf("SchemaMismatch(wantUnicode, haveASCII) = %v, want %q reported", gotRev, sub)
 			}
 		}
 	})
@@ -546,6 +1045,65 @@ func TestFlexibleColumnNames(t *testing.T) {
 	assertMessagesEqual(t, "folded flexible plan vs dyn", enc, foldedPlan, foldedDyn)
 	assertMessagesEqual(t, "exact vs folded flexible", enc, exactPlan, foldedPlan)
 
+	// Confirm the normalized descriptor sent to the Storage Write API preserves
+	// storagepb.E_ColumnName on every top-level and nested flexible column.
+	colNames := collectDescriptorColumnNames(enc.Descriptor())
+	for _, wantCol := range []string{
+		"trace-id",
+		"0_col",
+		"space col",
+		"resource.service-name",
+		"resource.tag-list",
+		"events.event-name",
+	} {
+		if _, ok := colNames[wantCol]; !ok {
+			t.Errorf("normalized Descriptor() missing E_ColumnName for %q (have %+v)", wantCol, colNames)
+		}
+	}
+
+	for _, decoded := range []struct {
+		name string
+		wire []byte
+	}{
+		{name: "exact", wire: exactPlan},
+		{name: "folded", wire: foldedPlan},
+	} {
+		norm := decodeNormalized(t, enc, decoded.wire)
+		traceFD := fieldByColumnName(t, norm.Descriptor(), "trace-id")
+		if got := norm.Get(traceFD).String(); got != "0123456789abcdef" {
+			t.Errorf("%s trace-id = %q, want %q", decoded.name, got, "0123456789abcdef")
+		}
+		numFD := fieldByColumnName(t, norm.Descriptor(), "0_col")
+		if got := norm.Get(numFD).Int(); got != 7 {
+			t.Errorf("%s 0_col = %d, want 7", decoded.name, got)
+		}
+		boolFD := fieldByColumnName(t, norm.Descriptor(), "space col")
+		if got := norm.Get(boolFD).Bool(); !got {
+			t.Errorf("%s space col = %v, want true", decoded.name, got)
+		}
+		resFD := fieldByColumnName(t, norm.Descriptor(), "resource")
+		resMsg := norm.Get(resFD).Message()
+		svcFD := fieldByColumnName(t, resMsg.Descriptor(), "service-name")
+		if got := resMsg.Get(svcFD).String(); got != "payments" {
+			t.Errorf("%s resource.service-name = %q, want %q", decoded.name, got, "payments")
+		}
+		tagFD := fieldByColumnName(t, resMsg.Descriptor(), "tag-list")
+		tagList := resMsg.Get(tagFD).List()
+		if tagList.Len() != 2 || tagList.Get(0).String() != "prod" || tagList.Get(1).String() != "us" {
+			t.Errorf("%s resource.tag-list len=%d, want [prod us]", decoded.name, tagList.Len())
+		}
+		evFD := fieldByColumnName(t, norm.Descriptor(), "events")
+		evList := norm.Get(evFD).List()
+		if evList.Len() != 1 {
+			t.Fatalf("%s events len = %d, want 1", decoded.name, evList.Len())
+		}
+		evMsg := evList.Get(0).Message()
+		evNmFD := fieldByColumnName(t, evMsg.Descriptor(), "event-name")
+		if got := evMsg.Get(evNmFD).String(); got != "started" {
+			t.Errorf("%s events[0].event-name = %q, want %q", decoded.name, got, "started")
+		}
+	}
+
 	// Error messages must cite the real BigQuery column name, not synthetic
 	// proto identifiers ("col_...").
 	for _, tc := range []struct {
@@ -556,6 +1114,11 @@ func TestFlexibleColumnNames(t *testing.T) {
 		{
 			name:    "type mismatch on flexible scalar",
 			row:     transform.Row{"trace-id": 123},
+			wantCol: "trace-id",
+		},
+		{
+			name:    "type mismatch on case-folded flexible scalar",
+			row:     transform.Row{"TRACE-ID": 123},
 			wantCol: "trace-id",
 		},
 		{
@@ -578,6 +1141,14 @@ func TestFlexibleColumnNames(t *testing.T) {
 			row: transform.Row{
 				"trace-id": "ok",
 				"resource": transform.Row{"service-name": 42},
+			},
+			wantCol: "service-name",
+		},
+		{
+			name: "nested case-folded flexible scalar type mismatch",
+			row: transform.Row{
+				"TRACE-ID": "ok",
+				"RESOURCE": transform.Row{"SERVICE-NAME": 42},
 			},
 			wantCol: "service-name",
 		},
@@ -607,5 +1178,42 @@ func TestFlexibleColumnNames(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkAppendWireRowExactMatch(b *testing.B) {
+	enc, err := New(schema.SpansTableSchema())
+	if err != nil {
+		b.Fatalf("New(SpansTableSchema): %v", err)
+	}
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "checkout")
+	sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4})
+	sp.SetSpanID(pcommon.SpanID{5, 6, 7, 8})
+	sp.SetName("GET /items")
+	sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_001_000_000_000))
+	ev := sp.Events().AppendEmpty()
+	ev.SetName("ev")
+	ev.SetTimestamp(pcommon.Timestamp(1_700_000_000_500_000_000))
+
+	rows, rej := transform.SpanRows(td, opts())
+	if len(rej) != 0 || len(rows) != 1 {
+		b.Fatalf("SpanRows rej=%+v len=%d", rej, len(rows))
+	}
+	row := rows[0]
+	buf := make([]byte, 0, 4096)
+	var wire []byte
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		wire, err = appendWireRow(buf[:0], enc.plan, row)
+		if err != nil || len(wire) == 0 {
+			b.Fatalf("appendWireRow failed: %v", err)
+		}
+		buf = wire
 	}
 }
