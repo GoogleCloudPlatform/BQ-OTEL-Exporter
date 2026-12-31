@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"net/url"
 	"os"
 	"regexp"
@@ -34,6 +35,8 @@ const (
 	maxExpandedBytes   = 64 << 10
 	// maxEchoedSchemeBytes bounds the provider scheme an error message names.
 	maxEchoedSchemeBytes = 32
+	// maxRoutingDestinations mirrors Config.validateRouting's upper bound.
+	maxRoutingDestinations = 1024
 	// maxConfmapDepth bounds recursive "::" confmap key expansion.
 	maxConfmapDepth = 64
 )
@@ -816,6 +819,13 @@ func (s *ExporterSettings) Routing() (RoutingSettings, error) {
 		}
 	}
 
+	if err := s.validateRoutingMaxDestinations(fromAttr != ""); err != nil {
+		return RoutingSettings{}, err
+	}
+	if err := s.validateRoutingIdleTTL(fromAttr != ""); err != nil {
+		return RoutingSettings{}, err
+	}
+
 	var autoCreateTables bool
 	if fromAttr != "" {
 		if len(dests) == 0 {
@@ -848,6 +858,81 @@ func (s *ExporterSettings) Routing() (RoutingSettings, error) {
 		AllowedDestinations:   dests,
 		AutoCreateTables:      autoCreateTables,
 	}, nil
+}
+
+func (s *ExporterSettings) validateRoutingMaxDestinations(fromSet bool) error {
+	raw, err := s.raw("routing", "max_destinations")
+	if err != nil || raw == nil {
+		return err
+	}
+	key := s.keyName("routing", "max_destinations")
+	var val int64
+	switch v := raw.(type) {
+	case string:
+		if findReference(v) != "" {
+			return nil
+		}
+		return fmt.Errorf("%s must be an integer", key)
+	case int:
+		val = int64(v)
+	case int64:
+		val = v
+	case uint64:
+		if v > maxRoutingDestinations {
+			return fmt.Errorf("%s (%d) must not exceed %d", key, v, maxRoutingDestinations)
+		}
+		val = int64(v)
+	default:
+		return fmt.Errorf("%s must be an integer", key)
+	}
+	if val < 0 {
+		return fmt.Errorf("%s must not be negative", key)
+	}
+	if val > maxRoutingDestinations {
+		return fmt.Errorf("%s (%d) must not exceed %d", key, val, maxRoutingDestinations)
+	}
+	if fromSet && val == 0 {
+		return fmt.Errorf("%s must be positive when %s is set", key, s.keyName("routing", "from_resource_attribute"))
+	}
+	return nil
+}
+
+func (s *ExporterSettings) validateRoutingIdleTTL(fromSet bool) error {
+	raw, err := s.raw("routing", "idle_ttl")
+	if err != nil || raw == nil {
+		return err
+	}
+	key := s.keyName("routing", "idle_ttl")
+	var d time.Duration
+	switch v := raw.(type) {
+	case string:
+		if findReference(v) != "" {
+			return nil
+		}
+		parsed, parseErr := time.ParseDuration(v)
+		if parseErr != nil {
+			return fmt.Errorf("%s is not a valid duration: %w", key, parseErr)
+		}
+		d = parsed
+	case int:
+		d = time.Duration(v)
+	case int64:
+		d = time.Duration(v)
+	case uint64:
+		if v > math.MaxInt64 {
+			return fmt.Errorf("%s overflows duration", key)
+		}
+		d = time.Duration(v)
+	default:
+		return fmt.Errorf("%s must be a duration", key)
+	}
+	if d < 0 {
+		return fmt.Errorf("%s must not be negative", key)
+	}
+	if fromSet && d <= 0 {
+		return fmt.Errorf("%s must be positive when %s is set", key, s.keyName("routing", "from_resource_attribute"))
+	}
+	return nil
 }
 
 func (s *ExporterSettings) validateRoutingDestination(itemPrefix string, d RoutingDestination) error {

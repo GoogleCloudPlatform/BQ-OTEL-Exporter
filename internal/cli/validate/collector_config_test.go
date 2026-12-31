@@ -2292,3 +2292,225 @@ func TestExporterSettingsScopedKMSKeys(t *testing.T) {
 		}
 	})
 }
+
+func TestExporterSettingsHasRouting(t *testing.T) {
+	var nilSettings *ExporterSettings
+	if nilSettings.HasRouting() {
+		t.Error("nil ExporterSettings.HasRouting() = true, want false")
+	}
+
+	cases := []struct {
+		name  string
+		lines []string
+		want  bool
+	}{
+		{
+			name:  "absent routing block",
+			lines: []string{"project: host-proj", "dataset: host_ds"},
+			want:  false,
+		},
+		{
+			name:  "null routing block",
+			lines: []string{"project: host-proj", "dataset: host_ds", "routing: null"},
+			want:  false,
+		},
+		{
+			name:  "empty routing mapping",
+			lines: []string{"project: host-proj", "dataset: host_ds", "routing: {}"},
+			want:  false,
+		},
+		{
+			name: "empty allowed_destinations list only",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing:",
+				"  allowed_destinations: []",
+			},
+			want: false,
+		},
+		{
+			name: "whitespace-only from_resource_attribute",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing:",
+				"  from_resource_attribute: \"   \"",
+			},
+			want: false,
+		},
+		{
+			name: "from_resource_attribute alone",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing:",
+				"  from_resource_attribute: tenant.id",
+			},
+			want: true,
+		},
+		{
+			name: "unset env placeholder in from_resource_attribute does not expand",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing:",
+				"  from_resource_attribute: ${env:UNSET_ROUTING_ATTR}",
+			},
+			want: true,
+		},
+		{
+			name: "non-empty allowed_destinations without from_resource_attribute",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing:",
+				"  allowed_destinations:",
+				"    - project: tenant-a",
+				"      dataset: ds_a",
+			},
+			want: true,
+		},
+		{
+			name: "non-mapping routing value",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing: invalid-scalar",
+			},
+			want: true,
+		},
+		{
+			name: "confmap double-colon routing key",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing::from_resource_attribute: tenant.id",
+			},
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := exporterSettings(t, nil, exporterBlock(tc.lines...))
+			if got := s.HasRouting(); got != tc.want {
+				t.Errorf("HasRouting() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExporterSettingsRoutingMaxDestinationsAndIdleTTL(t *testing.T) {
+	baseRouted := []string{
+		"project: host-proj",
+		"dataset: host_ds",
+		"routing:",
+		"  from_resource_attribute: tenant.id",
+		"  allowed_destinations:",
+		"    - project: tenant-a",
+		"      dataset: ds_a",
+	}
+
+	validCases := []struct {
+		name  string
+		lines []string
+	}{
+		{
+			name:  "valid max_destinations and idle_ttl",
+			lines: append(slices.Clone(baseRouted), "  max_destinations: 64", "  idle_ttl: 15m"),
+		},
+		{
+			name:  "max_destinations at upper bound 1024",
+			lines: append(slices.Clone(baseRouted), "  max_destinations: 1024", "  idle_ttl: 1s"),
+		},
+		{
+			name:  "unset env placeholders skipped cleanly",
+			lines: append(slices.Clone(baseRouted), "  max_destinations: ${env:UNSET_MAX_DESTS}", "  idle_ttl: ${env:UNSET_IDLE_TTL}"),
+		},
+		{
+			name: "zero values allowed when routing is inactive",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing:",
+				"  max_destinations: 0",
+				"  idle_ttl: 0s",
+			},
+		},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := exporterSettings(t, nil, exporterBlock(tc.lines...))
+			if _, err := s.Routing(); err != nil {
+				t.Fatalf("Routing() unexpected error = %v", err)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name    string
+		lines   []string
+		wantErr string
+	}{
+		{
+			name:    "negative max_destinations",
+			lines:   append(slices.Clone(baseRouted), "  max_destinations: -1"),
+			wantErr: "must not be negative",
+		},
+		{
+			name:    "max_destinations exceeds 1024",
+			lines:   append(slices.Clone(baseRouted), "  max_destinations: 1025"),
+			wantErr: "must not exceed 1024",
+		},
+		{
+			name:    "zero max_destinations when from_resource_attribute set",
+			lines:   append(slices.Clone(baseRouted), "  max_destinations: 0"),
+			wantErr: "must be positive",
+		},
+		{
+			name:    "string max_destinations rejected",
+			lines:   append(slices.Clone(baseRouted), `  max_destinations: "64"`),
+			wantErr: "must be an integer",
+		},
+		{
+			name:    "negative idle_ttl",
+			lines:   append(slices.Clone(baseRouted), "  idle_ttl: -5s"),
+			wantErr: "must not be negative",
+		},
+		{
+			name:    "zero idle_ttl when from_resource_attribute set",
+			lines:   append(slices.Clone(baseRouted), "  idle_ttl: 0s"),
+			wantErr: "must be positive",
+		},
+		{
+			name:    "invalid idle_ttl duration string",
+			lines:   append(slices.Clone(baseRouted), "  idle_ttl: not-a-duration"),
+			wantErr: "is not a valid duration",
+		},
+		{
+			name:    "boolean idle_ttl rejected",
+			lines:   append(slices.Clone(baseRouted), "  idle_ttl: true"),
+			wantErr: "must be a duration",
+		},
+		{
+			name: "negative max_destinations rejected even when routing inactive",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing:",
+				"  max_destinations: -2",
+			},
+			wantErr: "must not be negative",
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := exporterSettings(t, nil, exporterBlock(tc.lines...))
+			_, err := s.Routing()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Routing() error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}

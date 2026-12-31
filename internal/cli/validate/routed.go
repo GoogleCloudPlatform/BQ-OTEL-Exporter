@@ -148,11 +148,7 @@ func (c *Config) normalizeRoutedDestinations() error {
 			}
 		}
 	}
-	checkDedupCollisions := c.AutoCreateTables ||
-		c.AutoCreate ||
-		slices.Contains(c.Checks, CategoryAutoCreate) ||
-		slices.Contains(c.AutoCreatePermissions, permTablesCreate)
-	if checkDedupCollisions {
+	if c.AutoCreateTables {
 		for _, d := range dests {
 			for _, sig := range c.Signals {
 				tbl := d.tableForSignal(sig, *c)

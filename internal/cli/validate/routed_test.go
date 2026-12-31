@@ -177,6 +177,20 @@ func TestConfigValidateRoutedDestinations(t *testing.T) {
 		}
 	})
 
+	t.Run("dedup name allowed when auto_create.dataset is enabled without auto_create.tables", func(t *testing.T) {
+		cfg := base
+		cfg.AutoCreate = true
+		cfg.AutoCreateTables = false
+		cfg.Checks = []Category{CategoryAutoCreate}
+		cfg.AutoCreatePermissions = []string{permDatasetsCreate, permTablesCreate, permTablesUpdate}
+		cfg.RoutedDestinations = []RoutingDestination{{
+			Project: "tenant-a", Dataset: "ds", TracesTable: "foo", LogsTable: "foo_dedup",
+		}}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() unexpected error when auto_create.tables is false = %v", err)
+		}
+	})
+
 	t.Run("routed destination matching default signal destination with identical casing is allowed", func(t *testing.T) {
 		cfg := base
 		cfg.RoutedDestinations = []RoutingDestination{{
@@ -777,7 +791,7 @@ func TestRunRoutedScopedCMEK(t *testing.T) {
 }
 
 func TestRunRoutedCaseSensitiveDatasets(t *testing.T) {
-	makeTable := func(project, dataset, id string, ts *storagepb.TableSchema, quarantine bool) *bigqueryapi.Table {
+	makeTable := func(t *testing.T, project, dataset, id string, ts *storagepb.TableSchema, quarantine bool) *bigqueryapi.Table {
 		t.Helper()
 		write := bqfake.NewServer(t)
 		if err := write.SeedTable(project, dataset, id, ts); err != nil {
@@ -810,10 +824,10 @@ func TestRunRoutedCaseSensitiveDatasets(t *testing.T) {
 		type dsKey struct{ project, dataset string }
 		datasets := map[dsKey]map[string]*bigqueryapi.Table{
 			{project: "tenant-proj", dataset: "Tenant_DS"}: {
-				"a_spans": makeTable("tenant-proj", "Tenant_DS", "a_spans", schema.SpansTableSchema(), false),
+				"a_spans": makeTable(t, "tenant-proj", "Tenant_DS", "a_spans", schema.SpansTableSchema(), false),
 			},
 			{project: "tenant-proj", dataset: "tenant_ds"}: {
-				"b_spans": makeTable("tenant-proj", "tenant_ds", "b_spans", schema.SpansTableSchema(), false),
+				"b_spans": makeTable(t, "tenant-proj", "tenant_ds", "b_spans", schema.SpansTableSchema(), false),
 			},
 		}
 		var (
@@ -912,10 +926,10 @@ func TestRunRoutedCaseSensitiveDatasets(t *testing.T) {
 		type dsKey struct{ project, dataset string }
 		datasets := map[dsKey]map[string]*bigqueryapi.Table{
 			{project: "host-proj", dataset: "Telemetry"}: {
-				"otel_quarantine": makeTable("host-proj", "Telemetry", "otel_quarantine", schema.QuarantineTableSchema(), true),
+				"otel_quarantine": makeTable(t, "host-proj", "Telemetry", "otel_quarantine", schema.QuarantineTableSchema(), true),
 			},
 			{project: "host-proj", dataset: "telemetry"}: {
-				"a_spans": makeTable("host-proj", "telemetry", "a_spans", schema.SpansTableSchema(), false),
+				"a_spans": makeTable(t, "host-proj", "telemetry", "a_spans", schema.SpansTableSchema(), false),
 			},
 		}
 		var (
@@ -1194,4 +1208,721 @@ func TestRunRoutedAutoCreateMultipleTablesSameDataset(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("three_tables_missing_update_on_third_fails", func(t *testing.T) {
+		threeTables := map[string]*bigqueryapi.Table{
+			"logs_a": makeLogsTable("tenant-proj", "shared_ds", "logs_a"),
+			"logs_b": makeLogsTable("tenant-proj", "shared_ds", "logs_b"),
+			"logs_c": makeLogsTable("tenant-proj", "shared_ds", "logs_c"),
+		}
+		threeGranted := map[string][]string{
+			"logs_a": {permTablesUpdate},
+			"logs_b": {permTablesUpdate},
+			"logs_c": nil,
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			path := strings.TrimPrefix(r.URL.Path, "/bigquery/v2/projects/")
+			parts := strings.Split(path, "/")
+			if len(parts) == 3 && parts[0] == "tenant-proj" && parts[1] == "datasets" && parts[2] == "shared_ds" && r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(&bigqueryapi.Dataset{
+					DatasetReference: &bigqueryapi.DatasetReference{ProjectId: "tenant-proj", DatasetId: "shared_ds"},
+					Location:         "US",
+				})
+				return
+			}
+			if len(parts) == 5 && parts[3] == "tables" {
+				rawTbl := parts[4]
+				if strings.HasSuffix(rawTbl, ":testIamPermissions") && r.Method == http.MethodPost {
+					tblID := strings.TrimSuffix(rawTbl, ":testIamPermissions")
+					var req bigqueryapi.TestIamPermissionsRequest
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					var granted []string
+					for _, p := range req.Permissions {
+						if slices.Contains(threeGranted[tblID], p) {
+							granted = append(granted, p)
+						}
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(&bigqueryapi.TestIamPermissionsResponse{Permissions: granted})
+					return
+				}
+				tbl, ok := threeTables[rawTbl]
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(tbl)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		report, err := Run(context.Background(), Config{
+			Project:        "host-proj",
+			Dataset:        "host_ds",
+			SkipQuarantine: true,
+			Signals:        []Signal{SignalLogs},
+			Checks:         []Category{CategoryAutoCreate},
+			AutoCreatePermissions: []string{
+				permTablesCreate, permTablesUpdate,
+			},
+			ClientOptions: []option.ClientOption{option.WithEndpoint(srv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+			ResourceManagerClientOptions: []option.ClientOption{
+				option.WithEndpoint(crmSrv.URL),
+				option.WithoutAuthentication(),
+			},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-proj", Dataset: "shared_ds", LogsTable: "logs_a"},
+				{Alias: "b", Project: "tenant-proj", Dataset: "shared_ds", LogsTable: "logs_b"},
+				{Alias: "c", Project: "tenant-proj", Dataset: "shared_ds", LogsTable: "logs_c"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if report.Conforms {
+			var b strings.Builder
+			_ = report.WriteText(&b)
+			t.Fatalf("expected NOT CONFORMANT when third table lacks %s, got:\n%s", permTablesUpdate, b.String())
+		}
+		var passA, passB, failC bool
+		for _, c := range report.Checks {
+			if c.Category != CategoryAutoCreate || c.Name != "table auto-create permissions" {
+				continue
+			}
+			switch {
+			case c.Resource == "tenant-proj.shared_ds.logs_a" && c.Status == StatusPass:
+				passA = true
+			case c.Resource == "tenant-proj.shared_ds.logs_b" && c.Status == StatusPass:
+				passB = true
+			case c.Resource == "tenant-proj.shared_ds.logs_c" && c.Status == StatusFail && strings.Contains(c.Detail, permTablesUpdate):
+				failC = true
+			}
+		}
+		if !passA || !passB || !failC {
+			var b strings.Builder
+			_ = report.WriteText(&b)
+			t.Fatalf("expected PASS on logs_a/logs_b and FAIL missing %s on logs_c, got:\n%s", permTablesUpdate, b.String())
+		}
+	})
+
+	t.Run("shared_quarantine_dataset_checks_update_only_on_quarantine", func(t *testing.T) {
+		makeQuarTable := func(t *testing.T, project, dataset, id string) *bigqueryapi.Table {
+			t.Helper()
+			write := bqfake.NewServer(t)
+			if err := write.SeedTable(project, dataset, id, schema.QuarantineTableSchema()); err != nil {
+				t.Fatal(err)
+			}
+			tbl, ok := write.Table(project, dataset, id)
+			if !ok {
+				t.Fatalf("missing bqfake table %s.%s.%s", project, dataset, id)
+			}
+			md, err := schema.QuarantineDestinationMetadata()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if md.TimePartitioning != nil {
+				tbl.TimePartitioning = &bigqueryapi.TimePartitioning{
+					Type: string(md.TimePartitioning.Type), Field: md.TimePartitioning.Field,
+				}
+			}
+			if md.Clustering != nil {
+				tbl.Clustering = &bigqueryapi.Clustering{Fields: md.Clustering.Fields}
+			}
+			tbl.Labels = md.Labels
+			return tbl
+		}
+
+		for _, tc := range []struct {
+			name            string
+			includeSignal   bool
+			quarantinePerms []string
+			wantConforms    bool
+			wantQuarStatus  Status
+			wantFallback    bool
+		}{
+			{
+				name:            "signal_and_quarantine_pass_without_createIndex_on_quarantine",
+				includeSignal:   true,
+				quarantinePerms: []string{permTablesUpdate},
+				wantConforms:    true,
+				wantQuarStatus:  StatusPass,
+			},
+			{
+				name:            "quarantine_missing_update_fails_in_shared_dataset",
+				includeSignal:   true,
+				quarantinePerms: nil,
+				wantConforms:    false,
+				wantQuarStatus:  StatusFail,
+			},
+			{
+				name:            "quarantine_exists_while_signal_table_absent_still_checks_signal_fallback",
+				includeSignal:   false,
+				quarantinePerms: []string{permTablesUpdate},
+				wantConforms:    true,
+				wantQuarStatus:  StatusPass,
+				wantFallback:    true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				objs := map[string]*bigqueryapi.Table{
+					"otel_quarantine": makeQuarTable(t, "host-proj", "shared_ds", "otel_quarantine"),
+				}
+				if tc.includeSignal {
+					objs["logs_a"] = makeLogsTable("host-proj", "shared_ds", "logs_a")
+				}
+				var (
+					reqMu            sync.Mutex
+					requestedByTable = map[string][]string{}
+				)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					path := strings.TrimPrefix(r.URL.Path, "/bigquery/v2/projects/")
+					parts := strings.Split(path, "/")
+					if len(parts) == 3 && parts[0] == "host-proj" && parts[1] == "datasets" && parts[2] == "shared_ds" && r.Method == http.MethodGet {
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(&bigqueryapi.Dataset{
+							DatasetReference: &bigqueryapi.DatasetReference{ProjectId: "host-proj", DatasetId: "shared_ds"},
+							Location:         "US",
+						})
+						return
+					}
+					if len(parts) == 5 && parts[3] == "tables" {
+						rawTbl := parts[4]
+						if strings.HasSuffix(rawTbl, ":testIamPermissions") && r.Method == http.MethodPost {
+							tblID := strings.TrimSuffix(rawTbl, ":testIamPermissions")
+							var req bigqueryapi.TestIamPermissionsRequest
+							_ = json.NewDecoder(r.Body).Decode(&req)
+							reqMu.Lock()
+							requestedByTable[tblID] = slices.Clone(req.Permissions)
+							reqMu.Unlock()
+							allowed := []string{permTablesUpdate, permTablesCreateIndex}
+							if tblID == "otel_quarantine" {
+								allowed = tc.quarantinePerms
+							}
+							var granted []string
+							for _, p := range req.Permissions {
+								if slices.Contains(allowed, p) {
+									granted = append(granted, p)
+								}
+							}
+							w.Header().Set("Content-Type", "application/json")
+							_ = json.NewEncoder(w).Encode(&bigqueryapi.TestIamPermissionsResponse{Permissions: granted})
+							return
+						}
+						tbl, ok := objs[rawTbl]
+						if !ok {
+							w.WriteHeader(http.StatusNotFound)
+							_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(tbl)
+						return
+					}
+					http.NotFound(w, r)
+				}))
+				t.Cleanup(srv.Close)
+
+				// CRM grants jobs.create only so dataset-scoped fallback emits WARN.
+				jobsOnlyCRM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"permissions": []string{permJobsCreate}})
+				}))
+				t.Cleanup(jobsOnlyCRM.Close)
+
+				report, err := Run(context.Background(), Config{
+					Project:        "host-proj",
+					Dataset:        "shared_ds",
+					SkipQuarantine: false,
+					Signals:        []Signal{SignalLogs},
+					Checks:         []Category{CategoryAutoCreate},
+					AutoCreatePermissions: []string{
+						permTablesCreate, permTablesUpdate, permTablesCreateIndex, permJobsCreate,
+					},
+					ClientOptions: []option.ClientOption{option.WithEndpoint(srv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+					ResourceManagerClientOptions: []option.ClientOption{
+						option.WithEndpoint(jobsOnlyCRM.URL),
+						option.WithoutAuthentication(),
+					},
+					RoutedDestinations: []RoutingDestination{
+						{Alias: "a", Project: "host-proj", Dataset: "shared_ds", LogsTable: "logs_a"},
+					},
+				})
+				if err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+				if report.Conforms != tc.wantConforms {
+					var b strings.Builder
+					_ = report.WriteText(&b)
+					t.Fatalf("Conforms = %v, want %v:\n%s", report.Conforms, tc.wantConforms, b.String())
+				}
+				reqMu.Lock()
+				quarReq := slices.Clone(requestedByTable["otel_quarantine"])
+				reqMu.Unlock()
+				if !slices.Equal(quarReq, []string{permTablesUpdate}) {
+					t.Errorf("otel_quarantine TestPermissions requested %v, want [%s] (no createIndex)", quarReq, permTablesUpdate)
+				}
+				var sawQuar, sawFallback bool
+				for _, c := range report.Checks {
+					if c.Category != CategoryAutoCreate || c.Name != "table auto-create permissions" {
+						continue
+					}
+					if c.Resource == "host-proj.shared_ds.otel_quarantine" && c.Status == tc.wantQuarStatus {
+						sawQuar = true
+					}
+					if c.Resource == "host-proj.shared_ds" && c.Status == StatusWarn && strings.Contains(c.Detail, "before a signal table exists") {
+						sawFallback = true
+					}
+				}
+				if !sawQuar {
+					var b strings.Builder
+					_ = report.WriteText(&b)
+					t.Fatalf("missing expected %s check for host-proj.shared_ds.otel_quarantine:\n%s", tc.wantQuarStatus, b.String())
+				}
+				if sawFallback != tc.wantFallback {
+					var b strings.Builder
+					_ = report.WriteText(&b)
+					t.Fatalf("sawFallback = %v, want %v:\n%s", sawFallback, tc.wantFallback, b.String())
+				}
+			})
+		}
+	})
+}
+
+func TestRunRoutedAutoCreateTableMetadataErrors(t *testing.T) {
+	makeLogsTable := func(t *testing.T, project, dataset, id string) *bigqueryapi.Table {
+		t.Helper()
+		write := bqfake.NewServer(t)
+		if err := write.SeedTable(project, dataset, id, schema.LogsTableSchema()); err != nil {
+			t.Fatal(err)
+		}
+		tbl, ok := write.Table(project, dataset, id)
+		if !ok {
+			t.Fatalf("missing bqfake table %s.%s.%s", project, dataset, id)
+		}
+		md, _, err := schema.DestinationMetadata(schema.LogsTableSchema(), project, dataset, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if md.TimePartitioning != nil {
+			tbl.TimePartitioning = &bigqueryapi.TimePartitioning{
+				Type: string(md.TimePartitioning.Type), Field: md.TimePartitioning.Field,
+			}
+		}
+		if md.Clustering != nil {
+			tbl.Clustering = &bigqueryapi.Clustering{Fields: md.Clustering.Fields}
+		}
+		tbl.Labels = md.Labels
+		return tbl
+	}
+
+	type tableBehavior struct {
+		metaStatus int
+		iamStatus  int
+		iamPerms   []string
+	}
+	cases := []struct {
+		name              string
+		checks            []Category
+		datasetStatus     int
+		tables            map[string]tableBehavior
+		crmPerms          []string
+		wantConforms      bool
+		wantProbed        map[string]int
+		wantTableStatuses map[string]Status
+		wantDetailSubstr  map[string]string
+		wantFallbackWarn  bool
+		wantFallbackPass  bool
+	}{
+		{
+			name:          "second_table_403_metadata_missing_createIndex_fails_auto_create_only",
+			checks:        []Category{CategoryAutoCreate},
+			datasetStatus: http.StatusOK,
+			tables: map[string]tableBehavior{
+				"logs_a": {metaStatus: http.StatusOK, iamStatus: http.StatusOK, iamPerms: []string{permTablesUpdate, permTablesCreateIndex}},
+				"logs_b": {metaStatus: http.StatusForbidden, iamStatus: http.StatusOK, iamPerms: []string{permTablesUpdate}},
+			},
+			crmPerms:          []string{permJobsCreate, permTablesCreate, permTablesUpdate, permTablesCreateIndex},
+			wantConforms:      false,
+			wantProbed:        map[string]int{"logs_a": 1, "logs_b": 1},
+			wantTableStatuses: map[string]Status{"tenant-proj.shared_ds.logs_a": StatusPass, "tenant-proj.shared_ds.logs_b": StatusFail},
+			wantDetailSubstr:  map[string]string{"tenant-proj.shared_ds.logs_b": permTablesCreateIndex},
+		},
+		{
+			name:          "second_table_403_metadata_with_full_iam_passes_auto_create_only",
+			checks:        []Category{CategoryAutoCreate},
+			datasetStatus: http.StatusOK,
+			tables: map[string]tableBehavior{
+				"logs_a": {metaStatus: http.StatusOK, iamStatus: http.StatusOK, iamPerms: []string{permTablesUpdate, permTablesCreateIndex}},
+				"logs_b": {metaStatus: http.StatusForbidden, iamStatus: http.StatusOK, iamPerms: []string{permTablesUpdate, permTablesCreateIndex}},
+			},
+			crmPerms:          []string{permJobsCreate, permTablesCreate, permTablesUpdate, permTablesCreateIndex},
+			wantConforms:      true,
+			wantProbed:        map[string]int{"logs_a": 1, "logs_b": 1},
+			wantTableStatuses: map[string]Status{"tenant-proj.shared_ds.logs_a": StatusPass, "tenant-proj.shared_ds.logs_b": StatusPass},
+		},
+		{
+			name:          "second_table_403_metadata_then_404_iam_treated_as_absent",
+			checks:        []Category{CategoryAutoCreate},
+			datasetStatus: http.StatusOK,
+			tables: map[string]tableBehavior{
+				"logs_a": {metaStatus: http.StatusOK, iamStatus: http.StatusOK, iamPerms: []string{permTablesUpdate, permTablesCreateIndex}},
+				"logs_b": {metaStatus: http.StatusForbidden, iamStatus: http.StatusNotFound},
+			},
+			crmPerms:          []string{permJobsCreate, permTablesCreate, permTablesUpdate, permTablesCreateIndex},
+			wantConforms:      true,
+			wantProbed:        map[string]int{"logs_a": 1, "logs_b": 1},
+			wantTableStatuses: map[string]Status{"tenant-proj.shared_ds.logs_a": StatusPass},
+		},
+		{
+			name:          "second_table_501_metadata_fails_closed_without_iam_probe",
+			checks:        []Category{CategoryAutoCreate},
+			datasetStatus: http.StatusOK,
+			tables: map[string]tableBehavior{
+				"logs_a": {metaStatus: http.StatusOK, iamStatus: http.StatusOK, iamPerms: []string{permTablesUpdate, permTablesCreateIndex}},
+				"logs_b": {metaStatus: http.StatusNotImplemented},
+			},
+			crmPerms:          []string{permJobsCreate, permTablesCreate, permTablesUpdate, permTablesCreateIndex},
+			wantConforms:      false,
+			wantProbed:        map[string]int{"logs_a": 1, "logs_b": 0},
+			wantTableStatuses: map[string]Status{"tenant-proj.shared_ds.logs_a": StatusPass, "tenant-proj.shared_ds.logs_b": StatusFail},
+			wantDetailSubstr:  map[string]string{"tenant-proj.shared_ds.logs_b": "could not inspect table for auto-create permissions"},
+		},
+		{
+			name:          "second_table_401_metadata_fails_closed_with_auth_detail",
+			checks:        []Category{CategoryAutoCreate},
+			datasetStatus: http.StatusOK,
+			tables: map[string]tableBehavior{
+				"logs_a": {metaStatus: http.StatusOK, iamStatus: http.StatusOK, iamPerms: []string{permTablesUpdate, permTablesCreateIndex}},
+				"logs_b": {metaStatus: http.StatusUnauthorized},
+			},
+			crmPerms:          []string{permJobsCreate, permTablesCreate, permTablesUpdate, permTablesCreateIndex},
+			wantConforms:      false,
+			wantProbed:        map[string]int{"logs_a": 1, "logs_b": 0},
+			wantTableStatuses: map[string]Status{"tenant-proj.shared_ds.logs_a": StatusPass, "tenant-proj.shared_ds.logs_b": StatusFail},
+			wantDetailSubstr:  map[string]string{"tenant-proj.shared_ds.logs_b": "credentials were rejected"},
+		},
+		{
+			name:          "all_tables_403_metadata_and_403_iam_fails_without_absent_warn",
+			checks:        []Category{CategoryAutoCreate},
+			datasetStatus: http.StatusOK,
+			tables: map[string]tableBehavior{
+				"logs_a": {metaStatus: http.StatusForbidden, iamStatus: http.StatusForbidden},
+				"logs_b": {metaStatus: http.StatusForbidden, iamStatus: http.StatusForbidden},
+			},
+			crmPerms:          []string{permJobsCreate},
+			wantConforms:      false,
+			wantProbed:        map[string]int{"logs_a": 1, "logs_b": 1},
+			wantTableStatuses: map[string]Status{"tenant-proj.shared_ds.logs_a": StatusFail, "tenant-proj.shared_ds.logs_b": StatusFail},
+			wantDetailSubstr:  map[string]string{"tenant-proj.shared_ds.logs_a": "permission denied testing table permissions"},
+		},
+		{
+			name:          "all_tables_501_metadata_fails_without_absent_warn",
+			checks:        []Category{CategoryAutoCreate},
+			datasetStatus: http.StatusOK,
+			tables: map[string]tableBehavior{
+				"logs_a": {metaStatus: http.StatusNotImplemented},
+				"logs_b": {metaStatus: http.StatusNotImplemented},
+			},
+			crmPerms:          []string{permJobsCreate},
+			wantConforms:      false,
+			wantProbed:        map[string]int{"logs_a": 0, "logs_b": 0},
+			wantTableStatuses: map[string]Status{"tenant-proj.shared_ds.logs_a": StatusFail, "tenant-proj.shared_ds.logs_b": StatusFail},
+			wantDetailSubstr:  map[string]string{"tenant-proj.shared_ds.logs_a": "could not inspect table for auto-create permissions"},
+		},
+		{
+			name:          "all_tables_403_metadata_then_404_iam_falls_back_to_crm_pass",
+			checks:        []Category{CategoryAutoCreate},
+			datasetStatus: http.StatusOK,
+			tables: map[string]tableBehavior{
+				"logs_a": {metaStatus: http.StatusForbidden, iamStatus: http.StatusNotFound},
+				"logs_b": {metaStatus: http.StatusForbidden, iamStatus: http.StatusNotFound},
+			},
+			crmPerms:         []string{permJobsCreate, permTablesCreate, permTablesUpdate, permTablesCreateIndex},
+			wantConforms:     true,
+			wantProbed:       map[string]int{"logs_a": 1, "logs_b": 1},
+			wantFallbackPass: true,
+		},
+		{
+			name:          "all_tables_403_metadata_then_404_iam_falls_back_to_crm_warn",
+			checks:        []Category{CategoryAutoCreate},
+			datasetStatus: http.StatusOK,
+			tables: map[string]tableBehavior{
+				"logs_a": {metaStatus: http.StatusForbidden, iamStatus: http.StatusNotFound},
+				"logs_b": {metaStatus: http.StatusForbidden, iamStatus: http.StatusNotFound},
+			},
+			crmPerms:         []string{permJobsCreate},
+			wantConforms:     true,
+			wantProbed:       map[string]int{"logs_a": 1, "logs_b": 1},
+			wantFallbackWarn: true,
+		},
+		{
+			name:          "cached_schema_and_auto_create_dataset_403_still_probes_tables",
+			checks:        []Category{CategorySchema, CategoryAutoCreate},
+			datasetStatus: http.StatusForbidden,
+			tables: map[string]tableBehavior{
+				"logs_a": {metaStatus: http.StatusOK, iamStatus: http.StatusOK, iamPerms: []string{permTablesUpdate, permTablesCreateIndex}},
+				"logs_b": {metaStatus: http.StatusForbidden, iamStatus: http.StatusOK, iamPerms: []string{permTablesUpdate}},
+			},
+			crmPerms:          []string{permJobsCreate, permTablesCreate, permTablesUpdate, permTablesCreateIndex},
+			wantConforms:      false,
+			wantProbed:        map[string]int{"logs_a": 1, "logs_b": 1},
+			wantTableStatuses: map[string]Status{"tenant-proj.shared_ds.logs_a": StatusPass, "tenant-proj.shared_ds.logs_b": StatusFail},
+			wantDetailSubstr:  map[string]string{"tenant-proj.shared_ds.logs_b": permTablesCreateIndex},
+		},
+		{
+			name:          "cached_schema_and_auto_create_second_table_400_fails_closed",
+			checks:        []Category{CategorySchema, CategoryAutoCreate},
+			datasetStatus: http.StatusOK,
+			tables: map[string]tableBehavior{
+				"logs_a": {metaStatus: http.StatusOK, iamStatus: http.StatusOK, iamPerms: []string{permTablesUpdate, permTablesCreateIndex}},
+				"logs_b": {metaStatus: http.StatusBadRequest},
+			},
+			crmPerms:          []string{permJobsCreate, permTablesCreate, permTablesUpdate, permTablesCreateIndex},
+			wantConforms:      false,
+			wantProbed:        map[string]int{"logs_a": 1, "logs_b": 0},
+			wantTableStatuses: map[string]Status{"tenant-proj.shared_ds.logs_a": StatusPass, "tenant-proj.shared_ds.logs_b": StatusFail},
+			wantDetailSubstr:  map[string]string{"tenant-proj.shared_ds.logs_b": "could not inspect table for auto-create permissions"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			seeded := map[string]*bigqueryapi.Table{
+				"logs_a": makeLogsTable(t, "tenant-proj", "shared_ds", "logs_a"),
+				"logs_b": makeLogsTable(t, "tenant-proj", "shared_ds", "logs_b"),
+			}
+			var (
+				mu             sync.Mutex
+				probedTableIAM = map[string]int{}
+			)
+			bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				path := strings.TrimPrefix(r.URL.Path, "/bigquery/v2/projects/")
+				parts := strings.Split(path, "/")
+				if len(parts) < 3 || parts[0] != "tenant-proj" || parts[1] != "datasets" || parts[2] != "shared_ds" {
+					w.WriteHeader(http.StatusNotFound)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+					return
+				}
+				if len(parts) == 3 && r.Method == http.MethodGet {
+					w.Header().Set("Content-Type", "application/json")
+					if tc.datasetStatus != http.StatusOK {
+						w.WriteHeader(tc.datasetStatus)
+						_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": tc.datasetStatus, "message": http.StatusText(tc.datasetStatus)}})
+						return
+					}
+					_ = json.NewEncoder(w).Encode(&bigqueryapi.Dataset{
+						DatasetReference: &bigqueryapi.DatasetReference{ProjectId: "tenant-proj", DatasetId: "shared_ds"},
+						Location:         "US",
+					})
+					return
+				}
+				if len(parts) == 5 && parts[3] == "tables" {
+					rawTbl := parts[4]
+					if strings.HasSuffix(rawTbl, ":testIamPermissions") && r.Method == http.MethodPost {
+						tblID := strings.TrimSuffix(rawTbl, ":testIamPermissions")
+						var req bigqueryapi.TestIamPermissionsRequest
+						_ = json.NewDecoder(r.Body).Decode(&req)
+						mu.Lock()
+						probedTableIAM[tblID]++
+						mu.Unlock()
+						beh := tc.tables[tblID]
+						w.Header().Set("Content-Type", "application/json")
+						if beh.iamStatus != http.StatusOK {
+							w.WriteHeader(beh.iamStatus)
+							_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": beh.iamStatus, "message": http.StatusText(beh.iamStatus)}})
+							return
+						}
+						var granted []string
+						for _, p := range req.Permissions {
+							if slices.Contains(beh.iamPerms, p) {
+								granted = append(granted, p)
+							}
+						}
+						_ = json.NewEncoder(w).Encode(&bigqueryapi.TestIamPermissionsResponse{Permissions: granted})
+						return
+					}
+					beh, ok := tc.tables[rawTbl]
+					if !ok {
+						w.WriteHeader(http.StatusNotFound)
+						_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					if beh.metaStatus != http.StatusOK {
+						w.WriteHeader(beh.metaStatus)
+						_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": beh.metaStatus, "message": http.StatusText(beh.metaStatus)}})
+						return
+					}
+					_ = json.NewEncoder(w).Encode(seeded[rawTbl])
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			t.Cleanup(bqSrv.Close)
+
+			crmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Permissions []string `json:"permissions"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				var granted []string
+				for _, p := range req.Permissions {
+					if slices.Contains(tc.crmPerms, p) {
+						granted = append(granted, p)
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"permissions": granted})
+			}))
+			t.Cleanup(crmSrv.Close)
+
+			report, err := Run(context.Background(), Config{
+				Project:        "host-proj",
+				Dataset:        "host_ds",
+				SkipQuarantine: true,
+				Signals:        []Signal{SignalLogs},
+				Checks:         tc.checks,
+				AutoCreatePermissions: []string{
+					permTablesCreate, permTablesUpdate, permTablesCreateIndex, permJobsCreate,
+				},
+				ClientOptions: []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+				ResourceManagerClientOptions: []option.ClientOption{
+					option.WithEndpoint(crmSrv.URL),
+					option.WithoutAuthentication(),
+				},
+				RoutedDestinations: []RoutingDestination{
+					{Alias: "a", Project: "tenant-proj", Dataset: "shared_ds", LogsTable: "logs_a"},
+					{Alias: "b", Project: "tenant-proj", Dataset: "shared_ds", LogsTable: "logs_b"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if report.Conforms != tc.wantConforms {
+				var b strings.Builder
+				_ = report.WriteText(&b)
+				t.Fatalf("Conforms = %v, want %v:\n%s", report.Conforms, tc.wantConforms, b.String())
+			}
+			mu.Lock()
+			for tblID, wantCalls := range tc.wantProbed {
+				if probedTableIAM[tblID] != wantCalls {
+					t.Errorf("probedTableIAM[%q] = %d, want %d", tblID, probedTableIAM[tblID], wantCalls)
+				}
+			}
+			mu.Unlock()
+
+			gotTableChecks := map[string]Check{}
+			var sawFallbackWarn, sawFallbackPass bool
+			for _, c := range report.Checks {
+				if c.Category != CategoryAutoCreate || c.Name != "table auto-create permissions" {
+					continue
+				}
+				if c.Resource == "tenant-proj.shared_ds" {
+					if c.Status == StatusWarn && strings.Contains(c.Detail, "before a signal table exists") {
+						sawFallbackWarn = true
+					}
+					if c.Status == StatusPass {
+						sawFallbackPass = true
+					}
+					continue
+				}
+				gotTableChecks[c.Resource] = c
+			}
+			if len(gotTableChecks) != len(tc.wantTableStatuses) {
+				var b strings.Builder
+				_ = report.WriteText(&b)
+				t.Fatalf("got %d per-table checks (%v), want %d:\n%s", len(gotTableChecks), gotTableChecks, len(tc.wantTableStatuses), b.String())
+			}
+			for res, wantStatus := range tc.wantTableStatuses {
+				c, ok := gotTableChecks[res]
+				if !ok || c.Status != wantStatus {
+					var b strings.Builder
+					_ = report.WriteText(&b)
+					t.Fatalf("table check %s = %+v, want status %s:\n%s", res, c, wantStatus, b.String())
+				}
+			}
+			for res, wantSub := range tc.wantDetailSubstr {
+				c := gotTableChecks[res]
+				if !strings.Contains(c.Detail, wantSub) {
+					t.Errorf("table check %s detail = %q, want substring %q", res, c.Detail, wantSub)
+				}
+			}
+			if sawFallbackWarn != tc.wantFallbackWarn {
+				var b strings.Builder
+				_ = report.WriteText(&b)
+				t.Fatalf("sawFallbackWarn = %v, want %v:\n%s", sawFallbackWarn, tc.wantFallbackWarn, b.String())
+			}
+			if sawFallbackPass != tc.wantFallbackPass {
+				var b strings.Builder
+				_ = report.WriteText(&b)
+				t.Fatalf("sawFallbackPass = %v, want %v:\n%s", sawFallbackPass, tc.wantFallbackPass, b.String())
+			}
+		})
+	}
+
+	t.Run("non_routed_all_tables_403_then_404_iam_requests_table_perms_in_crm", func(t *testing.T) {
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/datasets/shared_ds"):
+				_ = json.NewEncoder(w).Encode(&bigqueryapi.Dataset{
+					DatasetReference: &bigqueryapi.DatasetReference{ProjectId: "tenant-proj", DatasetId: "shared_ds"},
+					Location:         "US",
+				})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, ":testIamPermissions"):
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+			default:
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 403, "message": "forbidden"}})
+			}
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		crmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Permissions []string `json:"permissions"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"permissions": req.Permissions})
+		}))
+		t.Cleanup(crmSrv.Close)
+
+		report, err := Run(context.Background(), Config{
+			Project:        "tenant-proj",
+			Dataset:        "shared_ds",
+			SkipQuarantine: true,
+			Signals:        []Signal{SignalLogs},
+			Checks:         []Category{CategoryAutoCreate},
+			AutoCreatePermissions: []string{
+				permTablesCreate, permTablesUpdate, permTablesCreateIndex, permJobsCreate,
+			},
+			ClientOptions: []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+			ResourceManagerClientOptions: []option.ClientOption{
+				option.WithEndpoint(crmSrv.URL),
+				option.WithoutAuthentication(),
+			},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		var sawFallbackPass bool
+		for _, c := range report.Checks {
+			if c.Category == CategoryAutoCreate && c.Name == "table auto-create permissions" &&
+				c.Resource == "tenant-proj.shared_ds" && c.Status == StatusPass {
+				sawFallbackPass = true
+			}
+		}
+		if !sawFallbackPass {
+			var b strings.Builder
+			_ = report.WriteText(&b)
+			t.Fatalf("expected non-routed CRM fallback PASS when all 403 tables return 404 on TestPermissions, got:\n%s", b.String())
+		}
+	})
 }
