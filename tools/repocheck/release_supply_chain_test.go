@@ -85,7 +85,7 @@ const (
 	attestBuildProvenanceV4 = "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8"
 	cosignInstallerV4       = "sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab"
 	downloadSyftV0          = "anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56"
-	gcpAuthV3               = "google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093"
+	gcpAuthV3               = "google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77"
 	gcpSetupGcloudV3        = "google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db"
 	exitGateWIFProvider     = "projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github"
 

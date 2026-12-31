@@ -6690,7 +6690,20 @@ func matchSameLineValidJSONContainerEndWithState(s string, start int, inOuterDou
 	return cEnd, "", nil, true
 }
 
+func isDirectColonJSONWrapperKey(key string) bool {
+	switch strings.ToLower(key) {
+	case "value", "val", "key", "raw":
+		return true
+	default:
+		return false
+	}
+}
+
 func collectDirectColonJSONContainerInnerSpans(line string, lineOffset, start, end, depth int, enclosingMasks []diagSpan) []diagSpan {
+	return collectDirectColonJSONContainerInnerSpansWithMode(line, lineOffset, start, end, depth, true, enclosingMasks)
+}
+
+func collectDirectColonJSONContainerInnerSpansWithMode(line string, lineOffset, start, end, depth int, redactArrayStrings bool, enclosingMasks []diagSpan) []diagSpan {
 	if depth > 8 || end <= start+2 || end > len(line) {
 		return nil
 	}
@@ -6712,12 +6725,15 @@ func collectDirectColonJSONContainerInnerSpans(line string, lineOffset, start, e
 	}
 	switch line[start] {
 	case '[':
-		// Redact top-level raw string elements (and nested string arrays such as
-		// `[["my_api_key"]]`) directly under X-Api-Key:, while leaving object/
-		// number/bool/null elements untouched for normal scanning.
+		// Redact raw string elements (and nested string arrays) only when
+		// redactArrayStrings is true (top-level arrays directly under
+		// X-Api-Key: or arrays under wrapper keys "value"/"val"/"key"/"raw").
+		// Always traverse nested arrays and objects so credential wrapper keys
+		// nested under object keys are redacted while benign diagnostic arrays
+		// (e.g. "tags":["prod-us"]) and number/bool/null elements remain intact.
 		p := start + 1
 		for p < end-1 {
-			for p < end-1 && (line[p] == ' ' || line[p] == '\t' || line[p] == ',') {
+			for p < end-1 && (isJSONWhitespace(line[p]) || line[p] == ',') {
 				p++
 			}
 			if p >= end-1 {
@@ -6729,20 +6745,23 @@ func collectDirectColonJSONContainerInnerSpans(line string, lineOffset, start, e
 				if rel < 0 {
 					return out
 				}
-				appendInner(p+1, p+1+rel)
+				if redactArrayStrings {
+					appendInner(p+1, p+1+rel)
+				}
 				p = p + 1 + rel + 1
 			case '[':
 				subEnd, ok := findBalancedPlainJSONContainerEnd(line[:end-1], p)
 				if !ok || subEnd <= p {
 					return out
 				}
-				out = append(out, collectDirectColonJSONContainerInnerSpans(line, lineOffset, p, subEnd, depth+1, enclosingMasks)...)
+				out = append(out, collectDirectColonJSONContainerInnerSpansWithMode(line, lineOffset, p, subEnd, depth+1, redactArrayStrings, enclosingMasks)...)
 				p = subEnd
 			case '{':
 				subEnd, ok := findBalancedPlainJSONContainerEnd(line[:end-1], p)
 				if !ok || subEnd <= p {
 					return out
 				}
+				out = append(out, collectDirectColonJSONContainerInnerSpansWithMode(line, lineOffset, p, subEnd, depth+1, false, enclosingMasks)...)
 				p = subEnd
 			default:
 				for p < end-1 && line[p] != ',' {
@@ -6751,12 +6770,14 @@ func collectDirectColonJSONContainerInnerSpans(line string, lineOffset, start, e
 			}
 		}
 	case '{':
-		// Redact string values under generic single-value wrapper keys ("value",
-		// "val", "key", "raw") directly under X-Api-Key: {...}, preserving benign
-		// status objects like {"healthy":true}.
+		// Redact string values and string arrays under generic single-value
+		// wrapper keys ("value", "val", "key", "raw"), and recurse into nested
+		// objects and arrays so wrappers nested under object keys (e.g.
+		// {"keys":[{"value":"..."}]}) are redacted without over-redacting
+		// benign diagnostic fields or non-wrapper string arrays.
 		p := start + 1
 		for p < end-1 {
-			for p < end-1 && (line[p] == ' ' || line[p] == '\t' || line[p] == ',') {
+			for p < end-1 && (isJSONWhitespace(line[p]) || line[p] == ',') {
 				p++
 			}
 			if p >= end-1 || line[p] != '"' {
@@ -6768,14 +6789,14 @@ func collectDirectColonJSONContainerInnerSpans(line string, lineOffset, start, e
 			}
 			keyStr := line[p+1 : p+1+kRel]
 			p = p + 1 + kRel + 1
-			for p < end-1 && (line[p] == ' ' || line[p] == '\t') {
+			for p < end-1 && isJSONWhitespace(line[p]) {
 				p++
 			}
 			if p >= end-1 || line[p] != ':' {
 				break
 			}
 			p++
-			for p < end-1 && (line[p] == ' ' || line[p] == '\t') {
+			for p < end-1 && isJSONWhitespace(line[p]) {
 				p++
 			}
 			if p >= end-1 {
@@ -6787,16 +6808,23 @@ func collectDirectColonJSONContainerInnerSpans(line string, lineOffset, start, e
 				if vRel < 0 {
 					return out
 				}
-				switch strings.ToLower(keyStr) {
-				case "value", "val", "key", "raw":
+				if isDirectColonJSONWrapperKey(keyStr) {
 					appendInner(p+1, p+1+vRel)
 				}
 				p = p + 1 + vRel + 1
-			case '{', '[':
+			case '{':
 				subEnd, ok := findBalancedPlainJSONContainerEnd(line[:end-1], p)
 				if !ok || subEnd <= p {
 					return out
 				}
+				out = append(out, collectDirectColonJSONContainerInnerSpansWithMode(line, lineOffset, p, subEnd, depth+1, false, enclosingMasks)...)
+				p = subEnd
+			case '[':
+				subEnd, ok := findBalancedPlainJSONContainerEnd(line[:end-1], p)
+				if !ok || subEnd <= p {
+					return out
+				}
+				out = append(out, collectDirectColonJSONContainerInnerSpansWithMode(line, lineOffset, p, subEnd, depth+1, isDirectColonJSONWrapperKey(keyStr), enclosingMasks)...)
 				p = subEnd
 			default:
 				for p < end-1 && line[p] != ',' {
@@ -6813,11 +6841,16 @@ func collectDirectColonAuthTokenSpansAtWithState(line string, lineOffset, scheme
 }
 
 func collectDirectColonAuthTokenSpansAtWithJSONState(line string, lineOffset, schemeStart int, enclosingMasks []diagSpan, nextCloseParen *int, jsonState *colonJSONContainerScanState, inOuterDoubleQuote, multiSpaceAfterColon bool) []diagSpan {
+	spans, _ := collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line, lineOffset, schemeStart, enclosingMasks, nextCloseParen, jsonState, inOuterDoubleQuote, multiSpaceAfterColon)
+	return spans
+}
+
+func collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line string, lineOffset, schemeStart int, enclosingMasks []diagSpan, nextCloseParen *int, jsonState *colonJSONContainerScanState, inOuterDoubleQuote, multiSpaceAfterColon bool) ([]diagSpan, bool) {
 	if schemeStart >= len(line) || isTrailingLineCR(line, schemeStart) {
-		return nil
+		return nil, false
 	}
 	if isPosCoveredBySortedMasks(lineOffset+schemeStart, enclosingMasks) {
-		return nil
+		return nil, false
 	}
 	eol := stripSingleTrailingCR(line, len(line))
 	// Debug exporter Str(...) wrapper (e.g. "x-goog-iap-jwt-assertion: Str(eyJ...)").
@@ -6839,22 +6872,23 @@ func collectDirectColonAuthTokenSpansAtWithJSONState(line string, lineOffset, sc
 		}
 		inner := strings.TrimSpace(line[valStart:valEnd])
 		if inner == "" || inner == "[REDACTED]" || inner == "[REDACTED_PRIVATE_KEY]" || isSafeHTTPAuthSingleTokenProseWord(strings.ToLower(inner)) {
-			return nil
+			return nil, false
 		}
 		return []diagSpan{{
 			start: lineOffset + valStart,
 			end:   lineOffset + valEnd,
 			kind:  diagSpanCred,
 			repl:  "[REDACTED]",
-		}}
+		}}, false
 	}
 	// Debug exporter Slice([...]) wrapper (e.g. "x-goog-iap-jwt-assertion: Slice([\"eyJ...\"])").
 	if strings.HasPrefix(line[schemeStart:], "Slice([") {
 		spans, _ := scanDirectColonBracketElems(line, lineOffset, schemeStart+len("Slice("))
-		return spans
+		return spans, false
 	}
 	var out []diagSpan
 	cur := schemeStart
+	matchedJSONContainer := false
 	var (
 		cEnd   int
 		unesc  string
@@ -6867,6 +6901,7 @@ func collectDirectColonAuthTokenSpansAtWithJSONState(line string, lineOffset, sc
 		cEnd, unesc, idxMap, ok = matchSameLineValidJSONContainerEnd(line[:eol], schemeStart, inOuterDoubleQuote)
 	}
 	if ok {
+		matchedJSONContainer = true
 		if idxMap != nil {
 			for _, sp := range collectDirectColonJSONContainerInnerSpans(unesc, 0, 0, len(unesc), 0, nil) {
 				if sp.start >= 0 && sp.end > sp.start && sp.end <= len(unesc) {
@@ -6890,13 +6925,13 @@ func collectDirectColonAuthTokenSpansAtWithJSONState(line string, lineOffset, sc
 			after++
 		}
 		if after >= eol || (inOuterDoubleQuote && line[after] == '"') {
-			return out
+			return out, true
 		}
 		cur = after
 	} else if line[schemeStart] == '[' {
 		if _, genuine, spoofed := classifyRedactedPrefixAt(line, schemeStart); !genuine && !spoofed {
 			spans, _ := scanDirectColonBracketElems(line, lineOffset, schemeStart)
-			return spans
+			return spans, false
 		}
 	}
 	for cur < eol {
@@ -7077,7 +7112,7 @@ func collectDirectColonAuthTokenSpansAtWithJSONState(line string, lineOffset, sc
 		}
 		cur = next
 	}
-	return out
+	return out, matchedJSONContainer
 }
 
 func collectHTTPAuthSchemeSpanInSubSlice(sub string, baseOff int) (diagSpan, bool) {

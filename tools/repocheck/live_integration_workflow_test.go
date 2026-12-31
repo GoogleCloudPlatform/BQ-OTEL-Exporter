@@ -942,7 +942,7 @@ func TestLiveIntegrationWorkflowRejectsBrokenMutants(t *testing.T) {
 		{
 			name: "unpinned google-github-actions/auth uses tag",
 			mutate: func(t *testing.T) string {
-				return replaceOnce(t, base, "google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093", "google-github-actions/auth@v3")
+				return replaceOnce(t, base, "google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77", "google-github-actions/auth@v3")
 			},
 		},
 		{

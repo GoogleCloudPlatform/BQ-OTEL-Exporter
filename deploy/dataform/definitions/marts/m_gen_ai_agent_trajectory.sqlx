@@ -32,13 +32,23 @@
  * therefore rebuilds every trace.
  *
  * Completeness bound: a trace matches the view exactly when the start_time of
- * every one of its spans is at or after context_start. A span older than that is
- * neither read nor rewritten, so a late parent, a child more than 24 hours after
- * its parent, or the step_index numbering of a trace that began before
- * context_start is only corrected by a full refresh. Spans that arrive after a
- * trace has left the window are not picked up until a full refresh. Spans in a
- * parent cycle, or deeper than 16 levels, are not emitted by the view and are not
- * emitted here; assert_no_unhandled_cycles reports them.
+ * every one of its spans is at or after context_start. Spans older than
+ * context_start are never rewritten or included in topology reconstruction, so
+ * a late parent, a child more than 24 hours after its parent, or the step_index
+ * numbering of a trace that began before context_start is only corrected by a
+ * full refresh. Incremental runs perform one bounded 7-day lookback read of
+ * stg_spans_dedup ([context_start - 7 days, context_start)) into the temporary
+ * table prior_dominated_spans solely to suppress cross-window duplicate
+ * redeliveries, touch and self-heal any already-emitted prior-dominated or
+ * in-context duplicate mart rows in touched_traces during DELETE + INSERT
+ * (including on backdated vars.run_timestamp backfills), and detect any
+ * remaining duplicate mart rows in post_operations. Full-refresh runs emit an
+ * empty typed prior_dominated_spans table (LIMIT 0) without scanning
+ * stg_spans_dedup. Spans that
+ * arrive after a trace has left the window are not picked up until a full
+ * refresh. Spans in a parent cycle, or deeper than 16 levels, are not emitted
+ * by the view and are not emitted here; assert_no_unhandled_cycles reports
+ * them.
  */
 config {
   type: "incremental",
@@ -56,15 +66,45 @@ pre_operations {
   ---
   DECLARE context_start TIMESTAMP DEFAULT TIMESTAMP_SUB(window_start, INTERVAL 24 HOUR)
   ---
+  CREATE TEMP TABLE prior_dominated_spans AS
+  ${when(incremental(), `WITH
+    prior_candidates AS (
+      SELECT trace_id, service_name, span_id
+      FROM ${ref("stg_spans_dedup")}
+      WHERE start_time >= context_start
+      UNION DISTINCT
+      SELECT trace_id, service_name, span_id
+      FROM ${self()}
+      WHERE start_time >= context_start
+    )
+  SELECT DISTINCT
+    k.trace_id,
+    k.service_name,
+    k.span_id
+  FROM prior_candidates AS k
+  WHERE EXISTS (
+    SELECT 1
+    FROM ${ref("stg_spans_dedup")} AS prior
+    WHERE prior.start_time >= TIMESTAMP_SUB(context_start, INTERVAL 7 DAY)
+      AND prior.start_time < context_start
+      AND prior.trace_id = k.trace_id
+      AND prior.service_name IS NOT DISTINCT FROM k.service_name
+      AND prior.span_id = k.span_id
+  )`, `SELECT
+    CAST(NULL AS STRING) AS trace_id,
+    CAST(NULL AS STRING) AS service_name,
+    CAST(NULL AS STRING) AS span_id
+  LIMIT 0`)}
+  ---
   CREATE TEMP TABLE touched_traces AS
   SELECT DISTINCT
     s.trace_id,
     s.service_name
   FROM ${ref("stg_spans_dedup")} AS s
-  WHERE s.start_time >= window_start
-    ${when(incremental(), `OR (
-      s.start_time >= context_start
-      AND NOT EXISTS (
+  WHERE s.start_time >= ${when(incremental(), `context_start`, `window_start`)}
+    ${when(incremental(), `AND (
+      s.start_time >= window_start
+      OR NOT EXISTS (
         SELECT 1
         FROM ${self()} AS m
         WHERE m.start_time >= context_start
@@ -72,7 +112,54 @@ pre_operations {
           AND m.service_name IS NOT DISTINCT FROM s.service_name
           AND m.span_id = s.span_id
       )
-    )`)}
+    )
+    AND NOT EXISTS (
+      SELECT 1
+      FROM prior_dominated_spans AS prior
+      WHERE prior.trace_id = s.trace_id
+        AND prior.service_name IS NOT DISTINCT FROM s.service_name
+        AND prior.span_id = s.span_id
+    )
+  UNION DISTINCT
+  SELECT DISTINCT
+    m.trace_id,
+    m.service_name
+  FROM ${self()} AS m
+  WHERE m.start_time >= context_start
+    AND (
+      EXISTS (
+        SELECT 1
+        FROM prior_dominated_spans AS prior
+        WHERE prior.trace_id = m.trace_id
+          AND prior.service_name IS NOT DISTINCT FROM m.service_name
+          AND prior.span_id = m.span_id
+      )
+      OR EXISTS (
+        SELECT 1
+        FROM ${ref("stg_spans_dedup")} AS s
+        WHERE s.start_time >= context_start
+          AND s.start_time < m.start_time
+          AND s.trace_id = m.trace_id
+          AND s.service_name IS NOT DISTINCT FROM m.service_name
+          AND s.span_id = m.span_id
+      )
+    )
+  UNION DISTINCT
+  SELECT DISTINCT
+    m.trace_id,
+    m.service_name
+  FROM ${self()} AS m
+  WHERE m.start_time >= context_start
+    AND EXISTS (
+      SELECT 1
+      FROM ${ref("stg_spans_dedup")} AS s
+      WHERE s.start_time >= context_start
+        AND s.trace_id = m.trace_id
+        AND s.service_name IS NOT DISTINCT FROM m.service_name
+        AND s.span_id = m.span_id
+    )
+  GROUP BY m.trace_id, m.service_name, m.span_id
+  HAVING COUNT(*) > 1`)}
   ---
   CREATE TEMP TABLE trajectory_rows AS
   WITH
@@ -120,6 +207,13 @@ pre_operations {
           WHERE touched.trace_id = s.trace_id
             AND touched.service_name IS NOT DISTINCT FROM s.service_name
         )
+        ${when(incremental(), `AND NOT EXISTS (
+          SELECT 1
+          FROM prior_dominated_spans AS prior
+          WHERE prior.trace_id = s.trace_id
+            AND prior.service_name IS NOT DISTINCT FROM s.service_name
+            AND prior.span_id = s.span_id
+        )`)}
       QUALIFY ROW_NUMBER() OVER (
         PARTITION BY s.trace_id, s.service_name, s.span_id
         ORDER BY s.start_time ASC, s.end_time DESC, s.span_name ASC, s.duration_nano DESC
@@ -684,11 +778,18 @@ post_operations {
   ASSERT NOT EXISTS (
     WITH staged AS (
       SELECT DISTINCT
-        trace_id,
-        service_name,
-        span_id
-      FROM ${ref("stg_spans_dedup")}
-      WHERE start_time >= context_start
+        s.trace_id,
+        s.service_name,
+        s.span_id
+      FROM ${ref("stg_spans_dedup")} AS s
+      WHERE s.start_time >= context_start
+        AND NOT EXISTS (
+          SELECT 1
+          FROM prior_dominated_spans AS prior
+          WHERE prior.trace_id = s.trace_id
+            AND prior.service_name IS NOT DISTINCT FROM s.service_name
+            AND prior.span_id = s.span_id
+        )
     ),
     emitted AS (
       SELECT
@@ -713,23 +814,59 @@ post_operations {
       AND staged.span_id = emitted.span_id
     WHERE emitted.emitted_rows IS NULL
       OR emitted.emitted_rows != 1
+    UNION ALL
+    SELECT
+      emitted.trace_id,
+      emitted.service_name,
+      emitted.span_id,
+      emitted.emitted_rows,
+      'span_in_trajectory_more_than_once' AS violation
+    FROM emitted
+    WHERE EXISTS (
+      SELECT 1
+      FROM prior_dominated_spans AS prior
+      WHERE prior.trace_id = emitted.trace_id
+        AND prior.service_name IS NOT DISTINCT FROM emitted.service_name
+        AND prior.span_id = emitted.span_id
+    )
+      OR (
+        emitted.emitted_rows > 1
+        AND NOT EXISTS (
+          SELECT 1
+          FROM staged AS s
+          WHERE s.trace_id = emitted.trace_id
+            AND s.service_name IS NOT DISTINCT FROM emitted.service_name
+            AND s.span_id = emitted.span_id
+        )
+      )
   )
   ---
   CREATE OR REPLACE TEMP TABLE _bq_otel_orphan_token_violations AS
   WITH RECURSIVE
     staged AS (
       SELECT
-        trace_id,
-        service_name,
-        span_id,
-        start_time,
-        gen_ai_usage_input_tokens AS raw_input_tokens,
-        gen_ai_usage_output_tokens AS raw_output_tokens,
-        gen_ai_usage_reasoning_tokens AS raw_reasoning_tokens,
-        gen_ai_usage_cache_read_input_tokens AS raw_cache_read_tokens,
-        gen_ai_usage_cache_creation_input_tokens AS raw_cache_creation_tokens
-      FROM ${ref("stg_spans_dedup")}
-      WHERE start_time >= context_start
+        s.trace_id,
+        s.service_name,
+        s.span_id,
+        s.start_time,
+        s.gen_ai_usage_input_tokens AS raw_input_tokens,
+        s.gen_ai_usage_output_tokens AS raw_output_tokens,
+        s.gen_ai_usage_reasoning_tokens AS raw_reasoning_tokens,
+        s.gen_ai_usage_cache_read_input_tokens AS raw_cache_read_tokens,
+        s.gen_ai_usage_cache_creation_input_tokens AS raw_cache_creation_tokens
+      FROM ${ref("stg_spans_dedup")} AS s
+      WHERE s.start_time >= context_start
+        AND NOT EXISTS (
+          SELECT 1
+          FROM prior_dominated_spans AS prior
+          WHERE prior.trace_id = s.trace_id
+            AND prior.service_name IS NOT DISTINCT FROM s.service_name
+            AND prior.span_id = s.span_id
+        )
+      QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY s.trace_id, s.service_name, s.span_id
+        ORDER BY s.start_time ASC, s.end_time DESC, s.span_name ASC, s.duration_nano DESC
+      ) = 1
     ),
     trajectory_context AS (
       SELECT
@@ -744,18 +881,17 @@ post_operations {
         m.gen_ai_usage_reasoning_tokens AS reasoning_tokens,
         m.gen_ai_usage_cache_read_input_tokens AS cache_read_tokens,
         m.gen_ai_usage_cache_creation_input_tokens AS cache_creation_tokens,
-        s.gen_ai_usage_input_tokens AS raw_input_tokens,
-        s.gen_ai_usage_output_tokens AS raw_output_tokens,
-        s.gen_ai_usage_reasoning_tokens AS raw_reasoning_tokens,
-        s.gen_ai_usage_cache_read_input_tokens AS raw_cache_read_tokens,
-        s.gen_ai_usage_cache_creation_input_tokens AS raw_cache_creation_tokens
+        s.raw_input_tokens,
+        s.raw_output_tokens,
+        s.raw_reasoning_tokens,
+        s.raw_cache_read_tokens,
+        s.raw_cache_creation_tokens
       FROM ${self()} AS m
-      JOIN ${ref("stg_spans_dedup")} AS s
+      JOIN staged AS s
         ON m.trace_id = s.trace_id
         AND m.service_name IS NOT DISTINCT FROM s.service_name
         AND m.span_id = s.span_id
       WHERE m.start_time >= context_start
-        AND s.start_time >= context_start
     ),
     emitted_ancestors AS (
       SELECT

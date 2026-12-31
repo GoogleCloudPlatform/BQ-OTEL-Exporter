@@ -331,6 +331,7 @@ type dashQuery struct {
 	parent   *dashQuery
 	ctes     []dashCTE
 	branches []*dashBranch
+	setOps   []string // set operator between branches[i] and branches[i+1], e.g. "UNION ALL", "UNION DISTINCT"
 }
 
 type dashCTE struct {
@@ -343,7 +344,7 @@ type dashBranch struct {
 	owner   *dashQuery
 	toks    []dashTok
 	items   []dashItem
-	clauses map[string][]dashTok // keyed FROM, WHERE, GROUP BY, HAVING, QUALIFY, ORDER BY, LIMIT; tokens after the keyword
+	clauses map[string][]dashTok // keyed FROM, WHERE, GROUP BY, HAVING, QUALIFY, WINDOW, ORDER BY, LIMIT; tokens after the keyword
 }
 
 // dashItem is one entry of a select list.
@@ -496,6 +497,7 @@ func dashParseQuery(toks []dashTok, parent *dashQuery) (*dashQuery, error) {
 			return nil, err
 		}
 		q.branches = append(q.branches, b)
+		q.setOps = append(q.setOps, t.up+" "+toks[k+1].up)
 		start = k + 2
 		k++
 	}
@@ -528,7 +530,7 @@ func dashParseBranch(toks []dashTok, owner *dashQuery) (*dashBranch, error) {
 			if toks[k-1].up != "DISTINCT" { // IS DISTINCT FROM
 				marks = append(marks, mark{"FROM", k, k + 1})
 			}
-		case "WHERE", "HAVING", "QUALIFY", "LIMIT":
+		case "WHERE", "HAVING", "QUALIFY", "WINDOW", "LIMIT":
 			marks = append(marks, mark{t.up, k, k + 1})
 		case "GROUP", "ORDER":
 			if k+1 < len(toks) && toks[k+1].up == "BY" {
@@ -572,6 +574,23 @@ func dashParseBranch(toks []dashTok, owner *dashQuery) (*dashBranch, error) {
 			return nil, fmt.Errorf("%s appears twice in one SELECT", m.name)
 		}
 		b.clauses[m.name] = toks[m.starts:end]
+	}
+	if _, hasFrom := b.clauses["FROM"]; !hasFrom {
+		for _, clause := range []string{"WHERE", "GROUP BY", "HAVING", "QUALIFY", "WINDOW"} {
+			if _, ok := b.clauses[clause]; ok {
+				return nil, fmt.Errorf("Query without FROM clause cannot have a %s clause", clause)
+			}
+		}
+	}
+	for i := itemsEnd; i+1 < len(toks); i++ {
+		if toks[i].is("(") && toks[i+1].kind == dashWord && (toks[i+1].up == "SELECT" || toks[i+1].up == "WITH") {
+			if closeIdx := dashClosing(toks, i); closeIdx > i+1 {
+				if _, err := dashParseQuery(toks[i+1:closeIdx], owner); err != nil {
+					return nil, err
+				}
+				i = closeIdx
+			}
+		}
 	}
 	return b, nil
 }
@@ -779,7 +798,7 @@ func (b *dashBranch) fromTables() []string {
 var dashSQLKeywords = func() map[string]bool {
 	m := map[string]bool{}
 	for _, w := range strings.Fields(`
-		SELECT FROM WHERE GROUP ORDER BY HAVING QUALIFY LIMIT UNION INTERSECT EXCEPT ALL DISTINCT
+		SELECT FROM WHERE GROUP ORDER BY HAVING QUALIFY WINDOW LIMIT UNION INTERSECT EXCEPT ALL DISTINCT
 		AS AND OR NOT NULL IS IN TRUE FALSE CASE WHEN THEN ELSE END BETWEEN LIKE EXISTS
 		OVER PARTITION ASC DESC ROWS RANGE UNBOUNDED PRECEDING FOLLOWING CURRENT ROW NULLS FIRST LAST
 		INTERVAL
@@ -828,7 +847,7 @@ var dashSQLTypedLiteralTypes = dashWordSet(`DATE DATETIME TIME TIMESTAMP NUMERIC
 var dashSQLExprStarterKeywords = dashWordSet(`TRUE FALSE NULL INTERVAL ARRAY STRUCT CASE EXISTS`)
 
 var dashIntervalStopKeywords = dashWordSet(`
-	SELECT FROM WHERE GROUP ORDER HAVING QUALIFY LIMIT UNION INTERSECT EXCEPT
+	SELECT FROM WHERE GROUP ORDER HAVING QUALIFY WINDOW LIMIT UNION INTERSECT EXCEPT
 	AS AND OR ON USING WHEN THEN ELSE END IN BETWEEN LIKE OVER IS NOT INTERVAL`)
 
 func dashTokenEndsExpr(t dashTok) bool {
@@ -1392,15 +1411,69 @@ func dashDefinedAliases(toks []dashTok) map[string]bool {
 	return m
 }
 
+// dashDefinedWindowNames returns the named windows defined at top depth in a
+// WINDOW clause (for example w in "w AS (...)").
+func dashDefinedWindowNames(toks []dashTok) map[string]bool {
+	if len(toks) == 0 {
+		return nil
+	}
+	base := toks[0].depth
+	m := map[string]bool{}
+	for i := 0; i+1 < len(toks); i++ {
+		if toks[i].depth != base {
+			continue
+		}
+		if (toks[i].kind == dashWord || toks[i].kind == dashIdent) &&
+			toks[i+1].kind == dashWord && toks[i+1].up == "AS" {
+			m[toks[i].text] = true
+		}
+	}
+	return m
+}
+
+// dashSubqueryWindowDefs returns named windows defined inside any nested
+// WINDOW clause in toks, along with the token indices of those definitions.
+func dashSubqueryWindowDefs(toks []dashTok) (map[string]bool, map[int]bool) {
+	var names map[string]bool
+	var defIdx map[int]bool
+	for i := 0; i < len(toks); i++ {
+		if toks[i].kind != dashWord || toks[i].up != "WINDOW" {
+			continue
+		}
+		wDepth := toks[i].depth
+		for j := i + 1; j < len(toks); j++ {
+			if toks[j].depth < wDepth {
+				break
+			}
+			if toks[j].depth == wDepth && toks[j].kind == dashWord &&
+				(toks[j].up == "ORDER" || toks[j].up == "LIMIT" || toks[j].up == "UNION" || toks[j].up == "INTERSECT" || toks[j].up == "EXCEPT") {
+				break
+			}
+			if toks[j].depth == wDepth && j+1 < len(toks) &&
+				(toks[j].kind == dashWord || toks[j].kind == dashIdent) &&
+				toks[j+1].kind == dashWord && toks[j+1].up == "AS" {
+				if names == nil {
+					names = map[string]bool{}
+					defIdx = map[int]bool{}
+				}
+				names[toks[j].text] = true
+				defIdx[j] = true
+			}
+		}
+	}
+	return names, defIdx
+}
+
 // dashCheckBranch resolves every identifier of the branch and returns what it
 // cannot resolve. A select item may use the columns of the source and the
 // aliases of the FROM clause and of its own body, but not the aliases of other
 // items. WHERE adds nothing to that, since BigQuery does not accept a select
-// alias there; GROUP BY, HAVING, QUALIFY and ORDER BY may also use the names
-// the select list outputs.
+// alias there; GROUP BY, HAVING, QUALIFY, WINDOW and ORDER BY may also use the
+// names the select list outputs.
 func dashCheckBranch(b *dashBranch, src dashSource) []string {
 	var problems []string
 	fromAliases := dashDefinedAliases(b.clauses["FROM"])
+	windowNames := dashDefinedWindowNames(b.clauses["WINDOW"])
 	outputs := map[string]bool{}
 	for _, it := range b.items {
 		if it.name != "" {
@@ -1411,6 +1484,11 @@ func dashCheckBranch(b *dashBranch, src dashSource) []string {
 		inTypeSpec := dashTypeSpecMask(toks)
 		intervalParts, _ := dashScanIntervals(toks)
 		inner := dashDefinedAliases(toks)
+		innerWinNames, innerWinDefIdx := dashSubqueryWindowDefs(toks)
+		winBase := -1
+		if where == "WINDOW" && len(toks) > 0 {
+			winBase = toks[0].depth
+		}
 		for i, t := range toks {
 			if t.kind != dashWord || dashIsSyntaxKeywordAt(toks, i, inTypeSpec, intervalParts, src.colTypes) {
 				continue
@@ -1423,7 +1501,13 @@ func dashCheckBranch(b *dashBranch, src dashSource) []string {
 				continue
 			}
 			if i > 0 && toks[i-1].kind == dashWord && toks[i-1].up == "AS" {
-				continue // an alias or a type name
+				if where == "WINDOW" && t.depth == winBase && !windowNames[t.text] {
+					problems = append(problems, fmt.Sprintf("%s: unknown identifier %s", where, t.text))
+				}
+				continue // an alias, a type name, or a base named window
+			}
+			if innerWinDefIdx[i] || (where == "WINDOW" && t.depth == winBase && i+1 < len(toks) && toks[i+1].kind == dashWord && toks[i+1].up == "AS") {
+				continue // a named window definition
 			}
 			if i > 0 && toks[i-1].is(".") {
 				if i >= 2 && toks[i-2].kind == dashWord {
@@ -1434,6 +1518,15 @@ func dashCheckBranch(b *dashBranch, src dashSource) []string {
 				continue
 			}
 			if tableRefs && b.isTableRef(toks, i) {
+				continue
+			}
+			isOverWinRef := (i > 0 && toks[i-1].kind == dashWord && toks[i-1].up == "OVER") ||
+				(i >= 2 && toks[i-1].is("(") && toks[i-2].kind == dashWord && toks[i-2].up == "OVER")
+			if isOverWinRef && (windowNames[t.text] || innerWinNames[t.text]) {
+				continue
+			}
+			if i >= 2 && toks[i-1].is("(") && toks[i-2].kind == dashWord && toks[i-2].up == "AS" &&
+				((where == "WINDOW" && windowNames[t.text]) || innerWinNames[t.text]) {
 				continue
 			}
 			if src.cols[t.text] || fromAliases[t.text] || inner[t.text] || (i+1 < len(toks) && toks[i+1].is(".") && src.quals[t.text] != nil) {
@@ -1455,7 +1548,7 @@ func dashCheckBranch(b *dashBranch, src dashSource) []string {
 		}
 		check("select item "+name, it.body, false)
 	}
-	for _, name := range []string{"FROM", "WHERE", "GROUP BY", "HAVING", "QUALIFY", "ORDER BY"} {
+	for _, name := range []string{"FROM", "WHERE", "GROUP BY", "HAVING", "QUALIFY", "WINDOW", "ORDER BY"} {
 		toks, ok := b.clauses[name]
 		if !ok {
 			continue
