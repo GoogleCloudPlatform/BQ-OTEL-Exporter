@@ -4,8 +4,11 @@
 package validate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -2264,4 +2267,344 @@ func TestRunRoutedCMEKFromConfigExcludesOverriddenDefaultKey(t *testing.T) {
 			}
 		})
 	}
+}
+
+type cancelAfterCloseBody struct {
+	io.ReadCloser
+	once   sync.Once
+	cancel func()
+}
+
+func (b *cancelAfterCloseBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.once.Do(b.cancel)
+	return err
+}
+
+type cancelAfterCloseTransport struct {
+	base   http.RoundTripper
+	should func(*http.Request) bool
+	cancel func()
+}
+
+func (t *cancelAfterCloseTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	if t.should(r) {
+		resp.Body = &cancelAfterCloseBody{ReadCloser: resp.Body, cancel: t.cancel}
+	}
+	return resp, nil
+}
+
+func TestRunRoutedInterruptedMarksReportIncomplete(t *testing.T) {
+	const keyShared = "projects/shared-proj/locations/us/keyRings/r/cryptoKeys/k"
+
+	decodeJSONReport := func(t *testing.T, r *Report) (conforms, incomplete bool, failCount int) {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := r.WriteJSON(&buf); err != nil {
+			t.Fatalf("WriteJSON: %v", err)
+		}
+		var wire struct {
+			Conforms   bool    `json:"conforms"`
+			Incomplete bool    `json:"incomplete"`
+			Summary    Summary `json:"summary"`
+		}
+		if err := json.Unmarshal(buf.Bytes(), &wire); err != nil {
+			t.Fatalf("json.Unmarshal: %v\n%s", err, buf.String())
+		}
+		return wire.Conforms, wire.Incomplete, wire.Summary.Fail
+	}
+
+	t.Run("canceled_before_first_destination", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		report, err := Run(ctx, Config{
+			Project:        "host-proj",
+			Dataset:        "quarantine_ds",
+			SkipQuarantine: true,
+			Signals:        []Signal{SignalLogs},
+			Checks:         []Category{CategoryCMEK},
+			KMSKeys:        []string{keyShared},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+				{Alias: "b", Project: "tenant-b", Dataset: "ds_b"},
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if report == nil {
+			t.Fatalf("Run() returned nil report")
+		}
+		conforms, incomplete, failCount := decodeJSONReport(t, report)
+		if conforms || !incomplete || failCount == 0 {
+			t.Fatalf("JSON report = (conforms=%v incomplete=%v fail=%d), want (false, true, >=1); checks=%+v",
+				conforms, incomplete, failCount, report.Checks)
+		}
+		if report.Conforms || report.Summary.Fail == 0 {
+			t.Fatalf("Report = (Conforms=%v Fail=%d), want (false, >=1)", report.Conforms, report.Summary.Fail)
+		}
+	})
+
+	t.Run("canceled_between_destinations_after_first_passes", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var (
+			mu          sync.Mutex
+			saProjects  []string
+			kmsRequests int
+		)
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/serviceAccount") {
+				parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/bigquery/v2/projects/"), "/")
+				proj := parts[0]
+				mu.Lock()
+				saProjects = append(saProjects, proj)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"email": "bq-" + proj + "@bigquery-encryption.iam.gserviceaccount.com"})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		kmsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			kmsRequests++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"bindings": []map[string]any{{
+					"role":    roleKMSEncrypterDecrypter,
+					"members": []string{"serviceAccount:bq-tenant-a@bigquery-encryption.iam.gserviceaccount.com"},
+				}},
+			})
+		}))
+		t.Cleanup(kmsSrv.Close)
+
+		kmsClient := &http.Client{
+			Transport: &cancelAfterCloseTransport{
+				base:   kmsSrv.Client().Transport,
+				should: func(*http.Request) bool { return true },
+				cancel: cancel,
+			},
+		}
+
+		report, err := Run(ctx, Config{
+			Project:          "host-proj",
+			Dataset:          "quarantine_ds",
+			SkipQuarantine:   true,
+			Signals:          []Signal{SignalLogs},
+			Checks:           []Category{CategoryCMEK},
+			KMSKeys:          []string{keyShared},
+			ClientOptions:    []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+			KMSClientOptions: []option.ClientOption{option.WithEndpoint(kmsSrv.URL), option.WithHTTPClient(kmsClient), option.WithoutAuthentication()},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+				{Alias: "b", Project: "tenant-b", Dataset: "ds_b"},
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if report == nil {
+			t.Fatalf("Run() returned nil report")
+		}
+		conforms, incomplete, failCount := decodeJSONReport(t, report)
+		if conforms || !incomplete || failCount != 1 {
+			t.Fatalf("JSON report = (conforms=%v incomplete=%v fail=%d), want (false, true, 1); checks=%+v",
+				conforms, incomplete, failCount, report.Checks)
+		}
+		if report.Summary.Pass != 1 {
+			t.Errorf("Summary.Pass = %d, want 1 (tenant-a passed before cancel)", report.Summary.Pass)
+		}
+		var foundIncomplete bool
+		for _, c := range report.Checks {
+			if c.Name == "validation incomplete" && c.Status == StatusFail && strings.Contains(c.Detail, "tenant-b.ds_b") {
+				foundIncomplete = true
+			}
+		}
+		if !foundIncomplete {
+			t.Errorf("missing failed validation incomplete check naming tenant-b.ds_b: %+v", report.Checks)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.Equal(saProjects, []string{"tenant-a"}) {
+			t.Errorf("saProjects = %v, want only [tenant-a]", saProjects)
+		}
+	})
+
+	t.Run("canceled_before_offload_after_targets_pass", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var gcsCalls int
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/serviceAccount") {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"email": "bq-tenant-a@bigquery-encryption.iam.gserviceaccount.com"})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		kmsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"bindings": []map[string]any{{
+					"role":    roleKMSEncrypterDecrypter,
+					"members": []string{"serviceAccount:bq-tenant-a@bigquery-encryption.iam.gserviceaccount.com"},
+				}},
+			})
+		}))
+		t.Cleanup(kmsSrv.Close)
+
+		kmsClient := &http.Client{
+			Transport: &cancelAfterCloseTransport{
+				base:   kmsSrv.Client().Transport,
+				should: func(*http.Request) bool { return true },
+				cancel: cancel,
+			},
+		}
+
+		gcsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			gcsCalls++
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"permissions": []string{"storage.objects.create", "storage.objects.get"}})
+		}))
+		t.Cleanup(gcsSrv.Close)
+
+		report, err := Run(ctx, Config{
+			Project:              "host-proj",
+			Dataset:              "quarantine_ds",
+			SkipQuarantine:       true,
+			Signals:              []Signal{SignalLogs},
+			Checks:               []Category{CategoryCMEK, CategoryOffload},
+			KMSKeys:              []string{keyShared},
+			OffloadBucket:        "my-offload-bucket",
+			ClientOptions:        []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+			KMSClientOptions:     []option.ClientOption{option.WithEndpoint(kmsSrv.URL), option.WithHTTPClient(kmsClient), option.WithoutAuthentication()},
+			StorageClientOptions: []option.ClientOption{option.WithEndpoint(gcsSrv.URL), option.WithoutAuthentication()},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if gcsCalls != 0 {
+			t.Errorf("gcsCalls = %d, want 0 after cancel", gcsCalls)
+		}
+		conforms, incomplete, failCount := decodeJSONReport(t, report)
+		if conforms || !incomplete || failCount != 1 {
+			t.Fatalf("JSON report = (conforms=%v incomplete=%v fail=%d), want (false, true, 1); checks=%+v",
+				conforms, incomplete, failCount, report.Checks)
+		}
+		var foundOffloadIncomplete bool
+		for _, c := range report.Checks {
+			if c.Category == CategoryOffload && c.Name == "validation incomplete" && c.Status == StatusFail && c.Resource == "my-offload-bucket" {
+				foundOffloadIncomplete = true
+			}
+		}
+		if !foundOffloadIncomplete {
+			t.Errorf("missing offload validation incomplete check: %+v", report.Checks)
+		}
+	})
+
+	t.Run("canceled_mid_destination_during_table_metadata", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var tableMetaCalls int
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/bigquery/v2/projects/tenant-a/datasets/ds_a":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"datasetReference": map[string]any{"projectId": "tenant-a", "datasetId": "ds_a"},
+					"location":         "US",
+				})
+			case "/bigquery/v2/projects/tenant-a/datasets/ds_a/tables/otel_spans":
+				tableMetaCalls++
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"tableReference": map[string]any{"projectId": "tenant-a", "datasetId": "ds_a", "tableId": "otel_spans"},
+					"type":           "TABLE",
+				})
+			default:
+				tableMetaCalls++
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		bqClient := &http.Client{
+			Transport: &cancelAfterCloseTransport{
+				base: bqSrv.Client().Transport,
+				should: func(r *http.Request) bool {
+					return r.URL.Path == "/bigquery/v2/projects/tenant-a/datasets/ds_a/tables/otel_spans"
+				},
+				cancel: cancel,
+			},
+		}
+
+		report, err := Run(ctx, Config{
+			Project:        "host-proj",
+			Dataset:        "quarantine_ds",
+			SkipQuarantine: true,
+			Signals:        []Signal{SignalTraces, SignalLogs},
+			Checks:         []Category{CategorySchema},
+			ClientOptions:  []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithHTTPClient(bqClient), option.WithoutAuthentication()},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+				{Alias: "b", Project: "tenant-b", Dataset: "ds_b"},
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if tableMetaCalls != 1 {
+			t.Errorf("tableMetaCalls = %d, want 1 (must stop fetching remaining tables after cancel)", tableMetaCalls)
+		}
+		conforms, incomplete, failCount := decodeJSONReport(t, report)
+		if conforms || !incomplete || failCount == 0 {
+			t.Fatalf("JSON report = (conforms=%v incomplete=%v fail=%d), want (false, true, >=1); checks=%+v",
+				conforms, incomplete, failCount, report.Checks)
+		}
+	})
+
+	t.Run("canceled_offload_only_does_not_list_destinations_as_unchecked", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		report, err := Run(ctx, Config{
+			Project:        "host-proj",
+			Dataset:        "quarantine_ds",
+			SkipQuarantine: true,
+			Signals:        []Signal{SignalLogs},
+			Checks:         []Category{CategoryOffload},
+			OffloadBucket:  "my-offload-bucket",
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		conforms, incomplete, failCount := decodeJSONReport(t, report)
+		if conforms || !incomplete || failCount != 1 {
+			t.Fatalf("JSON report = (conforms=%v incomplete=%v fail=%d), want (false, true, 1); checks=%+v",
+				conforms, incomplete, failCount, report.Checks)
+		}
+		chk := report.Checks[0]
+		if chk.Category != CategoryOffload || chk.Resource != "my-offload-bucket" || strings.Contains(chk.Detail, "unchecked destinations") {
+			t.Errorf("offload-only interrupted check = %+v, want CategoryOffload on my-offload-bucket without unchecked destinations", chk)
+		}
+	})
 }

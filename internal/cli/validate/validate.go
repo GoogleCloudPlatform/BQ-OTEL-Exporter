@@ -270,10 +270,13 @@ type Report struct {
 	Dataset            string   `json:"dataset"`
 	RoutedDestinations []string `json:"routed_destinations,omitempty"`
 	SchemaVersion      string   `json:"schema_version"`
-	// Conforms is true when no check failed.
-	Conforms bool    `json:"conforms"`
-	Summary  Summary `json:"summary"`
-	Checks   []Check `json:"checks"`
+	// Conforms is true when the run completed and no check failed.
+	Conforms bool `json:"conforms"`
+	// Incomplete is true when the run ended early because the context was
+	// canceled or its deadline expired.
+	Incomplete bool    `json:"incomplete,omitempty"`
+	Summary    Summary `json:"summary"`
+	Checks     []Check `json:"checks"`
 }
 
 // ParseSignals parses a comma-separated list of signals.
@@ -422,7 +425,8 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	}
 	v.tables = v.tableSpecs()
 	v.run(ctx)
-	return v.report(), ctx.Err()
+	ctxErr := ctx.Err()
+	return v.report(ctxErr), ctxErr
 }
 
 // Validate reports, without contacting BigQuery, the error Run returns for a
@@ -732,34 +736,47 @@ func (c Config) needsRESTClient() bool {
 }
 
 func (v *validator) run(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	if v.cfg.needsRESTClient() && v.checkDataset(ctx) {
+		tablesFetched := true
 		for _, t := range v.tables {
+			if ctx.Err() != nil {
+				tablesFetched = false
+				break
+			}
 			t.md, t.err = v.client.Dataset(v.cfg.Dataset).Table(t.id).Metadata(ctx)
 		}
-		if v.enabled(CategorySchema) {
-			for _, t := range v.tables {
-				v.checkTableSchema(t)
+		if tablesFetched {
+			if v.enabled(CategorySchema) {
+				for _, t := range v.tables {
+					v.checkTableSchema(t)
+				}
 			}
-		}
-		if v.enabled(CategoryViews) {
-			v.checkViews(ctx)
-		}
-		if v.enabled(CategoryIAM) {
-			for _, t := range v.tables {
-				v.checkTablePermissions(ctx, t)
+			if ctx.Err() == nil && v.enabled(CategoryViews) {
+				v.checkViews(ctx)
+			}
+			if ctx.Err() == nil && v.enabled(CategoryIAM) {
+				for _, t := range v.tables {
+					if ctx.Err() != nil {
+						break
+					}
+					v.checkTablePermissions(ctx, t)
+				}
 			}
 		}
 	}
-	if v.enabled(CategoryStorageWrite) {
+	if ctx.Err() == nil && v.enabled(CategoryStorageWrite) {
 		v.checkStorageWrite(ctx)
 	}
-	if v.enabled(CategoryOffload) {
+	if ctx.Err() == nil && v.enabled(CategoryOffload) {
 		v.checkOffload(ctx)
 	}
-	if v.enabled(CategoryCMEK) {
+	if ctx.Err() == nil && v.enabled(CategoryCMEK) {
 		v.checkCMEK(ctx)
 	}
-	if v.enabled(CategoryAutoCreate) {
+	if ctx.Err() == nil && v.enabled(CategoryAutoCreate) {
 		v.checkAutoCreate(ctx)
 	}
 }
@@ -1384,15 +1401,64 @@ func (v *validator) checkStorageWrite(ctx context.Context) {
 	}
 }
 
-func (v *validator) report() *Report {
+func (v *validator) report(ctxErr error) *Report {
+	return buildReport(v.cfg, nil, v.checks, ctxErr, "", nil, false)
+}
+
+func buildReport(
+	cfg Config,
+	routedLabels []string,
+	allChecks map[Category][]Check,
+	ctxErr error,
+	interruptedTarget string,
+	uncheckedTargets []string,
+	offloadSkipped bool,
+) *Report {
+	if ctxErr != nil {
+		cat := cfg.Checks[0]
+		resource := cfg.Project + "." + cfg.Dataset
+		firstPart := fmt.Sprintf("validation did not finish (%v)", ctxErr)
+		if interruptedTarget != "" {
+			firstPart += " during " + interruptedTarget
+			if len(uncheckedTargets) == 0 && !offloadSkipped {
+				resource = interruptedTarget
+			}
+		}
+		detailParts := []string{firstPart}
+		if len(uncheckedTargets) > 0 {
+			if len(uncheckedTargets) == 1 && interruptedTarget == "" && !offloadSkipped {
+				resource = uncheckedTargets[0]
+			}
+			detailParts = append(detailParts, "unchecked destinations: "+strings.Join(uncheckedTargets, ", "))
+		}
+		if offloadSkipped {
+			if len(uncheckedTargets) == 0 && interruptedTarget == "" {
+				cat = CategoryOffload
+				if cfg.OffloadBucket != "" {
+					resource = cfg.OffloadBucket
+				}
+			}
+			detailParts = append(detailParts, "offload check skipped")
+		}
+		allChecks[cat] = append(allChecks[cat], Check{
+			Category:    cat,
+			Name:        "validation incomplete",
+			Resource:    resource,
+			Status:      StatusFail,
+			Detail:      strings.Join(detailParts, "; "),
+			Remediation: "Re-run validation with a longer -timeout or without canceling the run so all checks complete.",
+		})
+	}
 	r := &Report{
-		Project:       v.cfg.Project,
-		Dataset:       v.cfg.Dataset,
-		SchemaVersion: v.cfg.Contract.String(),
-		Checks:        []Check{},
+		Project:            cfg.Project,
+		Dataset:            cfg.Dataset,
+		RoutedDestinations: routedLabels,
+		SchemaVersion:      cfg.Contract.String(),
+		Incomplete:         ctxErr != nil,
+		Checks:             []Check{},
 	}
 	for _, cat := range allCategories {
-		r.Checks = append(r.Checks, v.checks[cat]...)
+		r.Checks = append(r.Checks, allChecks[cat]...)
 	}
 	for _, c := range r.Checks {
 		switch c.Status {
@@ -1406,7 +1472,7 @@ func (v *validator) report() *Report {
 			r.Summary.Skip++
 		}
 	}
-	r.Conforms = r.Summary.Fail == 0
+	r.Conforms = r.Summary.Fail == 0 && !r.Incomplete
 	return r
 }
 

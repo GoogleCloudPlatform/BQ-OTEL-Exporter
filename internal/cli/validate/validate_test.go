@@ -1369,6 +1369,78 @@ func TestRunReturnsPartialReportWhenContextEnds(t *testing.T) {
 	}
 }
 
+func TestRunSingleDestinationCanceledAfterPassingChecksMarksIncomplete(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var kmsCalls int
+	bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/serviceAccount") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"email": "bq-123@bigquery-encryption.iam.gserviceaccount.com"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(bqSrv.Close)
+
+	kmsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		kmsCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"bindings": []map[string]any{{
+				"role":    roleKMSEncrypterDecrypter,
+				"members": []string{"serviceAccount:bq-123@bigquery-encryption.iam.gserviceaccount.com"},
+			}},
+		})
+	}))
+	t.Cleanup(kmsSrv.Close)
+
+	kmsClient := &http.Client{
+		Transport: &cancelAfterCloseTransport{
+			base:   kmsSrv.Client().Transport,
+			should: func(*http.Request) bool { return true },
+			cancel: cancel,
+		},
+	}
+
+	r, err := Run(ctx, Config{
+		Project:          testProject,
+		Dataset:          testDataset,
+		Signals:          []Signal{SignalLogs},
+		SkipQuarantine:   true,
+		Checks:           []Category{CategoryCMEK},
+		KMSKeys:          []string{testKMSKey1},
+		ClientOptions:    []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+		KMSClientOptions: []option.ClientOption{option.WithEndpoint(kmsSrv.URL), option.WithHTTPClient(kmsClient), option.WithoutAuthentication()},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want context.Canceled", err)
+	}
+	if kmsCalls != 1 {
+		t.Fatalf("kmsCalls = %d, want 1", kmsCalls)
+	}
+	if r == nil || r.Conforms || r.Summary.Fail == 0 {
+		t.Fatalf("Run() report = %+v, want non-conformant with fail >= 1", r)
+	}
+	var raw bytes.Buffer
+	if err := r.WriteJSON(&raw); err != nil {
+		t.Fatalf("WriteJSON: %v", err)
+	}
+	var wire struct {
+		Conforms   bool    `json:"conforms"`
+		Incomplete bool    `json:"incomplete"`
+		Summary    Summary `json:"summary"`
+	}
+	if err := json.Unmarshal(raw.Bytes(), &wire); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if wire.Conforms || !wire.Incomplete || wire.Summary.Fail == 0 {
+		t.Fatalf("JSON = (conforms=%v incomplete=%v fail=%d), want (false, true, >=1)\n%s",
+			wire.Conforms, wire.Incomplete, wire.Summary.Fail, raw.String())
+	}
+}
+
 func TestRunRejectsInvalidConfig(t *testing.T) {
 	f := newFake(t)
 	for _, tc := range []struct {
