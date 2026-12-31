@@ -22,6 +22,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -450,7 +451,65 @@ func readBoundedCredentialsReader(path string, r io.Reader, maxBytes int64) ([]b
 }
 
 func readBoundedCredentialsFile(path string) ([]byte, error) {
-	return readBoundedCredentialsFileWithOpen(path, os.Open)
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, googlehttp.WrapCredentialsReadError(credentialsFlagReadErrPrefix, path, err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("%s %q: path is a directory", credentialsFlagReadErrPrefix, path)
+	}
+	if isProcessSubstitutionPipe(path, info) {
+		f, openErr := os.Open(path)
+		if openErr != nil {
+			return nil, googlehttp.WrapCredentialsReadError(credentialsFlagReadErrPrefix, path, openErr)
+		}
+		defer func() { _ = f.Close() }()
+
+		fInfo, statErr := f.Stat()
+		if statErr != nil {
+			return nil, googlehttp.WrapCredentialsReadError(credentialsFlagReadErrPrefix, path, statErr)
+		}
+		if fInfo.Mode()&fs.ModeNamedPipe == 0 || !os.SameFile(info, fInfo) {
+			return nil, fmt.Errorf("%s %q: file changed while opening", credentialsFlagReadErrPrefix, path)
+		}
+		return readBoundedCredentialsReader(path, f, maxCredentialsFileBytes)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s %q: path is not a regular file", credentialsFlagReadErrPrefix, path)
+	}
+	if info.Size() > maxCredentialsFileBytes {
+		return nil, fmt.Errorf("%s %q: file size %d exceeds maximum size of %d bytes",
+			credentialsFlagReadErrPrefix, path, info.Size(), maxCredentialsFileBytes)
+	}
+	// Prime info's file identity before opening so platforms that resolve
+	// os.SameFile lazily by path capture the pre-open file identity.
+	if !os.SameFile(info, info) {
+		return nil, fmt.Errorf("%s %q: file changed while opening", credentialsFlagReadErrPrefix, path)
+	}
+	f, err := openRegularFile(path)
+	if err != nil {
+		return nil, googlehttp.WrapCredentialsReadError(credentialsFlagReadErrPrefix, path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	fInfo, err := f.Stat()
+	if err != nil {
+		return nil, googlehttp.WrapCredentialsReadError(credentialsFlagReadErrPrefix, path, err)
+	}
+	if fInfo.IsDir() {
+		return nil, fmt.Errorf("%s %q: path is a directory", credentialsFlagReadErrPrefix, path)
+	}
+	if !fInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s %q: path is not a regular file", credentialsFlagReadErrPrefix, path)
+	}
+	if !os.SameFile(info, fInfo) {
+		return nil, fmt.Errorf("%s %q: file changed while opening", credentialsFlagReadErrPrefix, path)
+	}
+	if fInfo.Size() > maxCredentialsFileBytes {
+		return nil, fmt.Errorf("%s %q: file size %d exceeds maximum size of %d bytes",
+			credentialsFlagReadErrPrefix, path, fInfo.Size(), maxCredentialsFileBytes)
+	}
+	return readBoundedCredentialsReader(path, f, maxCredentialsFileBytes)
 }
 
 func readBoundedCredentialsFileWithOpen(path string, openFn func(string) (*os.File, error)) ([]byte, error) {
@@ -574,6 +633,11 @@ func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
 	if info.Size() > maxBytes {
 		return nil, fmt.Errorf("file size %d exceeds maximum size of %d bytes", info.Size(), maxBytes)
 	}
+	// Prime info's file identity before opening so platforms that resolve
+	// os.SameFile lazily by path capture the pre-open file identity.
+	if !os.SameFile(info, info) {
+		return nil, errors.New("file changed while opening")
+	}
 	f, err := openRegularFile(path)
 	if err != nil {
 		return nil, err
@@ -639,23 +703,30 @@ func validateGDCHPayload(raw json.RawMessage, sourceLabel string, roots map[stri
 	return nil
 }
 
+func isValidDNSLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 {
+		return false
+	}
+	if label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for i := range len(label) {
+		c := label[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 func isValidDNSHostname(host string) bool {
 	trimmed := strings.TrimSuffix(host, ".")
 	if trimmed == "" || len(trimmed) > 253 {
 		return false
 	}
 	for _, label := range strings.Split(trimmed, ".") {
-		if len(label) == 0 || len(label) > 63 {
+		if !isValidDNSLabel(label) {
 			return false
-		}
-		if label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for i := range len(label) {
-			c := label[i]
-			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
-				return false
-			}
 		}
 	}
 	return true
@@ -668,12 +739,14 @@ func validateImpersonationURL(rawURL, expectedUniverse, sourceLabel string) erro
 	}
 	host := strings.ToLower(u.Hostname())
 	var (
-		urlUniverse    string
-		matchedIAMHost bool
+		urlUniverse      string
+		matchedIAMHost   bool
+		isPlainIAMPrefix bool
 	)
 	switch {
 	case strings.HasPrefix(host, "iamcredentials."):
 		matchedIAMHost = true
+		isPlainIAMPrefix = true
 		urlUniverse = strings.TrimPrefix(host, "iamcredentials.")
 	default:
 		if idx := strings.Index(host, "-iamcredentials."); idx >= 0 {
@@ -694,8 +767,17 @@ func validateImpersonationURL(rawURL, expectedUniverse, sourceLabel string) erro
 		if !isValidDNSHostname(host) {
 			return fmt.Errorf("%s service_account_impersonation_url has invalid universe host", sourceLabel)
 		}
-		urlUniverse = strings.TrimPrefix(urlUniverse, "mtls.")
+		var strippedMTLS bool
+		urlUniverse, strippedMTLS = strings.CutPrefix(urlUniverse, "mtls.")
 		urlUniverse = strings.TrimSuffix(urlUniverse, ".")
+		if isPlainIAMPrefix && !strings.EqualFold(urlUniverse, expectedUniverse) {
+			if loc, rest, ok := strings.Cut(urlUniverse, ".rep."); ok && isValidDNSLabel(loc) && rest != "" {
+				if !strippedMTLS {
+					rest = strings.TrimPrefix(rest, "mtls.")
+				}
+				urlUniverse = rest
+			}
+		}
 		if urlUniverse == "" || !universeDomainPattern.MatchString(urlUniverse) {
 			return fmt.Errorf("%s service_account_impersonation_url has invalid universe host", sourceLabel)
 		}
@@ -738,25 +820,31 @@ func inspectNestedSourceCredentials(
 		return "", fmt.Errorf("%s source_credentials has unsupported type %q; supported types: %v",
 			sourceLabel, nested.Type, supportedCredentialTypes)
 	}
-	trimmed := strings.TrimSpace(nested.UniverseDomain)
-	if nested.UniverseDomain != "" && (trimmed == "" || !universeDomainPattern.MatchString(trimmed)) {
+	if nested.UniverseDomain != "" && (strings.TrimSpace(nested.UniverseDomain) != nested.UniverseDomain || !universeDomainPattern.MatchString(nested.UniverseDomain)) {
 		return "", fmt.Errorf("%s contains invalid source_credentials universe_domain %q", sourceLabel, nested.UniverseDomain)
 	}
+	nestedUniverse := nested.UniverseDomain
 	switch nestedType {
 	case credentials.GDCHServiceAccount:
 		if err := validateGDCHPayload(trimmedRaw, sourceLabel, roots); err != nil {
 			return "", err
+		}
+	case credentials.ExternalAccount:
+		if nested.ServiceAccountImpersonationURL != "" {
+			if err := validateImpersonationURL(nested.ServiceAccountImpersonationURL, defaultUniverse(nestedUniverse), sourceLabel); err != nil {
+				return "", err
+			}
 		}
 	case credentials.ImpersonatedServiceAccount:
 		deeper, err := inspectNestedSourceCredentials(nested.SourceCredentials, sourceLabel, depth+1, roots)
 		if err != nil {
 			return "", err
 		}
-		if trimmed != "" && !strings.EqualFold(defaultUniverse(trimmed), defaultUniverse(deeper)) {
+		if nestedUniverse != "" && !strings.EqualFold(defaultUniverse(nestedUniverse), defaultUniverse(deeper)) {
 			return "", fmt.Errorf("%s source_credentials universe_domain %q conflicts with nested universe_domain %q",
-				sourceLabel, trimmed, defaultUniverse(deeper))
+				sourceLabel, nestedUniverse, defaultUniverse(deeper))
 		}
-		hopUniverse := trimmed
+		hopUniverse := nestedUniverse
 		if hopUniverse == "" {
 			hopUniverse = deeper
 		}
@@ -765,7 +853,7 @@ func inspectNestedSourceCredentials(
 		}
 		return hopUniverse, nil
 	}
-	return trimmed, nil
+	return nestedUniverse, nil
 }
 
 func inspectCredentialsChain(data []byte, sourceLabel string) (*credChainInfo, error) {
@@ -786,10 +874,10 @@ func inspectCredentialsChain(data []byte, sourceLabel string) (*credChainInfo, e
 		return nil, fmt.Errorf("%s has unsupported type %q; supported types: %v",
 			sourceLabel, header.Type, supportedCredentialTypes)
 	}
-	topUniverse := strings.TrimSpace(header.UniverseDomain)
-	if header.UniverseDomain != "" && (topUniverse == "" || !universeDomainPattern.MatchString(topUniverse)) {
+	if header.UniverseDomain != "" && (strings.TrimSpace(header.UniverseDomain) != header.UniverseDomain || !universeDomainPattern.MatchString(header.UniverseDomain)) {
 		return nil, fmt.Errorf("%s contains invalid universe_domain %q", sourceLabel, header.UniverseDomain)
 	}
+	topUniverse := header.UniverseDomain
 
 	roots := make(map[string]*x509.CertPool)
 	info := &credChainInfo{
@@ -801,6 +889,12 @@ func inspectCredentialsChain(data []byte, sourceLabel string) (*credChainInfo, e
 	case credentials.GDCHServiceAccount:
 		if err := validateGDCHPayload(data, sourceLabel, roots); err != nil {
 			return nil, err
+		}
+	case credentials.ExternalAccount:
+		if header.ServiceAccountImpersonationURL != "" {
+			if err := validateImpersonationURL(header.ServiceAccountImpersonationURL, defaultUniverse(info.fileUniverse), sourceLabel); err != nil {
+				return nil, err
+			}
 		}
 	case credentials.ImpersonatedServiceAccount:
 		sourceUniverse, err := inspectNestedSourceCredentials(header.SourceCredentials, sourceLabel, 1, roots)
@@ -847,18 +941,22 @@ func newGDCHSafeCredentials(
 	if !ok {
 		return nil, nil, errors.New("default HTTP transport is not configurable")
 	}
-	minTLSVersion := uint16(tls.VersionTLS12)
-	if defaultTransport.TLSClientConfig != nil && defaultTransport.TLSClientConfig.MinVersion > minTLSVersion {
-		minTLSVersion = defaultTransport.TLSClientConfig.MinVersion
-	}
+	baseTLS := googlehttp.CloneTLSConfigWithFloor(defaultTransport.TLSClientConfig)
 	base := defaultTransport.Clone()
 	proxyFn := base.Proxy
 	base.Proxy = nil
 	base.ForceAttemptHTTP2 = false
+	// Pin Protocols to HTTP/1.1 so net/http.(*Transport).protocols() returns
+	// *base.Protocols without reading base.TLSClientConfig, preventing a data
+	// race when upstream gdch.addCertToTransport overwrites base.TLSClientConfig
+	// on every Token() call while an earlier dialConn goroutine is still active.
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	base.Protocols = &protocols
 	if base.ResponseHeaderTimeout <= 0 {
 		base.ResponseHeaderTimeout = impersonationResponseHeaderTimeout
 	}
-	base.TLSClientConfig = &tls.Config{MinVersion: minTLSVersion}
+	base.TLSClientConfig = baseTLS.Clone()
 	base.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -879,10 +977,10 @@ func newGDCHSafeCredentials(
 			Timeout:   30 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}
-		tlsCfg := &tls.Config{
-			MinVersion: minTLSVersion,
-			ServerName: host,
-			RootCAs:    gdchRoots[gdchHostPortKey(host, port)],
+		tlsCfg := baseTLS.Clone()
+		tlsCfg.ServerName = host
+		if pool := gdchRoots[gdchHostPortKey(host, port)]; pool != nil {
+			tlsCfg.RootCAs = pool
 		}
 		if proxyURL == nil {
 			return (&tls.Dialer{
@@ -890,7 +988,7 @@ func newGDCHSafeCredentials(
 				Config:    tlsCfg,
 			}).DialContext(ctx, network, addr)
 		}
-		return dialTLSThroughProxy(ctx, netDialer, proxyURL, network, addr, minTLSVersion, tlsCfg)
+		return dialTLSThroughProxy(ctx, netDialer, proxyURL, network, addr, baseTLS, tlsCfg)
 	}
 	detect.Client = &http.Client{
 		Transport:     base,
@@ -911,7 +1009,7 @@ func dialTLSThroughProxy(
 	netDialer *net.Dialer,
 	proxyURL *url.URL,
 	network, targetAddr string,
-	minTLSVersion uint16,
+	baseTLS *tls.Config,
 	targetTLS *tls.Config,
 ) (net.Conn, error) {
 	if strings.ContainsAny(targetAddr, "\r\n") {
@@ -940,12 +1038,11 @@ func dialTLSThroughProxy(
 		err       error
 	)
 	if proxyScheme == "https" {
+		proxyTLS := googlehttp.CloneTLSConfigWithFloor(baseTLS)
+		proxyTLS.ServerName = proxyHost
 		proxyConn, err = (&tls.Dialer{
 			NetDialer: netDialer,
-			Config: &tls.Config{
-				MinVersion: minTLSVersion,
-				ServerName: proxyHost,
-			},
+			Config:    proxyTLS,
 		}).DialContext(ctx, network, proxyAddr)
 	} else {
 		proxyConn, err = netDialer.DialContext(ctx, network, proxyAddr)
@@ -1269,12 +1366,56 @@ func explicitOptionAudiences(opts []option.ClientOption) []string {
 	return audiences
 }
 
+func explicitOptionScopes(opts []option.ClientOption) ([]string, bool) {
+	var (
+		scopes []string
+		found  bool
+	)
+	for _, opt := range opts {
+		typ := reflect.TypeOf(opt)
+		if typ != nil && typ.PkgPath() == "google.golang.org/api/option" &&
+			typ.Name() == "withScopes" && typ.Kind() == reflect.Slice && typ.Elem().Kind() == reflect.String {
+			v := reflect.ValueOf(opt)
+			scopes = make([]string, v.Len())
+			for i := range v.Len() {
+				scopes[i] = v.Index(i).String()
+			}
+			found = true
+		}
+	}
+	return scopes, found
+}
+
+func explicitOptionEndpoint(opts []option.ClientOption) string {
+	endpoint := ""
+	for _, opt := range opts {
+		typ := reflect.TypeOf(opt)
+		if typ != nil && typ.PkgPath() == "google.golang.org/api/option" &&
+			typ.Name() == "withEndpoint" && typ.Kind() == reflect.String {
+			endpoint = reflect.ValueOf(opt).String()
+		}
+	}
+	return endpoint
+}
+
+func stsAudienceOriginFromEndpoint(raw string) string {
+	ep, err := parseAndValidateEndpoint("option.WithEndpoint", raw)
+	if err != nil {
+		return ""
+	}
+	return ep.origin
+}
+
 type lazyAmbientCredentials struct {
 	clientUniverse string
 	detect         credentials.DetectOptions
 	lifetimeCtx    context.Context
 
-	mu               sync.Mutex
+	// loadMu serializes one-time credential detection without blocking close().
+	loadMu sync.Mutex
+
+	// stateMu protects cached state and shutdown flags and is never held across I/O.
+	stateMu          sync.Mutex
 	cancelLifetime   context.CancelFunc
 	loaded           bool
 	closed           bool
@@ -1295,21 +1436,59 @@ func (l *lazyAmbientCredentials) effectiveClientUniverse() string {
 }
 
 func (l *lazyAmbientCredentials) isClosed() bool {
-	l.mu.Lock()
+	l.stateMu.Lock()
 	closed := l.closed
-	l.mu.Unlock()
+	l.stateMu.Unlock()
 	return closed
 }
 
-func (l *lazyAmbientCredentials) load(ctx context.Context) (*auth.Credentials, func(), string, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+func (l *lazyAmbientCredentials) withLifetimeCancel(ctx context.Context) (context.Context, func()) {
+	opCtx, cancelOp := context.WithCancel(ctx)
+	stopCancel := context.AfterFunc(l.lifetimeCtx, cancelOp)
+	return opCtx, func() {
+		stopCancel()
+		cancelOp()
+	}
+}
+
+func (l *lazyAmbientCredentials) storeLoadError(err error) (*auth.Credentials, func(), string, error) {
+	l.stateMu.Lock()
+	defer l.stateMu.Unlock()
 	if l.closed {
 		return nil, nil, "", errAmbientCredentialsClosed
 	}
-	if l.loaded {
-		return l.creds, l.cleanup, l.resolvedUniverse, l.err
+	l.err = err
+	l.loaded = true
+	return nil, nil, "", l.err
+}
+
+func (l *lazyAmbientCredentials) load(ctx context.Context) (*auth.Credentials, func(), string, error) {
+	l.stateMu.Lock()
+	if l.closed {
+		l.stateMu.Unlock()
+		return nil, nil, "", errAmbientCredentialsClosed
 	}
+	if l.loaded {
+		creds, cleanup, universe, err := l.creds, l.cleanup, l.resolvedUniverse, l.err
+		l.stateMu.Unlock()
+		return creds, cleanup, universe, err
+	}
+	l.stateMu.Unlock()
+
+	l.loadMu.Lock()
+	defer l.loadMu.Unlock()
+
+	l.stateMu.Lock()
+	if l.closed {
+		l.stateMu.Unlock()
+		return nil, nil, "", errAmbientCredentialsClosed
+	}
+	if l.loaded {
+		creds, cleanup, universe, err := l.creds, l.cleanup, l.resolvedUniverse, l.err
+		l.stateMu.Unlock()
+		return creds, cleanup, universe, err
+	}
+	l.stateMu.Unlock()
 
 	var (
 		policyMu  sync.Mutex
@@ -1339,27 +1518,27 @@ func (l *lazyAmbientCredentials) load(ctx context.Context) (*auth.Credentials, f
 
 	creds, closeCreds, err := googlehttp.CredentialsWithPolicy(l.detect, nil, policy)
 	if err != nil {
-		l.err = fmt.Errorf("loading credentials: %w", err)
-		l.loaded = true
-		return nil, nil, "", l.err
+		return l.storeLoadError(fmt.Errorf("loading credentials: %w", err))
 	}
-	credUniverse, err := creds.UniverseDomain(ctx)
+
+	loadCtx, stopLoad := l.withLifetimeCancel(ctx)
+	credUniverse, err := creds.UniverseDomain(loadCtx)
+	stopLoad()
 	if err != nil {
 		closeCreds()
+		if l.isClosed() {
+			return nil, nil, "", errAmbientCredentialsClosed
+		}
 		policyMu.Lock()
 		pErr := policyErr
 		policyMu.Unlock()
 		if pErr != nil {
-			l.err = fmt.Errorf("loading credentials: %w", pErr)
-			l.loaded = true
-			return nil, nil, "", l.err
+			return l.storeLoadError(fmt.Errorf("loading credentials: %w", pErr))
 		}
-		if ctx.Err() != nil {
+		if loadCtx.Err() != nil {
 			return nil, nil, "", err
 		}
-		l.err = err
-		l.loaded = true
-		return nil, nil, "", l.err
+		return l.storeLoadError(err)
 	}
 
 	policyMu.Lock()
@@ -1373,9 +1552,7 @@ func (l *lazyAmbientCredentials) load(ctx context.Context) (*auth.Credentials, f
 			closeCreds()
 			creds, closeCreds, err = newGDCHSafeCredentials(capturedType, capturedData, l.detect, info.gdchRoots)
 			if err != nil {
-				l.err = fmt.Errorf("loading credentials: %w", err)
-				l.loaded = true
-				return nil, nil, "", l.err
+				return l.storeLoadError(fmt.Errorf("loading credentials: %w", err))
 			}
 		}
 		if info.nestedSourceUniverse != "" {
@@ -1388,29 +1565,34 @@ func (l *lazyAmbientCredentials) load(ctx context.Context) (*auth.Credentials, f
 	resolvedCredUniverse := defaultUniverse(credUniverse)
 	if !strings.EqualFold(expectedUniverse, resolvedCredUniverse) {
 		closeCreds()
-		l.err = fmt.Errorf(
+		return l.storeLoadError(fmt.Errorf(
 			"the configured universe domain (%q) does not match the universe domain found in the credentials (%q)",
 			expectedUniverse, resolvedCredUniverse,
-		)
-		l.loaded = true
-		return nil, nil, "", l.err
+		))
 	}
 
+	l.stateMu.Lock()
+	if l.closed {
+		l.stateMu.Unlock()
+		closeCreds()
+		return nil, nil, "", errAmbientCredentialsClosed
+	}
 	l.creds = creds
 	l.cleanup = closeCreds
 	l.resolvedUniverse = expectedUniverse
 	l.loaded = true
+	l.stateMu.Unlock()
 	return creds, closeCreds, expectedUniverse, nil
 }
 
 func (l *lazyAmbientCredentials) close() {
-	l.mu.Lock()
+	l.stateMu.Lock()
 	l.closed = true
 	fn := l.cleanup
 	l.cleanup = nil
 	cancel := l.cancelLifetime
 	l.cancelLifetime = nil
-	l.mu.Unlock()
+	l.stateMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
@@ -1428,10 +1610,8 @@ func (p *lazyAmbientTokenProvider) Token(ctx context.Context) (*auth.Token, erro
 	if err != nil {
 		return nil, err
 	}
-	tokenCtx, cancelToken := context.WithCancel(ctx)
-	stopCancel := context.AfterFunc(p.loader.lifetimeCtx, cancelToken)
+	tokenCtx, stopCancel := p.loader.withLifetimeCancel(ctx)
 	defer stopCancel()
-	defer cancelToken()
 
 	tok, err := creds.Token(tokenCtx)
 	if p.loader.isClosed() {
@@ -1461,18 +1641,36 @@ func newLazyValidatedAmbientCredentials(scopes []string, audience, stsAudience, 
 			DisableAsyncRefresh: true,
 		}),
 		ProjectIDProvider: auth.CredentialsPropertyFunc(func(ctx context.Context) (string, error) {
-			c, _, _, err := loader.load(ctx)
+			c, closeCreds, _, err := loader.load(ctx)
 			if err != nil {
 				return "", err
 			}
-			return c.ProjectID(ctx)
+			opCtx, stopCancel := loader.withLifetimeCancel(ctx)
+			defer stopCancel()
+			projectID, err := c.ProjectID(opCtx)
+			if loader.isClosed() {
+				if closeCreds != nil {
+					closeCreds()
+				}
+				return "", errAmbientCredentialsClosed
+			}
+			return projectID, err
 		}),
 		QuotaProjectIDProvider: auth.CredentialsPropertyFunc(func(ctx context.Context) (string, error) {
-			c, _, _, err := loader.load(ctx)
+			c, closeCreds, _, err := loader.load(ctx)
 			if err != nil {
 				return "", err
 			}
-			return c.QuotaProjectID(ctx)
+			opCtx, stopCancel := loader.withLifetimeCancel(ctx)
+			defer stopCancel()
+			quotaProjectID, err := c.QuotaProjectID(opCtx)
+			if loader.isClosed() {
+				if closeCreds != nil {
+					closeCreds()
+				}
+				return "", errAmbientCredentialsClosed
+			}
+			return quotaProjectID, err
 		}),
 		UniverseDomainProvider: auth.CredentialsPropertyFunc(func(ctx context.Context) (string, error) {
 			_, _, universe, err := loader.load(ctx)
@@ -1495,7 +1693,17 @@ func zeroFlagAmbientOptions(scopes []string, stsService string, extraOpts []opti
 		stsUniverse = strings.ToLower(clientUniverse)
 	}
 	stsAudience := "https://" + stsService + "." + stsUniverse
+	if rawEndpoint := explicitOptionEndpoint(extraOpts); rawEndpoint != "" {
+		if origin := stsAudienceOriginFromEndpoint(rawEndpoint); origin != "" {
+			stsAudience = origin
+		}
+	}
 	audiences := explicitOptionAudiences(extraOpts)
+	explicitScopes, hasExplicitScopes := explicitOptionScopes(extraOpts)
+	effectiveScopes := scopes
+	if hasExplicitScopes {
+		effectiveScopes = explicitScopes
+	}
 
 	var (
 		lazyCreds *auth.Credentials
@@ -1506,8 +1714,11 @@ func zeroFlagAmbientOptions(scopes []string, stsService string, extraOpts []opti
 		lazyCreds, cleanup = newLazyValidatedAmbientCredentials(nil, audiences[0], stsAudience, clientUniverse)
 		opts = append(opts, option.WithAuthCredentials(lazyCreds))
 	} else {
-		lazyCreds, cleanup = newLazyValidatedAmbientCredentials(scopes, "", stsAudience, clientUniverse)
-		opts = append(opts, option.WithAuthCredentials(lazyCreds), option.WithScopes(scopes...))
+		lazyCreds, cleanup = newLazyValidatedAmbientCredentials(effectiveScopes, "", stsAudience, clientUniverse)
+		opts = append(opts, option.WithAuthCredentials(lazyCreds))
+		if !hasExplicitScopes {
+			opts = append(opts, option.WithScopes(scopes...))
+		}
 	}
 	opts = append(opts, extraOpts...)
 	return opts, cleanup, nil

@@ -5,6 +5,7 @@ package cliauth
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -16,6 +17,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -499,7 +501,11 @@ func TestGDCHTokenURIAndTLS12Validation(t *testing.T) {
 func TestGDCHCACertPathValidation(t *testing.T) {
 	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 
-	p256PEM, _ := generateECDSAP256KeyAndCACert(t)
+	p256PEM, caCertPath := generateECDSAP256KeyAndCACert(t)
+	caCertPEM, err := os.ReadFile(caCertPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	const tokenURI = "https://sts.gdch.example/authenticate"
 	const pemSecretSentinel = "NOT_A_PEM_SECRET_CONTENT_7731"
 
@@ -509,7 +515,10 @@ func TestGDCHCACertPathValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	oversizedFile := filepath.Join(dir, "oversized.pem")
-	if err := os.WriteFile(oversizedFile, make([]byte, maxCredentialsFileBytes+1), 0o600); err != nil {
+	oversizedContent := make([]byte, 0, maxCredentialsFileBytes+1)
+	oversizedContent = append(oversizedContent, caCertPEM...)
+	oversizedContent = append(oversizedContent, bytes.Repeat([]byte("\n"), maxCredentialsFileBytes+1-len(caCertPEM))...)
+	if err := os.WriteFile(oversizedFile, oversizedContent, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	subDir := filepath.Join(dir, "ca_dir")
@@ -518,9 +527,10 @@ func TestGDCHCACertPathValidation(t *testing.T) {
 	}
 
 	cases := []struct {
-		name      string
-		caPath    string
-		forbidden []string
+		name       string
+		caPath     string
+		wantSubstr string
+		forbidden  []string
 	}{
 		{name: "empty path", caPath: ""},
 		{name: "blank path", caPath: "   "},
@@ -528,7 +538,7 @@ func TestGDCHCACertPathValidation(t *testing.T) {
 		{name: "missing file", caPath: filepath.Join(dir, "missing.pem")},
 		{name: "directory path", caPath: subDir},
 		{name: "non-PEM file", caPath: nonPEMFile, forbidden: []string{pemSecretSentinel}},
-		{name: "oversized >1 MiB file", caPath: oversizedFile},
+		{name: "oversized >1 MiB file", caPath: oversizedFile, wantSubstr: "exceeds maximum size"},
 	}
 
 	for _, tc := range cases {
@@ -538,6 +548,9 @@ func TestGDCHCACertPathValidation(t *testing.T) {
 			err := cfg.Validate()
 			if err == nil {
 				t.Fatalf("Validate() succeeded for %s, want error", tc.name)
+			}
+			if tc.wantSubstr != "" && !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Errorf("Validate() error = %q, want substring %q", err.Error(), tc.wantSubstr)
 			}
 			for _, f := range tc.forbidden {
 				if strings.Contains(err.Error(), f) {
@@ -1730,7 +1743,8 @@ func TestGDCHSafeCredentialsHTTPSProxyIsolation(t *testing.T) {
 
 		ctx := context.Background()
 		netDialer := &net.Dialer{Timeout: 5 * time.Second}
-		conn, err := dialTLSThroughProxy(ctx, netDialer, proxyURL, "tcp", stsHost+":443", tls.VersionTLS12, &tls.Config{
+		proxyBaseTLS := googlehttp.CloneTLSConfigWithFloor(nil)
+		conn, err := dialTLSThroughProxy(ctx, netDialer, proxyURL, "tcp", stsHost+":443", proxyBaseTLS, &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			ServerName: stsHost,
 			RootCAs:    caPool,
@@ -1757,7 +1771,7 @@ func TestGDCHSafeCredentialsHTTPSProxyIsolation(t *testing.T) {
 
 		tls11ProxyAddr, _, _ := startTestConnectProxy(t, map[string]string{stsHost + ":443": tls11Srv.Listener.Addr().String()}, "", 0, "")
 		tls11ProxyURL, _ := url.Parse("http://" + tls11ProxyAddr)
-		if c, err := dialTLSThroughProxy(ctx, netDialer, tls11ProxyURL, "tcp", stsHost+":443", tls.VersionTLS12, &tls.Config{
+		if c, err := dialTLSThroughProxy(ctx, netDialer, tls11ProxyURL, "tcp", stsHost+":443", proxyBaseTLS, &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			ServerName: stsHost,
 			RootCAs:    caPool,
@@ -1769,7 +1783,7 @@ func TestGDCHSafeCredentialsHTTPSProxyIsolation(t *testing.T) {
 		// Non-200 proxy CONNECT response fails closed without leaking proxy password.
 		badStatusAddr, _, _ := startTestConnectProxy(t, routes, "", http.StatusBadGateway, "")
 		badStatusURL, _ := url.Parse("http://" + proxyUser + ":" + proxyPass + "@" + badStatusAddr)
-		if c, err := dialTLSThroughProxy(ctx, netDialer, badStatusURL, "tcp", stsHost+":443", tls.VersionTLS12, &tls.Config{
+		if c, err := dialTLSThroughProxy(ctx, netDialer, badStatusURL, "tcp", stsHost+":443", proxyBaseTLS, &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			ServerName: stsHost,
 			RootCAs:    caPool,
@@ -1783,7 +1797,7 @@ func TestGDCHSafeCredentialsHTTPSProxyIsolation(t *testing.T) {
 		// Unexpected trailing bytes after 200 CONNECT response fail closed.
 		trailingAddr, _, _ := startTestConnectProxy(t, routes, "", 0, "SMUGGLED")
 		trailingURL, _ := url.Parse("http://" + trailingAddr)
-		if c, err := dialTLSThroughProxy(ctx, netDialer, trailingURL, "tcp", stsHost+":443", tls.VersionTLS12, &tls.Config{
+		if c, err := dialTLSThroughProxy(ctx, netDialer, trailingURL, "tcp", stsHost+":443", proxyBaseTLS, &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			ServerName: stsHost,
 			RootCAs:    caPool,
@@ -1796,7 +1810,7 @@ func TestGDCHSafeCredentialsHTTPSProxyIsolation(t *testing.T) {
 
 		// Unsupported proxy scheme fails closed.
 		socksURL, _ := url.Parse("socks5://" + proxyUser + ":" + proxyPass + "@127.0.0.1:1080")
-		if c, err := dialTLSThroughProxy(ctx, netDialer, socksURL, "tcp", stsHost+":443", tls.VersionTLS12, &tls.Config{
+		if c, err := dialTLSThroughProxy(ctx, netDialer, socksURL, "tcp", stsHost+":443", proxyBaseTLS, &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			ServerName: stsHost,
 		}); err == nil {
@@ -2327,4 +2341,924 @@ func TestDefaultGDUCanonicalizationAndSovereignCasing(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestExternalAccountImpersonationURLValidation(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	newExtPayload := func(impURL, universe string) map[string]any {
+		p := externalAccountPayload(t, "https://sts.googleapis.com/v1/token", universe)
+		if impURL != "" {
+			p["service_account_impersonation_url"] = impURL
+		}
+		return p
+	}
+
+	invalidCases := []struct {
+		name       string
+		impURL     string
+		universe   string
+		wantSubstr string
+	}{
+		{
+			name:       "cleartext http impersonation URL",
+			impURL:     "http://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			wantSubstr: "https://",
+		},
+		{
+			name:       "cross-universe impersonation URL on GDU",
+			impURL:     "https://iamcredentials.other.universe/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			wantSubstr: "conflicts with credential universe_domain",
+		},
+		{
+			name:       "GDU impersonation URL on sovereign external_account",
+			impURL:     "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			universe:   "sovereign.example",
+			wantSubstr: "conflicts with credential universe_domain",
+		},
+		{
+			name:       "userinfo in impersonation URL",
+			impURL:     "https://user:pass@iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			wantSubstr: "userinfo",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("top-level rejects "+tc.name, func(t *testing.T) {
+			credFile := writeJSONCredFile(t, "ext_bad_imp.json", newExtPayload(tc.impURL, tc.universe))
+			cfg := &Config{CredentialsFile: credFile}
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatalf("Validate() succeeded for %s, want error", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Errorf("Validate() error = %q, want substring %q", err.Error(), tc.wantSubstr)
+			}
+			assertAllOptionBuildersReject(t, cfg)
+		})
+
+		t.Run("nested inside impersonated_service_account rejects "+tc.name, func(t *testing.T) {
+			outerURL := "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/outer@p.iam.gserviceaccount.com:generateAccessToken"
+			if tc.universe != "" {
+				outerURL = "https://iamcredentials." + tc.universe + "/v1/projects/-/serviceAccounts/outer@p.iam.gserviceaccount.com:generateAccessToken"
+			}
+			wrapped := wrapImpersonated(outerURL, tc.universe, newExtPayload(tc.impURL, tc.universe))
+			credFile := writeJSONCredFile(t, "imp_ext_bad.json", wrapped)
+			cfg := &Config{CredentialsFile: credFile}
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatalf("Validate() succeeded for nested %s, want error", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Errorf("Validate() error = %q, want substring %q", err.Error(), tc.wantSubstr)
+			}
+			assertAllOptionBuildersReject(t, cfg)
+		})
+
+		t.Run("ambient ADC rejects "+tc.name, func(t *testing.T) {
+			credFile := writeJSONCredFile(t, "ext_bad_adc.json", newExtPayload(tc.impURL, tc.universe))
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credFile)
+			cfg := &Config{QuotaProject: "billing-proj"}
+			if tc.universe != "" {
+				cfg.UniverseDomain = tc.universe
+			}
+			assertAllOptionBuildersReject(t, cfg)
+		})
+	}
+
+	validCases := []struct {
+		name     string
+		impURL   string
+		universe string
+	}{
+		{
+			name:   "empty impersonation URL",
+			impURL: "",
+		},
+		{
+			name:   "valid GDU HTTPS impersonation URL",
+			impURL: "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+		},
+		{
+			name:   "valid GDU REP impersonation URL",
+			impURL: "https://iamcredentials.us-central1.rep.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+		},
+		{
+			name:     "valid sovereign HTTPS impersonation URL",
+			impURL:   "https://iamcredentials.sovereign.example/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			universe: "sovereign.example",
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("accepts "+tc.name, func(t *testing.T) {
+			credFile := writeJSONCredFile(t, "ext_valid.json", newExtPayload(tc.impURL, tc.universe))
+			cfg := &Config{CredentialsFile: credFile}
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("Validate() = %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestImpersonationURLRegionalEndpointValidation(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	validCases := []struct {
+		name     string
+		url      string
+		universe string
+	}{
+		{
+			name:     "GDU REP host",
+			url:      "https://iamcredentials.us-central1.rep.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			universe: "googleapis.com",
+		},
+		{
+			name:     "GDU REP host with trailing dot",
+			url:      "https://iamcredentials.europe-west4.rep.googleapis.com./v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			universe: "googleapis.com",
+		},
+		{
+			name:     "GDU REP with post-rep mtls",
+			url:      "https://iamcredentials.us-central1.rep.mtls.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			universe: "googleapis.com",
+		},
+		{
+			name:     "GDU REP with pre-location mtls",
+			url:      "https://iamcredentials.mtls.us-central1.rep.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			universe: "googleapis.com",
+		},
+		{
+			name:     "sovereign REP host",
+			url:      "https://iamcredentials.us-central1.rep.apis-tpclp.goog/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			universe: "apis-tpclp.goog",
+		},
+		{
+			name:     "sovereign REP with post-rep mtls",
+			url:      "https://iamcredentials.me-central2.rep.mtls.apis-tpclp.goog/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			universe: "apis-tpclp.goog",
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("accepts "+tc.name, func(t *testing.T) {
+			if err := validateImpersonationURL(tc.url, tc.universe, "test"); err != nil {
+				t.Fatalf("validateImpersonationURL(%q, %q) = %v, want nil", tc.url, tc.universe, err)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name     string
+		url      string
+		universe string
+	}{
+		{
+			name:     "missing location label before rep",
+			url:      "https://iamcredentials.rep.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			universe: "googleapis.com",
+		},
+		{
+			name:     "multi-label location before rep",
+			url:      "https://iamcredentials.a.b.rep.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			universe: "googleapis.com",
+		},
+		{
+			name:     "leading hyphen location label",
+			url:      "https://iamcredentials.-us-central1.rep.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			universe: "googleapis.com",
+		},
+		{
+			name:     "missing universe after rep",
+			url:      "https://iamcredentials.us-central1.rep./v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			universe: "googleapis.com",
+		},
+		{
+			name:     "double mtls around rep",
+			url:      "https://iamcredentials.mtls.us-central1.rep.mtls.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			universe: "googleapis.com",
+		},
+		{
+			name:     "cross-universe REP host",
+			url:      "https://iamcredentials.us-central1.rep.evil.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			universe: "googleapis.com",
+		},
+		{
+			name:     "hyphenated prefix with rep suffix",
+			url:      "https://us-central1-iamcredentials.us-central1.rep.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+			universe: "googleapis.com",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			if err := validateImpersonationURL(tc.url, tc.universe, "test"); err == nil {
+				t.Fatalf("validateImpersonationURL(%q, %q) = nil, want error", tc.url, tc.universe)
+			}
+		})
+	}
+}
+
+func TestGDCHSafeCredentialsRapidCancelledTokensNoRace(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	p256PEM, caCertPath := generateECDSAP256KeyAndCACert(t)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	// Hold accepted TCP connections open without speaking TLS so dialConnFor
+	// goroutines remain in flight when each short-deadline Token(ctx) cancels.
+	var (
+		connsMu sync.Mutex
+		conns   []net.Conn
+	)
+	doneAccept := make(chan struct{})
+	go func() {
+		defer close(doneAccept)
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			connsMu.Lock()
+			conns = append(conns, c)
+			connsMu.Unlock()
+		}
+	}()
+	defer func() {
+		_ = ln.Close()
+		<-doneAccept
+		connsMu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		connsMu.Unlock()
+	}()
+
+	tokenURI := "https://" + ln.Addr().String() + "/authenticate"
+	raw, err := json.Marshal(gdchPayload(caCertPath, p256PEM, tokenURI))
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := inspectCredentialsChain(raw, "test")
+	if err != nil {
+		t.Fatalf("inspectCredentialsChain: %v", err)
+	}
+
+	creds, cleanup, err := newGDCHSafeCredentials(
+		credentials.GDCHServiceAccount,
+		raw,
+		credentials.DetectOptions{STSAudience: "https://bigquery.googleapis.com"},
+		info.gdchRoots,
+	)
+	if err != nil {
+		t.Fatalf("newGDCHSafeCredentials: %v", err)
+	}
+	defer cleanup()
+
+	for range 25 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
+		_, _ = creds.Token(ctx)
+		cancel()
+	}
+}
+
+func TestGDCHSafeCredentialsRefusesRedirects(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	var targetHits atomic.Int32
+	redirectTarget := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"redirected-tok","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer redirectTarget.Close()
+
+	// Trust redirectTarget on defaultTransport so a missing CheckRedirect would
+	// actually complete the redirected request instead of failing TLS verification.
+	targetPool := x509.NewCertPool()
+	targetPool.AddCert(redirectTarget.Certificate())
+	cloneDefaultTransportForTest(t, func(tr *http.Transport) {
+		tr.TLSClientConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    targetPool,
+		}
+	})
+
+	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+		t.Run(fmt.Sprintf("HTTP %d", status), func(t *testing.T) {
+			targetHits.Store(0)
+			stsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, redirectTarget.URL+"/steal", status)
+			}))
+			defer stsSrv.Close()
+
+			caCertPath := writeServerCACertPEM(t, stsSrv)
+			p256PEM, _ := generateECDSAP256KeyAndCACert(t)
+			raw, err := json.Marshal(gdchPayload(caCertPath, p256PEM, stsSrv.URL+"/authenticate"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := inspectCredentialsChain(raw, "test")
+			if err != nil {
+				t.Fatalf("inspectCredentialsChain: %v", err)
+			}
+			creds, cleanup, err := newGDCHSafeCredentials(
+				credentials.GDCHServiceAccount,
+				raw,
+				credentials.DetectOptions{STSAudience: "https://bigquery.googleapis.com"},
+				info.gdchRoots,
+			)
+			if err != nil {
+				t.Fatalf("newGDCHSafeCredentials: %v", err)
+			}
+			defer cleanup()
+
+			if _, err := creds.Token(context.Background()); err == nil {
+				t.Fatalf("creds.Token() succeeded on HTTP %d redirect, want error", status)
+			}
+			if got := targetHits.Load(); got != 0 {
+				t.Fatalf("redirect target received %d requests on HTTP %d, want 0", got, status)
+			}
+		})
+	}
+}
+
+func TestLazyAmbientCredentialsCloseCancelsBlockingMetadata(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	emptyDir := t.TempDir()
+	t.Setenv("HOME", emptyDir)
+	t.Setenv("XDG_CONFIG_HOME", emptyDir)
+	t.Setenv("CLOUDSDK_CONFIG", emptyDir)
+	t.Setenv("APPDATA", emptyDir)
+
+	t.Run("close cancels blocking UniverseDomain and QuotaProjectID during load", func(t *testing.T) {
+		inFlight := make(chan struct{}, 4)
+		metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "universe-domain") {
+				select {
+				case inFlight <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+				return
+			}
+			w.Header().Set("Metadata-Flavor", "Google")
+			_, _ = io.WriteString(w, "ok")
+		}))
+		defer metaSrv.Close()
+
+		t.Setenv("GCE_METADATA_HOST", strings.TrimPrefix(metaSrv.URL, "http://"))
+
+		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			[]string{bigqueryapi.BigqueryScope},
+			"",
+			"https://bigquery.googleapis.com",
+			"",
+		)
+
+		udErrCh := make(chan error, 1)
+		go func() {
+			_, err := creds.UniverseDomain(context.Background())
+			udErrCh <- err
+		}()
+		qpErrCh := make(chan error, 1)
+		go func() {
+			_, err := creds.QuotaProjectID(context.Background())
+			qpErrCh <- err
+		}()
+
+		select {
+		case <-inFlight:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for GCE metadata universe-domain request")
+		}
+
+		closeDone := make(chan struct{})
+		go func() {
+			closeLazy()
+			close(closeDone)
+		}()
+
+		select {
+		case <-closeDone:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("closeLazy() blocked while load was waiting on GCE metadata")
+		}
+
+		for _, tc := range []struct {
+			name string
+			ch   <-chan error
+		}{
+			{name: "UniverseDomain", ch: udErrCh},
+			{name: "QuotaProjectID", ch: qpErrCh},
+		} {
+			select {
+			case err := <-tc.ch:
+				if !errors.Is(err, errAmbientCredentialsClosed) {
+					t.Errorf("%s error = %v, want %v", tc.name, err, errAmbientCredentialsClosed)
+				}
+			case <-time.After(500 * time.Millisecond):
+				t.Fatalf("%s did not unblock promptly after closeLazy()", tc.name)
+			}
+		}
+	})
+
+	t.Run("close cancels blocking ProjectID after load completes", func(t *testing.T) {
+		projInFlight := make(chan struct{}, 2)
+		metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Metadata-Flavor", "Google")
+			switch {
+			case strings.Contains(r.URL.Path, "universe-domain"):
+				_, _ = io.WriteString(w, "googleapis.com")
+			case strings.Contains(r.URL.Path, "project-id"):
+				select {
+				case projInFlight <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+			default:
+				_, _ = io.WriteString(w, "ok")
+			}
+		}))
+		defer metaSrv.Close()
+
+		t.Setenv("GCE_METADATA_HOST", strings.TrimPrefix(metaSrv.URL, "http://"))
+
+		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			[]string{bigqueryapi.BigqueryScope},
+			"",
+			"https://bigquery.googleapis.com",
+			"",
+		)
+
+		ud, err := creds.UniverseDomain(context.Background())
+		if err != nil || ud != "googleapis.com" {
+			t.Fatalf("initial UniverseDomain() = %q, %v; want googleapis.com", ud, err)
+		}
+
+		projErrCh := make(chan error, 1)
+		go func() {
+			_, err := creds.ProjectID(context.Background())
+			projErrCh <- err
+		}()
+
+		select {
+		case <-projInFlight:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for GCE metadata project-id request")
+		}
+
+		closeLazy()
+
+		select {
+		case err := <-projErrCh:
+			if !errors.Is(err, errAmbientCredentialsClosed) {
+				t.Fatalf("ProjectID error = %v, want %v", err, errAmbientCredentialsClosed)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("ProjectID did not cancel promptly after closeLazy()")
+		}
+	})
+}
+
+func TestAmbientImpersonatedGDCHOptionBuilders(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	var (
+		gdchHits atomic.Int32
+		iamHits  atomic.Int32
+	)
+	gdchSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		gdchHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"gdch-source-tok","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer gdchSrv.Close()
+
+	iamSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer gdch-source-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		iamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+		_, _ = fmt.Fprintf(w, `{"accessToken":"impersonated-gdch-tok","expireTime":%q}`, exp)
+	}))
+	defer iamSrv.Close()
+
+	iamPool := x509.NewCertPool()
+	iamPool.AddCert(iamSrv.Certificate())
+	cloneDefaultTransportForTest(t, func(tr *http.Transport) {
+		tr.TLSClientConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    iamPool,
+		}
+	})
+
+	gdchCAPath := writeServerCACertPEM(t, gdchSrv)
+	p256PEM, _ := generateECDSAP256KeyAndCACert(t)
+	credFile := writeJSONCredFile(t, "ambient_imp_gdch.json", wrapImpersonated(
+		iamSrv.URL+"/v1/projects/-/serviceAccounts/target@test-proj.iam.gserviceaccount.com:generateAccessToken",
+		"",
+		gdchPayload(gdchCAPath, p256PEM, gdchSrv.URL+"/authenticate"),
+	))
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credFile)
+
+	extractAuthCreds := func(t *testing.T, opts []option.ClientOption) *auth.Credentials {
+		t.Helper()
+		for _, opt := range opts {
+			if opt == nil {
+				continue
+			}
+			apply := reflect.ValueOf(opt).MethodByName("Apply")
+			if !apply.IsValid() {
+				continue
+			}
+			settings := reflect.New(apply.Type().In(0).Elem())
+			apply.Call([]reflect.Value{settings})
+			if ac := settings.Elem().FieldByName("AuthCredentials"); ac.IsValid() && !ac.IsNil() {
+				return ac.Interface().(*auth.Credentials)
+			}
+		}
+		t.Fatal("expected option.WithAuthCredentials in built options")
+		return nil
+	}
+
+	for _, mode := range []struct {
+		name string
+		cfg  Config
+	}{
+		{name: "configured flags (loadAndValidateCredentials)", cfg: Config{QuotaProject: "billing-proj"}},
+		{name: "zero-flag (lazyAmbientCredentials)", cfg: Config{}},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			ctx := context.Background()
+			builders := []struct {
+				name string
+				fn   func() ([]option.ClientOption, func(), error)
+			}{
+				{name: "BigQueryRESTOptions", fn: func() ([]option.ClientOption, func(), error) { return mode.cfg.BigQueryRESTOptions(ctx) }},
+				{name: "BigQueryWriteOptions", fn: func() ([]option.ClientOption, func(), error) { return mode.cfg.BigQueryWriteOptions(ctx) }},
+				{name: "StorageOptions", fn: func() ([]option.ClientOption, func(), error) { return mode.cfg.StorageOptions(ctx, nil) }},
+			}
+			for _, b := range builders {
+				t.Run(b.name, func(t *testing.T) {
+					gdchHits.Store(0)
+					iamHits.Store(0)
+					opts, cleanup, err := b.fn()
+					if err != nil {
+						t.Fatalf("%s: %v", b.name, err)
+					}
+					defer cleanup()
+
+					creds := extractAuthCreds(t, opts)
+					tok, err := creds.Token(ctx)
+					if err != nil {
+						t.Fatalf("creds.Token(): %v", err)
+					}
+					if tok.Value != "impersonated-gdch-tok" {
+						t.Fatalf("token = %q, want %q", tok.Value, "impersonated-gdch-tok")
+					}
+					if gdchHits.Load() == 0 || iamHits.Load() == 0 {
+						t.Fatalf("gdchHits=%d iamHits=%d, want both > 0", gdchHits.Load(), iamHits.Load())
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestGDCHSafeCredentialsClonesDefaultTLSConfig(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	var (
+		gdchGotMaxTLS atomic.Uint32
+		iamGotMaxTLS  atomic.Uint32
+		clientCertReq atomic.Int32
+	)
+	gdchSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			gdchGotMaxTLS.Store(uint32(r.TLS.Version))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"gdch-tls-tok","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer gdchSrv.Close()
+
+	iamSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			iamGotMaxTLS.Store(uint32(r.TLS.Version))
+		}
+		if r.Header.Get("Authorization") != "Bearer gdch-tls-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+		_, _ = fmt.Fprintf(w, `{"accessToken":"iam-tls-tok","expireTime":%q}`, exp)
+	}))
+	defer iamSrv.Close()
+
+	// Configure an HTTPS CONNECT proxy with its own server certificate so the
+	// test also proves dialTLSThroughProxy inherits defaultTransport's RootCAs.
+	proxyPool := x509.NewCertPool()
+	proxyPool.AddCert(iamSrv.Certificate())
+
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proxyLn.Close() }()
+
+	proxyTLSCert := iamSrv.TLS.Certificates[0]
+	var proxyHits atomic.Int32
+	proxyTLSListener := tls.NewListener(proxyLn, &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{proxyTLSCert},
+		ClientAuth:   tls.RequestClientCert,
+	})
+	go func() {
+		for {
+			conn, aErr := proxyTLSListener.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				br := bufio.NewReader(c)
+				req, rErr := http.ReadRequest(br)
+				if rErr != nil || req.Method != http.MethodConnect {
+					return
+				}
+				proxyHits.Add(1)
+				up, dErr := net.DialTimeout("tcp", req.Host, 5*time.Second)
+				if dErr != nil {
+					_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+					return
+				}
+				defer func() { _ = up.Close() }()
+				_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					_, _ = io.Copy(up, br)
+				}()
+				go func() {
+					defer wg.Done()
+					_, _ = io.Copy(c, up)
+				}()
+				wg.Wait()
+			}(conn)
+		}
+	}()
+
+	proxyURL, err := url.Parse("https://" + proxyLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cloneDefaultTransportForTest(t, func(tr *http.Transport) {
+		tr.Proxy = http.ProxyURL(proxyURL)
+		tr.TLSClientConfig = &tls.Config{
+			MinVersion: tls.VersionTLS10, // Must be floored to TLS 1.2.
+			MaxVersion: tls.VersionTLS12, // Must be preserved on dial.
+			RootCAs:    proxyPool,        // Must be preserved for IAM & HTTPS proxy.
+			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				clientCertReq.Add(1)
+				return &tls.Certificate{}, nil
+			},
+		}
+	})
+
+	gdchCAPath := writeServerCACertPEM(t, gdchSrv)
+	p256PEM, _ := generateECDSAP256KeyAndCACert(t)
+	raw, err := json.Marshal(wrapImpersonated(
+		iamSrv.URL+"/v1/projects/-/serviceAccounts/target@test-proj.iam.gserviceaccount.com:generateAccessToken",
+		"",
+		gdchPayload(gdchCAPath, p256PEM, gdchSrv.URL+"/authenticate"),
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := inspectCredentialsChain(raw, "test")
+	if err != nil {
+		t.Fatalf("inspectCredentialsChain: %v", err)
+	}
+	creds, cleanup, err := newGDCHSafeCredentials(
+		credentials.ImpersonatedServiceAccount,
+		raw,
+		credentials.DetectOptions{STSAudience: "https://bigquery.googleapis.com"},
+		info.gdchRoots,
+	)
+	if err != nil {
+		t.Fatalf("newGDCHSafeCredentials: %v", err)
+	}
+	defer cleanup()
+
+	tok, err := creds.Token(context.Background())
+	if err != nil {
+		t.Fatalf("creds.Token() via HTTPS proxy with cloned TLSConfig: %v", err)
+	}
+	if tok.Value != "iam-tls-tok" {
+		t.Fatalf("token = %q, want iam-tls-tok", tok.Value)
+	}
+	if proxyHits.Load() < 2 {
+		t.Errorf("HTTPS proxy hits = %d, want >= 2 (GDCH + IAM)", proxyHits.Load())
+	}
+	if gdchGotMaxTLS.Load() != tls.VersionTLS12 {
+		t.Errorf("GDCH negotiated TLS = %#x, want TLS 1.2 (%#x)", gdchGotMaxTLS.Load(), tls.VersionTLS12)
+	}
+	if iamGotMaxTLS.Load() != tls.VersionTLS12 {
+		t.Errorf("IAM negotiated TLS = %#x, want TLS 1.2 (%#x)", iamGotMaxTLS.Load(), tls.VersionTLS12)
+	}
+	if clientCertReq.Load() == 0 {
+		t.Errorf("GetClientCertificate callback was not preserved on HTTPS proxy TLS config")
+	}
+}
+
+func TestZeroFlagAmbientOptionsPreservesScopesAndEndpoint(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	t.Run("option.WithEndpoint drives GDCH STSAudience", func(t *testing.T) {
+		var gotAudience string
+		gdchSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			var req map[string]any
+			if err := json.Unmarshal(body, &req); err == nil {
+				if aud, ok := req["audience"].(string); ok {
+					gotAudience = aud
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"gdch-ep-tok","token_type":"Bearer","expires_in":3600}`)
+		}))
+		defer gdchSrv.Close()
+
+		caPath := writeServerCACertPEM(t, gdchSrv)
+		p256PEM, _ := generateECDSAP256KeyAndCACert(t)
+		credFile := writeJSONCredFile(t, "gdch_zero_flag_ep.json", gdchPayload(caPath, p256PEM, gdchSrv.URL+"/authenticate"))
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credFile)
+
+		const (
+			customScope    = "https://www.googleapis.com/auth/bigquery.readonly"
+			customEndpoint = "https://custom-bq.gdch.example:8443/bigquery/v2/"
+			wantOrigin     = "https://custom-bq.gdch.example:8443"
+		)
+
+		cfg := &Config{}
+		opts, cleanup, err := cfg.BigQueryRESTOptions(
+			context.Background(),
+			option.WithScopes(customScope),
+			option.WithEndpoint(customEndpoint),
+		)
+		if err != nil {
+			t.Fatalf("BigQueryRESTOptions: %v", err)
+		}
+		defer cleanup()
+
+		var (
+			gotCreds  *auth.Credentials
+			gotScopes []string
+		)
+		for _, opt := range opts {
+			if opt == nil {
+				continue
+			}
+			apply := reflect.ValueOf(opt).MethodByName("Apply")
+			if !apply.IsValid() {
+				continue
+			}
+			settings := reflect.New(apply.Type().In(0).Elem())
+			apply.Call([]reflect.Value{settings})
+			if ac := settings.Elem().FieldByName("AuthCredentials"); ac.IsValid() && !ac.IsNil() {
+				gotCreds = ac.Interface().(*auth.Credentials)
+			}
+			if sc := settings.Elem().FieldByName("Scopes"); sc.IsValid() && sc.Len() > 0 {
+				gotScopes = make([]string, sc.Len())
+				for i := range sc.Len() {
+					gotScopes[i] = sc.Index(i).String()
+				}
+			}
+		}
+		if len(gotScopes) != 1 || gotScopes[0] != customScope {
+			t.Fatalf("effective scopes = %v, want [%q]", gotScopes, customScope)
+		}
+		if gotCreds == nil {
+			t.Fatal("expected AuthCredentials")
+		}
+		if _, err := gotCreds.Token(context.Background()); err != nil {
+			t.Fatalf("creds.Token(): %v", err)
+		}
+		if gotAudience != wantOrigin {
+			t.Fatalf("GDCH STS audience = %q, want %q", gotAudience, wantOrigin)
+		}
+	})
+
+	t.Run("option.WithScopes propagates into lazy ambient credential detection", func(t *testing.T) {
+		var gotIAMScopes []string
+		stsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"src-scope-tok","token_type":"Bearer","expires_in":3600}`)
+		}))
+		defer stsSrv.Close()
+
+		iamSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			var req struct {
+				Scope []string `json:"scope"`
+			}
+			if json.Unmarshal(body, &req) == nil {
+				gotIAMScopes = req.Scope
+			}
+			w.Header().Set("Content-Type", "application/json")
+			exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+			_, _ = fmt.Fprintf(w, `{"accessToken":"scoped-imp-tok","expireTime":%q}`, exp)
+		}))
+		defer iamSrv.Close()
+
+		iamPool := x509.NewCertPool()
+		iamPool.AddCert(iamSrv.Certificate())
+		cloneDefaultTransportForTest(t, func(tr *http.Transport) {
+			tr.TLSClientConfig = &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    iamPool,
+			}
+		})
+
+		credFile := writeJSONCredFile(t, "imp_custom_scope.json", wrapImpersonated(
+			iamSrv.URL+"/v1/projects/-/serviceAccounts/target@test-proj.iam.gserviceaccount.com:generateAccessToken",
+			"",
+			externalAccountPayload(t, stsSrv.URL, ""),
+		))
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credFile)
+
+		const customScope = "https://www.googleapis.com/auth/bigquery.readonly"
+		cfg := &Config{}
+		opts, cleanup, err := cfg.BigQueryRESTOptions(context.Background(), option.WithScopes(customScope))
+		if err != nil {
+			t.Fatalf("BigQueryRESTOptions: %v", err)
+		}
+		defer cleanup()
+
+		var gotCreds *auth.Credentials
+		for _, opt := range opts {
+			if opt == nil {
+				continue
+			}
+			apply := reflect.ValueOf(opt).MethodByName("Apply")
+			if !apply.IsValid() {
+				continue
+			}
+			settings := reflect.New(apply.Type().In(0).Elem())
+			apply.Call([]reflect.Value{settings})
+			if ac := settings.Elem().FieldByName("AuthCredentials"); ac.IsValid() && !ac.IsNil() {
+				gotCreds = ac.Interface().(*auth.Credentials)
+			}
+		}
+		if gotCreds == nil {
+			t.Fatal("expected AuthCredentials")
+		}
+		if _, err := gotCreds.Token(context.Background()); err != nil {
+			t.Fatalf("creds.Token(): %v", err)
+		}
+		if len(gotIAMScopes) != 1 || gotIAMScopes[0] != customScope {
+			t.Fatalf("IAM generateAccessToken scopes = %v, want [%q]", gotIAMScopes, customScope)
+		}
+	})
+}
+
+func TestCredentialsJSONRejectsWhitespaceUniverseDomain(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	for _, badUD := range []string{" googleapis.com", "googleapis.com ", "\tgoogleapis.com", "googleapis.com\n"} {
+		t.Run(fmt.Sprintf("top-level %q", badUD), func(t *testing.T) {
+			credFile := writeJSONCredFile(t, "ws_ud_top.json", externalAccountPayload(t, "https://sts.googleapis.com/v1/token", badUD))
+			cfg := &Config{CredentialsFile: credFile}
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("Validate() accepted whitespace universe_domain %q, want error", badUD)
+			}
+		})
+
+		t.Run(fmt.Sprintf("nested %q", badUD), func(t *testing.T) {
+			nested := wrapImpersonated(
+				"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+				"",
+				externalAccountPayload(t, "https://sts.googleapis.com/v1/token", badUD),
+			)
+			credFile := writeJSONCredFile(t, "ws_ud_nested.json", nested)
+			cfg := &Config{CredentialsFile: credFile}
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("Validate() accepted nested whitespace universe_domain %q, want error", badUD)
+			}
+		})
+	}
 }

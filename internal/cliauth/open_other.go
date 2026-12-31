@@ -5,11 +5,20 @@
 
 package cliauth
 
-import "os"
+import (
+	"io/fs"
+	"os"
+)
 
 // openRegularFile uses standard os.Open on non-Unix platforms because
 // O_NONBLOCK FIFO open semantics are Unix-only. Callers still validate that
 // the opened descriptor is a regular file via f.Stat() prior to reading.
-func openRegularFile(path string) (*os.File, error) {
+var openRegularFile = openRegularFileOS
+
+func openRegularFileOS(path string) (*os.File, error) {
 	return os.Open(path)
+}
+
+func isProcessSubstitutionPipe(string, fs.FileInfo) bool {
+	return false
 }
