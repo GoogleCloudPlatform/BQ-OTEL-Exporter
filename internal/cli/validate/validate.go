@@ -600,27 +600,82 @@ func (c *Config) checkDistinctTableNamesForSignals(signals []Signal) error {
 }
 
 type validator struct {
-	cfg                Config
-	client             *bq.Client
-	location           string
-	tables             []*tableSpec
-	checks             map[Category][]Check
-	datasetChecked     bool
-	datasetExists      bool
-	datasetNotFound    bool
-	dedupViewsOnly     bool
-	quarantineOnly     bool
-	interrupted        bool
-	offloadSkipped     bool
-	offloadInterrupted bool
-	jobsCreateCheck    func(context.Context) bool
-	autoCreateCRMCache map[string]*crmProbeCacheEntry
+	cfg                 Config
+	client              *bq.Client
+	location            string
+	tables              []*tableSpec
+	checks              map[Category][]Check
+	datasetChecked      bool
+	datasetExists       bool
+	datasetNotFound     bool
+	dedupViewsOnly      bool
+	quarantineOnly      bool
+	interrupted         bool
+	targetChecksSkipped bool
+	offloadSkipped      bool
+	offloadInterrupted  bool
+	jobsCreateCheck     func(context.Context) bool
+	autoCreateCRMCache  map[string]*crmProbeCacheEntry
 }
 
-// isCtxInterrupted reports whether err was caused by ctx ending rather than a
-// structured API error response or a local per-probe timeout.
+const maxErrInspectDepth = 64
+
+// hasNonContextCause reports whether err carries an underlying structured API,
+// HTTP, BigQuery, gRPC, or transport/OS failure rather than being caused solely
+// by context cancellation or deadline expiration. When a client retries
+// persistent 5xx/429 responses or an unreachable endpoint (such as connection
+// refused) until the run deadline expires, the returned error matches
+// context.DeadlineExceeded via Is() while unwrapping to the underlying API or
+// network error; returning true ensures callers surface that cause instead of
+// masking it as a plain timeout.
+func hasNonContextCause(err error, depth int) bool {
+	if err == nil || depth >= maxErrInspectDepth {
+		return false
+	}
+	var (
+		gerr   *googleapi.Error
+		pe     *probeHTTPError
+		jobErr *bq.Error
+	)
+	if errors.As(err, &gerr) || errors.As(err, &pe) || errors.As(err, &jobErr) {
+		return true
+	}
+	if gs, ok := err.(interface{ GRPCStatus() *status.Status }); ok {
+		if s := gs.GRPCStatus(); s != nil {
+			code := s.Code()
+			if code != codes.Canceled && code != codes.DeadlineExceeded {
+				return true
+			}
+			if sub := errors.Unwrap(err); sub != nil {
+				return hasNonContextCause(sub, depth+1)
+			}
+			return false
+		}
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		subs := multi.Unwrap()
+		if len(subs) > 0 {
+			for _, sub := range subs {
+				if sub != nil && hasNonContextCause(sub, depth+1) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	if sub := errors.Unwrap(err); sub != nil {
+		return hasNonContextCause(sub, depth+1)
+	}
+	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+}
+
+// isCtxInterrupted reports whether err was caused solely by ctx ending rather
+// than a structured API/transport error response or a local per-probe timeout.
 func isCtxInterrupted(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() == nil {
+		return false
+	}
+	if hasNonContextCause(err, 0) {
 		return false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -629,8 +684,6 @@ func isCtxInterrupted(ctx context.Context, err error) bool {
 	switch status.Code(err) {
 	case codes.Canceled, codes.DeadlineExceeded:
 		return true
-	case codes.Unknown:
-		return describeProbeError(err).code == 0
 	default:
 		return false
 	}
@@ -757,32 +810,36 @@ func (c Config) needsRESTClient() bool {
 		slices.Contains(c.Checks, CategoryIAM)
 }
 
+func hasNonOffloadChecks(checks []Category) bool {
+	return slices.ContainsFunc(checks, func(c Category) bool { return c != CategoryOffload })
+}
+
 func (v *validator) run(ctx context.Context) {
 	if ctx.Err() != nil {
+		v.targetChecksSkipped = hasNonOffloadChecks(v.cfg.Checks)
 		v.offloadSkipped = v.enabled(CategoryOffload)
 		return
 	}
 	if v.cfg.needsRESTClient() && v.checkDataset(ctx) {
-		tablesFetched := true
+		fetchedCount := 0
 		for _, t := range v.tables {
 			if ctx.Err() != nil {
-				tablesFetched = false
 				v.interrupted = true
 				break
 			}
 			t.md, t.err = v.client.Dataset(v.cfg.Dataset).Table(t.id).Metadata(ctx)
 			if isCtxInterrupted(ctx, t.err) {
-				tablesFetched = false
 				v.interrupted = true
 				break
 			}
+			fetchedCount++
 		}
-		if tablesFetched {
-			if v.enabled(CategorySchema) {
-				for _, t := range v.tables {
-					v.checkTableSchema(t)
-				}
+		if v.enabled(CategorySchema) {
+			for _, t := range v.tables[:fetchedCount] {
+				v.checkTableSchema(t)
 			}
+		}
+		if fetchedCount == len(v.tables) {
 			if v.enabled(CategoryViews) {
 				if ctx.Err() != nil {
 					v.interrupted = true
@@ -1543,7 +1600,7 @@ func (v *validator) report(ctxErr error) *Report {
 	if v.interrupted && !v.offloadInterrupted {
 		interruptedTarget = v.cfg.Project + "." + v.cfg.Dataset
 	}
-	return buildReport(v.cfg, nil, v.checks, ctxErr, interruptedTarget, nil, v.offloadSkipped)
+	return buildReport(v.cfg, nil, v.checks, ctxErr, interruptedTarget, nil, v.offloadSkipped, v.targetChecksSkipped, "")
 }
 
 func buildReport(
@@ -1554,10 +1611,20 @@ func buildReport(
 	interruptedTarget string,
 	uncheckedTargets []string,
 	offloadSkipped bool,
+	targetChecksSkipped bool,
+	lastTarget string,
 ) *Report {
 	if ctxErr != nil {
 		cat := cfg.Checks[0]
 		resource := cfg.Project + "." + cfg.Dataset
+		targetChecksDone := len(uncheckedTargets) == 0 && interruptedTarget == "" && !targetChecksSkipped
+		if len(routedLabels) > 0 {
+			if targetChecksDone && lastTarget != "" {
+				resource = lastTarget
+			} else if cfg.SkipQuarantine {
+				resource = strings.Join(routedLabels, ", ")
+			}
+		}
 		firstPart := fmt.Sprintf("validation did not finish (%v)", ctxErr)
 		if interruptedTarget != "" {
 			firstPart += " during " + interruptedTarget
@@ -1573,14 +1640,18 @@ func buildReport(
 			detailParts = append(detailParts, "unchecked destinations: "+strings.Join(uncheckedTargets, ", "))
 		}
 		if offloadSkipped {
-			if len(uncheckedTargets) == 0 && interruptedTarget == "" &&
-				(len(allChecks) > 0 || (len(cfg.Checks) == 1 && cfg.Checks[0] == CategoryOffload)) {
+			if targetChecksDone {
 				cat = CategoryOffload
 				if cfg.OffloadBucket != "" {
 					resource = cfg.OffloadBucket
 				}
 			}
 			detailParts = append(detailParts, "offload check skipped")
+		} else if targetChecksDone && slices.Contains(cfg.Checks, CategoryOffload) {
+			cat = CategoryOffload
+			if cfg.OffloadBucket != "" {
+				resource = cfg.OffloadBucket
+			}
 		}
 		allChecks[cat] = append(allChecks[cat], Check{
 			Category:    cat,

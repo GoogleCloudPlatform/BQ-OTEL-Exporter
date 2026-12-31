@@ -826,10 +826,7 @@ type crmProbeCacheEntry struct {
 func (v *validator) checkAutoCreate(ctx context.Context) {
 	resolved, closeBQ := v.resolveDatasetAndTablesForAutoCreate(ctx)
 	defer closeBQ()
-	if v.interrupted {
-		return
-	}
-	if resolved.clientErr != nil {
+	if resolved.clientErr != nil && !isCtxInterrupted(ctx, resolved.clientErr) {
 		v.add(Check{
 			Category:    CategoryAutoCreate,
 			Name:        "auto-create metadata",
@@ -840,7 +837,7 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 		})
 		return
 	}
-	if resolved.datasetErr != nil {
+	if resolved.datasetErr != nil && !isCtxInterrupted(ctx, resolved.datasetErr) {
 		e := describe(resolved.datasetErr)
 		detail := "could not inspect dataset for auto-create permissions: " + e.message
 		remediation := ""
@@ -872,6 +869,49 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 		default:
 			projectPerms = append(projectPerms, p)
 		}
+	}
+
+	emittedMetaErr := make([]bool, len(tableCandidates))
+	emitTableMetaErr := func(idx int) bool {
+		if emittedMetaErr[idx] {
+			return false
+		}
+		cand := tableCandidates[idx]
+		if cand.metaErr == nil || isCtxInterrupted(ctx, cand.metaErr) {
+			return false
+		}
+		emittedMetaErr[idx] = true
+		e := describe(cand.metaErr)
+		detail := "could not inspect table for auto-create permissions: " + e.message
+		remediation := ""
+		if e.code == http.StatusUnauthorized {
+			detail = "credentials were rejected: " + e.message
+			remediation = unauthenticatedRemediation
+		}
+		v.add(Check{
+			Category:    CategoryAutoCreate,
+			Name:        "table auto-create permissions",
+			Resource:    v.qualify(cand.spec.id),
+			Status:      StatusFail,
+			Detail:      detail,
+			Remediation: remediation,
+		})
+		return true
+	}
+	emitPendingTableMetaErrors := func() {
+		if len(tablePerms) == 0 {
+			return
+		}
+		for idx, cand := range tableCandidates {
+			if len(tableAutoCreatePerms(cand.spec, tablePerms)) == 0 {
+				continue
+			}
+			emitTableMetaErr(idx)
+		}
+	}
+	if v.interrupted {
+		emitPendingTableMetaErrors()
+		return
 	}
 
 	isPrimaryTable := func(t *tableSpec) bool {
@@ -925,6 +965,7 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 		if !crmRan {
 			if ctx.Err() != nil {
 				v.interrupted = true
+				emitPendingTableMetaErrors()
 				return
 			}
 			crmRan = true
@@ -936,6 +977,7 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 			if err != nil {
 				if isCtxInterrupted(ctx, err) {
 					v.interrupted = true
+					emitPendingTableMetaErrors()
 					return
 				}
 				crmErr = err
@@ -945,6 +987,7 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 				crmGranted, crmErr = doIAMTestPermissions(ctx, hc, http.MethodPost, reqURL, reqPerms)
 				if isCtxInterrupted(ctx, crmErr) {
 					v.interrupted = true
+					emitPendingTableMetaErrors()
 					return
 				}
 			}
@@ -1015,7 +1058,7 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 	// 2. Table-scoped permissions (bigquery.tables.update, bigquery.tables.createIndex).
 	if len(tablePerms) > 0 {
 		emittedPrimaryTableCheck := false
-		for _, cand := range tableCandidates {
+		for idx, cand := range tableCandidates {
 			perms := tableAutoCreatePerms(cand.spec, tablePerms)
 			if len(perms) == 0 {
 				continue
@@ -1036,12 +1079,8 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 				})
 			}
 			if cand.metaErr != nil {
-				e := describe(cand.metaErr)
-				switch e.code {
-				case http.StatusUnauthorized:
-					addTbl(StatusFail, "credentials were rejected: "+e.message, unauthenticatedRemediation)
-				default:
-					addTbl(StatusFail, "could not inspect table for auto-create permissions: "+e.message, "")
+				if emitTableMetaErr(idx) && primary {
+					emittedPrimaryTableCheck = true
 				}
 				continue
 			}
@@ -1050,12 +1089,14 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 			}
 			if ctx.Err() != nil {
 				v.interrupted = true
+				emitPendingTableMetaErrors()
 				return
 			}
 			granted, err := v.client.Dataset(v.cfg.Dataset).Table(cand.spec.id).IAM().TestPermissions(ctx, perms)
 			if err != nil {
 				if isCtxInterrupted(ctx, err) {
 					v.interrupted = true
+					emitPendingTableMetaErrors()
 					return
 				}
 				e := describe(err)

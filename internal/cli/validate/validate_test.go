@@ -1444,14 +1444,33 @@ func TestRunSingleDestinationMidTableMetadataCanceled(t *testing.T) {
 		if tableMetaCalls != 1 {
 			t.Errorf("tableMetaCalls = %d, want 1", tableMetaCalls)
 		}
-		if r == nil || r.Conforms || !r.Incomplete || r.Summary.Fail != 1 {
-			t.Fatalf("report = (conforms=%v incomplete=%v fail=%d), want (false, true, 1); checks=%+v",
+		if r == nil || r.Conforms || !r.Incomplete {
+			t.Fatalf("report = (conforms=%v incomplete=%v fail=%d), want (false, true); checks=%+v",
 				r.Conforms, r.Incomplete, r.Summary.Fail, r.Checks)
 		}
+		var sawTracesSchemaCheck, sawLogsCheck, sawIncomplete bool
 		for _, c := range r.Checks {
 			if strings.Contains(c.Detail, "could not read table metadata") {
 				t.Errorf("unexpected spurious table metadata failure: %+v", c)
 			}
+			if c.Category == CategorySchema && c.Name == "traces table" {
+				sawTracesSchemaCheck = true
+			}
+			if strings.Contains(c.Resource, DefaultLogsTable) {
+				sawLogsCheck = true
+			}
+			if c.Name == "validation incomplete" && c.Status == StatusFail {
+				sawIncomplete = true
+			}
+		}
+		if !sawTracesSchemaCheck {
+			t.Errorf("expected completed table 1 schema check to be preserved; checks=%+v", r.Checks)
+		}
+		if sawLogsCheck {
+			t.Errorf("unexpected check emitted for unfetched table 2; checks=%+v", r.Checks)
+		}
+		if !sawIncomplete {
+			t.Errorf("missing validation incomplete check; checks=%+v", r.Checks)
 		}
 	})
 
