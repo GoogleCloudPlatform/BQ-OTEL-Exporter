@@ -213,7 +213,7 @@ refresh uses the Unix epoch as `window_start` and rebuilds everything.
 
 | Mart | What one run recomputes | Row is exact when |
 |:---|:---|:---|
-| `stg_spans_dedup` | spans with `start_time >= window_start` | the span reached the exporter table before the run |
+| `stg_spans_dedup` | spans with `start_time >= window_start` (plus dominated duplicate cleanup in `[window_start - 24h, window_start)`) | the span reached the exporter table before the run |
 | `m_gen_ai_model_costs_hourly`, `m_mcp_tool_usage_hourly`, `m_gen_ai_tool_usage_hourly` | hours with `usage_hour >= window_start` | all spans of the hour reached the exporter table before the run |
 | `m_gen_ai_sessions_daily` | UTC dates with `session_start_date >= DATE(window_start)` | all spans of the date reached the exporter table before the run |
 | `m_gen_ai_agent_trajectory` | every trace with a span at or after `window_start`, over the spans at or after `window_start - 24h` | the trace has no span before `window_start - 24h` (see below) |
@@ -543,10 +543,15 @@ that are never rewritten or included in topology reconstruction (incremental
 runs only inspect a bounded 8-day lookback in `stg_spans_dedup` before
 `window_start`, covering the 24-hour context shift plus the 7-day lookback
 before `window_start - 24h` in `m_gen_ai_agent_trajectory` and the assertions,
-to suppress cross-window duplicate redeliveries, self-heal prior-dominated
+to suppress cross-window duplicate redeliveries, purge pre-existing dominated
+staged rows in `[window_start - 24h, window_start)`, self-heal prior-dominated
 duplicate mart rows on incremental runs and `--vars=run_timestamp` backfills,
 and flag any remaining duplicate mart rows; `--full-refresh` skips the lookback
-scan with an empty typed `prior_dominated_spans` table), so these are
+scan with an empty typed `prior_dominated_spans` table; pre-upgrade duplicates
+already older than `window_start - 24h` can be cleared while raw history is
+retained via a targeted `--vars=run_timestamp=...` backfill covering the later
+copy when the copies are at most 8 days apart, or by `--full-refresh` on
+unprotected tables), so these are
 corrected only by a full refresh:
 
 - a parent that arrives after its trace has left the window,
@@ -872,8 +877,15 @@ For `m_gen_ai_agent_trajectory`, its incremental `DELETE` is scoped to
 `touched_traces` still present in `stg_spans_dedup`, so fully expired traces
 absent from `stg_spans_dedup` are not deleted, while traces still in
 `stg_spans_dedup` are rewritten (dropping expired spans of straddling traces).
-If an expired trace absent from `stg_spans_dedup` already has multi-row
-duplicate spans inside a `protected: true` `m_gen_ai_agent_trajectory` table,
+Before running `--full-refresh` on a `protected: true`
+`m_gen_ai_agent_trajectory` table, check `m_gen_ai_agent_trajectory` for old
+duplicate `(trace_id, service_name, span_id)` rows
+(`GROUP BY trace_id, service_name, span_id HAVING COUNT(*) > 1`) and clean up
+any expired duplicates first, since expired duplicates there still require
+manual cleanup and otherwise abort the full refresh with `stg_run_window` left
+uncommitted at `1970-01-01 00:00:00+00`. If an expired trace absent from
+`stg_spans_dedup` already has multi-row duplicate spans inside a
+`protected: true` `m_gen_ai_agent_trajectory` table,
 `assert_no_unhandled_cycles` (and `m_gen_ai_agent_trajectory` `post_operations`)
 fails closed on `--full-refresh` because `--full-refresh` does not drop a
 `protected: true` table and expired traces absent from `stg_spans_dedup` are

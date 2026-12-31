@@ -112,6 +112,19 @@ const (
 	// dashJoin writes it.
 	dfxEpochWindow = "TIMESTAMP ( '1970-01-01 00:00:00+00' )"
 
+	// dfxStagingDeleteWhereFmt is the WHERE predicate of stg_spans_dedup's
+	// incremental DELETE (parameterized by the trajectory view's recursion reach
+	// in hours): rewrites active-window rows (>= window_start) and purges any
+	// pre-existing staged row in [window_start - reach, window_start) strictly
+	// dominated by an earlier staged row in [window_start - 8 days, window_start).
+	dfxStagingDeleteWhereFmt = "STAGED . START_TIME >= TIMESTAMP_SUB ( WINDOW_START , INTERVAL %d HOUR ) AND " +
+		"( STAGED . START_TIME >= WINDOW_START OR EXISTS ( SELECT 1 FROM SELF AS EXISTING WHERE " +
+		"EXISTING . START_TIME >= TIMESTAMP_SUB ( WINDOW_START , INTERVAL 8 DAY ) AND " +
+		"EXISTING . START_TIME < WINDOW_START AND EXISTING . START_TIME < STAGED . START_TIME AND " +
+		"EXISTING . TRACE_ID = STAGED . TRACE_ID AND " +
+		"EXISTING . SERVICE_NAME IS NOT DISTINCT FROM STAGED . SERVICE_NAME AND " +
+		"EXISTING . SPAN_ID = STAGED . SPAN_ID ) )"
+
 	// dfxStagingIncWhere is the WHERE clause of stg_spans_dedup in an incremental
 	// run, without the s. alias: spans in the current window not already
 	// dominated by an earlier staged row in the bounded 8-day lookback before
@@ -1971,7 +1984,7 @@ func dfxValidateActions(files dashFileSet) []string {
 
 // dfxCheckDelete checks the DELETE of an incremental run: what it removes is
 // what the query of the same run inserts again.
-func dfxCheckDelete(a *dfxAction, e dfxActionPlan, st *dfxStmt) []string {
+func dfxCheckDelete(a *dfxAction, e dfxActionPlan, st *dfxStmt, reach int) []string {
 	toks := st.toks // DELETE FROM SELF [AS alias] WHERE predicate
 	i, alias := 3, ""
 	if i+1 < len(toks) && toks[i].up == "AS" {
@@ -1984,7 +1997,14 @@ func dfxCheckDelete(a *dfxAction, e dfxActionPlan, st *dfxStmt) []string {
 	var p dashProblems
 	pred := toks[i+1:]
 	wantAlias, wantPred, got := "", e.prune, dashJoin(pred)
-	if e.name == dfxTraj {
+	switch e.name {
+	case dfxStaging:
+		reachHours := reach
+		if reachHours <= 0 {
+			reachHours = 24
+		}
+		wantAlias, wantPred = "staged", fmt.Sprintf(dfxStagingDeleteWhereFmt, reachHours)
+	case dfxTraj:
 		wantAlias, wantPred, got = "mart", dfxContextWhere, dfxJoinWithout(pred, "mart")
 	}
 	if alias != wantAlias {
@@ -2059,7 +2079,7 @@ func dfxCheckRun(a *dfxAction, e dfxActionPlan, run *dfxRun, incremental bool, r
 		}
 	}
 	if st := run.find("delete"); st != nil {
-		p = append(p, dfxCheckDelete(a, e, st)...)
+		p = append(p, dfxCheckDelete(a, e, st, reach)...)
 	}
 	return p
 }
@@ -4703,7 +4723,9 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"## Access and column-level security", "## Parity with the views", "## Full refresh and retention",
 		"## Dataform core versions", "at least once", "It is not exactly-once processing",
 		"bounded 8-day lookback in `stg_spans_dedup` before `window_start`",
+		"purge pre-existing dominated staged rows in `[window_start - 24h, window_start)`",
 		"self-heal prior-dominated duplicate mart rows on incremental runs and `--vars=run_timestamp` backfills",
+		"Before running `--full-refresh` on a `protected: true` `m_gen_ai_agent_trajectory` table, check `m_gen_ai_agent_trajectory` for old duplicate `(trace_id, service_name, span_id)` rows",
 		"`--full-refresh` skips the lookback scan with an empty typed `prior_dominated_spans` table",
 		"older hours counted before the `gen_ai.evaluation.name` exclusion can recompute those hours",
 		"`dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true,run_timestamp=<ISO-8601 UTC>`",
@@ -5286,6 +5308,23 @@ var dfxMutations = []dfxMutation{
 		edit: dashReplaceFirst("WHERE mart.start_time >= context_start", "WHERE mart.start_time >= window_start"), want: "the DELETE removes the rows WHERE START_TIME >= WINDOW_START AND EXISTS"},
 	{area: "refresh", name: "trajectory_delete_unaliased", file: dfxFTraj,
 		edit: dashReplaceFirst("DELETE FROM ${self()} AS mart", "DELETE FROM ${self()}"), want: `the DELETE names the mart "", want "mart"`},
+	{area: "refresh", name: "staging_delete_unaliased", file: dfxFStaging,
+		edit: dashReplaceFirst("DELETE FROM ${self()} AS staged", "DELETE FROM ${self()}"), want: `the DELETE names the mart "", want "staged"`},
+	{area: "refresh", name: "staging_delete_drops_context_self_heal", file: dfxFStaging,
+		edit: dashReplaceFirst(
+			"DELETE FROM ${self()} AS staged\n  WHERE staged.start_time >= TIMESTAMP_SUB(window_start, INTERVAL 24 HOUR)\n    AND (\n      staged.start_time >= window_start\n      OR EXISTS (\n        SELECT 1\n        FROM ${self()} AS existing\n        WHERE existing.start_time >= TIMESTAMP_SUB(window_start, INTERVAL 8 DAY)\n          AND existing.start_time < window_start\n          AND existing.start_time < staged.start_time\n          AND existing.trace_id = staged.trace_id\n          AND existing.service_name IS NOT DISTINCT FROM staged.service_name\n          AND existing.span_id = staged.span_id\n      )\n    )",
+			"DELETE FROM ${self()} AS staged WHERE staged.start_time >= window_start",
+		), want: "stg_spans_dedup: the DELETE removes the rows WHERE STAGED . START_TIME >= WINDOW_START"},
+	{area: "refresh", name: "staging_delete_drops_24h_outer_lower_bound", file: dfxFStaging,
+		edit: dashReplaceFirst("WHERE staged.start_time >= TIMESTAMP_SUB(window_start, INTERVAL 24 HOUR)\n    AND (\n", "WHERE (\n"), want: "stg_spans_dedup: the DELETE removes the rows WHERE"},
+	{area: "refresh", name: "staging_delete_drops_8_day_lower_bound", file: dfxFStaging,
+		edit: dashReplaceFirst("WHERE existing.start_time >= TIMESTAMP_SUB(window_start, INTERVAL 8 DAY)\n          AND existing.start_time < window_start", "WHERE existing.start_time < window_start"), want: "stg_spans_dedup: the DELETE removes the rows WHERE"},
+	{area: "refresh", name: "staging_delete_prior_window_7_day_asymmetry", file: dfxFStaging,
+		edit: dashReplaceFirst("WHERE existing.start_time >= TIMESTAMP_SUB(window_start, INTERVAL 8 DAY)", "WHERE existing.start_time >= TIMESTAMP_SUB(window_start, INTERVAL 7 DAY)"), want: "stg_spans_dedup: the DELETE removes the rows WHERE"},
+	{area: "refresh", name: "staging_delete_unqualified_outer_start_time", file: dfxFStaging,
+		edit: dashReplaceFirst("AND existing.start_time < staged.start_time", "AND existing.start_time < start_time"), want: "stg_spans_dedup: the DELETE removes the rows WHERE"},
+	{area: "refresh", name: "staging_delete_less_or_equal_wipes_both", file: dfxFStaging,
+		edit: dashReplaceFirst("AND existing.start_time < staged.start_time", "AND existing.start_time <= staged.start_time"), want: "stg_spans_dedup: the DELETE removes the rows WHERE"},
 	{area: "refresh", name: "unsupported_expression", file: dfxFCosts,
 		edit: dashReplaceFirst("DELETE FROM ${self()} WHERE", "DELETE FROM ${self() + \"x\"} WHERE"), want: `m_gen_ai_model_costs_hourly: an incremental run: pre_operations: the expression ${self() + "x"} is not one the package uses`},
 	{area: "refresh", name: "run_window_uses_safe_cast", file: dfxFRunWindow,
@@ -5414,7 +5453,7 @@ var dfxMutations = []dfxMutation{
 	{area: "marts", name: "staging_drops_prior_window_lower_bound", file: dfxFStaging,
 		edit: dashReplaceFirst("    WHERE existing.start_time >= TIMESTAMP_SUB(window_start, INTERVAL 8 DAY)\n      AND existing.start_time < window_start", "    WHERE existing.start_time < window_start"), want: "stg_spans_dedup: WHERE is"},
 	{area: "marts", name: "staging_prior_window_7_day_asymmetry", file: dfxFStaging,
-		edit: dashReplaceFirst("TIMESTAMP_SUB(window_start, INTERVAL 8 DAY)", "TIMESTAMP_SUB(window_start, INTERVAL 7 DAY)"), want: "stg_spans_dedup: WHERE is"},
+		edit: dashReplaceFirst("    WHERE existing.start_time >= TIMESTAMP_SUB(window_start, INTERVAL 8 DAY)\n      AND existing.start_time < window_start", "    WHERE existing.start_time >= TIMESTAMP_SUB(window_start, INTERVAL 7 DAY)\n      AND existing.start_time < window_start"), want: "stg_spans_dedup: WHERE is"},
 	{area: "marts", name: "staging_reads_another_view", file: dfxFStaging,
 		edit: dashReplaceFirst("${ref(\"v_gen_ai_spans\")}", "${ref(\"v_gen_ai_model_costs\")}"), want: `FROM is "ref.v_gen_ai_model_costs AS S", want "ref.v_gen_ai_spans AS S"`},
 	{area: "marts", name: "staging_loses_a_column", file: dfxFStaging,
@@ -5841,6 +5880,10 @@ var dfxMutations = []dfxMutation{
 		edit: dfxReplaceProse("older hours counted before the `gen_ai.evaluation.name` exclusion can recompute those hours", "older hours are rewritten automatically on the next incremental run"), want: "lacks \"older hours counted before the `gen_ai.evaluation.name` exclusion can recompute those hours\""},
 	{area: "docs", name: "readme_log_rollup_eval_backfill_cmd_omitted", file: dfxDoc,
 		edit: dfxReplaceProse("`dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true,run_timestamp=<ISO-8601 UTC>`", "`dataform run --tags otel_log_marts --vars=run_timestamp=<ISO-8601 UTC>`"), want: "lacks \"`dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true,run_timestamp=<ISO-8601 UTC>`\""},
+	{area: "docs", name: "readme_staging_context_purge_note_removed", file: dfxDoc,
+		edit: dfxReplaceProse("purge pre-existing dominated staged rows in `[window_start - 24h, window_start)`", "leave pre-existing staged rows in `[window_start - 24h, window_start)`"), want: "lacks \"purge pre-existing dominated staged rows in `[window_start - 24h, window_start)`\""},
+	{area: "docs", name: "readme_protected_full_refresh_precheck_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("Before running `--full-refresh` on a `protected: true` `m_gen_ai_agent_trajectory` table, check `m_gen_ai_agent_trajectory` for old duplicate `(trace_id, service_name, span_id)` rows", "Run `--full-refresh` directly on a `protected: true` `m_gen_ai_agent_trajectory` table"), want: "lacks \"Before running `--full-refresh` on a `protected: true` `m_gen_ai_agent_trajectory` table, check `m_gen_ai_agent_trajectory` for old duplicate `(trace_id, service_name, span_id)` rows\""},
 	{area: "docs", name: "readme_expired_protected_dup_recovery_omitted", file: dfxDoc,
 		edit: dfxReplaceProse("To clear those expired duplicates manually before retrying `dataform run --tags otel_marts`", "Re-run `dataform run --tags otel_marts --full-refresh` to clear expired duplicates automatically"), want: "lacks \"To clear those expired duplicates manually before retrying `dataform run --tags otel_marts`\""},
 	{area: "docs", name: "readme_troubleshooting_expired_dup_omitted", file: dfxDoc,

@@ -17,10 +17,18 @@
  * reader of this dataset.
  *
  * Refresh: an incremental run deletes the rows whose start_time is at or after
- * window_start (the hour-aligned start of the last 3 hours) and inserts the
- * recomputed ones in one transaction, so a rerun is idempotent and a failed run
- * leaves the table unchanged. A first or full-refresh run uses the Unix epoch as
- * window_start and therefore rebuilds the table from the whole view.
+ * window_start (the hour-aligned start of the last 3 hours), together with any
+ * pre-existing staged row in the 24-hour context window
+ * ([window_start - 24 hours, window_start)) strictly dominated
+ * (existing.start_time < staged.start_time) by an earlier staged row in
+ * [window_start - 8 days, window_start), and inserts the recomputed active
+ * window rows in one transaction. A rerun is idempotent, pre-upgrade or
+ * cross-window duplicates up to 8 days apart cannot linger in the 24-hour
+ * context buffer to be reinserted into m_gen_ai_agent_trajectory once the
+ * earlier copy leaves the lookback, non-dominated context rows older than raw
+ * retention are preserved, and a failed run leaves the table unchanged. A first
+ * or full-refresh run uses the Unix epoch as window_start and therefore
+ * rebuilds the table from the whole view.
  *
  * The time predicate sits in the same SELECT as the ROW_NUMBER window and
  * before it, so the time filter reaches the partitioned base table (including a
@@ -50,7 +58,21 @@ pre_operations {
   ---
   ${when(incremental(), `BEGIN TRANSACTION`)}
   ---
-  ${when(incremental(), `DELETE FROM ${self()} WHERE start_time >= window_start`)}
+  ${when(incremental(), `DELETE FROM ${self()} AS staged
+  WHERE staged.start_time >= TIMESTAMP_SUB(window_start, INTERVAL 24 HOUR)
+    AND (
+      staged.start_time >= window_start
+      OR EXISTS (
+        SELECT 1
+        FROM ${self()} AS existing
+        WHERE existing.start_time >= TIMESTAMP_SUB(window_start, INTERVAL 8 DAY)
+          AND existing.start_time < window_start
+          AND existing.start_time < staged.start_time
+          AND existing.trace_id = staged.trace_id
+          AND existing.service_name IS NOT DISTINCT FROM staged.service_name
+          AND existing.span_id = staged.span_id
+      )
+    )`)}
 }
 
 SELECT
