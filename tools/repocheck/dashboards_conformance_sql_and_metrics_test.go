@@ -262,7 +262,7 @@ func TestDashSQLParser(t *testing.T) {
 			{"SELECT CAST(a AS STRUCT<x STRING, y INT64>) AS s FROM t", []string{"a"}, ""},
 			{"SELECT a FROM t WHERE a IS DISTINCT FROM @p", []string{"a"}, ""},
 			{"SELECT a FROM t WHERE SAFE_CAST(a AS geography) IS NOT NULL AND DATE(geography) IS NOT NULL", []string{"a"}, "WHERE: unknown identifier geography"},
-			{"SELECT a FROM t WHERE (SELECT a `as` b FROM u) IS NOT NULL AND b IS NOT NULL", []string{"a", "u"}, "WHERE: unknown identifier b"},
+			{"SELECT a FROM t WHERE (SELECT a FROM u JOIN `as` b ON TRUE) IS NOT NULL AND b IS NOT NULL", []string{"a", "u"}, "WHERE: unknown identifier b"},
 			{"SELECT DATE(quarter) AS d FROM t", []string{"a"}, "unknown identifier quarter"},
 			{"SELECT DATE(geography) AS d FROM t", []string{"a"}, "unknown identifier geography"},
 			{"SELECT DATE(dayofweek) AS d FROM t", []string{"a"}, "unknown identifier dayofweek"},

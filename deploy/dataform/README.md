@@ -205,7 +205,9 @@ failed full refresh) via `LEAST(candidate_window_start, prev_window_start)` so
 every staging table, mart, and assertion automatically re-covers the failed
 window across retries. In addition, `m_gen_ai_agent_trajectory` includes any trace in the 24-hour
 `context_start` window that has a staged span in `stg_spans_dedup` not yet
-present in the trajectory mart, and both assertions validate staged and emitted
+present in the trajectory mart (or an emitted mart row dominated by an earlier
+staged span in the 7-day lookback, so incremental runs and backdated
+`--vars=run_timestamp` backfills self-heal), and both assertions validate staged and emitted
 spans across the full 24-hour `context_start` window. A first run or a full
 refresh uses the Unix epoch as `window_start` and rebuilds everything.
 
@@ -288,6 +290,18 @@ optional and separate from the trace marts:
   Logging `LogSeverity` pair that `otel_logs_as_alllogs` reports (the same
   expression, resolved once per record), and `error_count` counts the records
   whose resolved severity is `ERROR`, `CRITICAL`, `ALERT` or `EMERGENCY`.
+- **Recomputing older hours after filter updates.** Existing deployments whose
+  rollup table still includes older hours counted before the
+  `gen_ai.evaluation.name` exclusion can recompute those hours while raw
+  `otel_logs` still retains them via targeted
+  `dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true,run_timestamp=<ISO-8601 UTC>`
+  backfills (setting `run_timestamp` to the target start hour plus the 3-hour
+  lookback, consistent with [When to run](#when-to-run)) or a one-time
+  `--full-refresh` with `--tags otel_log_marts` and
+  `--vars=enable_log_volume_rollup=true` (see
+  [Full refresh and retention](#full-refresh-and-retention): `--full-refresh`
+  deletes all hours from `1970-01-01` and only re-inserts hours still present
+  in raw `otel_logs`, even with `protected: true`).
 
 ### Metric exemplars
 
@@ -525,8 +539,15 @@ connects a span to a parent up to 24 hours before it and to children up to 24
 hours after it, and numbers `step_index` over the whole trace. A trace is exact
 when the first event of the trace is at or after `window_start - 24h`, that is,
 when every one of its spans starts in the range the run reads. Spans older than
-that are neither read nor rewritten, so these are corrected only by a full
-refresh:
+that are never rewritten or included in topology reconstruction (incremental
+runs only inspect a bounded 8-day lookback in `stg_spans_dedup` before
+`window_start`, covering the 24-hour context shift plus the 7-day lookback
+before `window_start - 24h` in `m_gen_ai_agent_trajectory` and the assertions,
+to suppress cross-window duplicate redeliveries, self-heal prior-dominated
+duplicate mart rows on incremental runs and `--vars=run_timestamp` backfills,
+and flag any remaining duplicate mart rows; `--full-refresh` skips the lookback
+scan with an empty typed `prior_dominated_spans` table), so these are
+corrected only by a full refresh:
 
 - a parent that arrives after its trace has left the window,
 - a child that starts more than 24 hours after its parent,
@@ -720,13 +741,15 @@ when the mart is current for the range.
 
 Both assertions are views in `defaultAssertionDataset`. They return the rows
 that break an invariant, and a run fails when either returns a row. They read
-the staging table and the trajectory mart over the rolling window, so they
-check the run that just finished.
+the staging table and the trajectory mart over the rolling 24-hour context
+window anchored at `stg_run_window.window_start` (plus a bounded 7-day lookback
+in `stg_spans_dedup` before `window_start - 24h` for cross-window duplicate
+dominance), so they check the run that just finished.
 
 | Assertion | A row is returned when |
 |:---|:---|
 | `assert_no_orphan_tokens` | a span of the trajectory mart breaks a token invariant. The `violation` column names the rule: `projected_token_differs_from_raw` (a token count is neither `NULL` nor the staged count), `rollup_token_changed` (a span that is not a token leaf has an uncovered count or lost/changed a count, or a partial leaf nulled an uncovered count), `token_leaf_without_tokens` (a token leaf with no count left), `token_double_counted_with_child` (a token leaf whose counts are all covered by emitted descendants up to 32 hops, or a partial leaf that keeps a count an emitted descendant already covers) or `span_missing_from_trajectory` (a staged span that reports tokens is not in the mart) |
-| `assert_no_unhandled_cycles` | a staged span appears in the trajectory mart zero times (`span_missing_from_trajectory`: it is in a parent cycle or deeper than 16 levels, which the trajectory does not emit) or more than once (`span_in_trajectory_more_than_once`) |
+| `assert_no_unhandled_cycles` | a staged span appears in the trajectory mart zero times (`span_missing_from_trajectory`: it is in a parent cycle or deeper than 16 levels, which the trajectory does not emit) or more than once (`span_in_trajectory_more_than_once`, including an emitted mart row in the context window that is dominated by an earlier staged row in the bounded 7-day lookback or a multi-row duplicate absent from the current staged context window) |
 
 They check the invariants that make a sum of `gen_ai_usage_*_tokens` over the
 rows with `is_token_leaf` count each token once, and that no span is silently
@@ -737,6 +760,15 @@ Query an assertion view to see the offending rows:
 ```sql
 SELECT * FROM `my-project.otel_marts_assertions.assert_no_orphan_tokens`;
 ```
+
+`m_gen_ai_agent_trajectory` uses script variables (`DECLARE window_start`,
+`DECLARE context_start`) for static partition pruning, whereas Dataform compiles
+standalone `type: "assertion"` actions to BigQuery views/queries (which cannot
+declare script variables with `DECLARE`), so both standalone assertions derive
+their bounds from a scalar subquery over `stg_run_window` (evaluated dynamically
+rather than statically pruned at plan time). On long-retention datasets, verify
+bytes scanned by the standalone assertion views via BigQuery dry-run or
+`INFORMATION_SCHEMA.JOBS`.
 
 ## Datasets that require a partition filter
 
@@ -840,6 +872,17 @@ For `m_gen_ai_agent_trajectory`, its incremental `DELETE` is scoped to
 `touched_traces` still present in `stg_spans_dedup`, so fully expired traces
 absent from `stg_spans_dedup` are not deleted, while traces still in
 `stg_spans_dedup` are rewritten (dropping expired spans of straddling traces).
+If an expired trace absent from `stg_spans_dedup` already has multi-row
+duplicate spans inside a `protected: true` `m_gen_ai_agent_trajectory` table,
+`assert_no_unhandled_cycles` (and `m_gen_ai_agent_trajectory` `post_operations`)
+fails closed on `--full-refresh` because `--full-refresh` does not drop a
+`protected: true` table and expired traces absent from `stg_spans_dedup` are
+not auto-rebuilt. To clear those expired duplicates manually before retrying
+`dataform run --tags otel_marts`, query `assert_no_unhandled_cycles` (or
+`GROUP BY trace_id, service_name, span_id HAVING COUNT(*) > 1` on
+`m_gen_ai_agent_trajectory`) to locate the affected `trace_id` values and
+`DATE(start_time)` partitions, then run a partition-scoped deduplication
+(`CREATE TEMP TABLE` with `QUALIFY ROW_NUMBER() OVER (PARTITION BY trace_id, service_name, span_id ORDER BY start_time ASC, end_time DESC, span_name ASC, duration_nano DESC) = 1`, followed by a transactional `DELETE` + `INSERT` scoped to the affected `DATE(start_time)` partitions and `trace_id` values).
 For the opt-in log rollup (disabled by default), running
 `dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true --full-refresh`
 likewise rebuilds the unprotected `stg_logs_run_window` with
@@ -934,7 +977,7 @@ partitioning):
 | `Not found: Dataset ... was not found in location ...` | `defaultLocation` differs from the location of the exporter dataset |
 | `Access Denied: ... bigquery.tables.getData` | The Dataform identity lacks `roles/bigquery.dataViewer` on the exporter dataset |
 | `Transaction is aborted due to concurrent update` | Two runs overlapped. One of them is rolled back; rerun it after the other finishes |
-| An assertion fails | Query the assertion view for the offending rows; a full refresh clears rows left behind by a completeness bound |
+| An assertion fails | Query the assertion view for the offending rows; a full refresh clears rows left behind by a completeness bound on unprotected tables, while expired multi-row duplicates in a `protected: true` `m_gen_ai_agent_trajectory` table require manual partition-scoped deduplication (see [Full refresh and retention](#full-refresh-and-retention)) |
 | A mart lags its view | The row is inside the ingestion delay, or its span arrived after its window left the lookback; see [Refresh model and freshness](#refresh-model-and-freshness) |
 
 ## Dataform core versions

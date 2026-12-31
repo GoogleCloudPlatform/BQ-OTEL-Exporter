@@ -208,6 +208,18 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 		}
 	}
 
+	stagingAction := pkg.byName[dfxStaging]
+	stagingRun, err := dfxRender(stagingAction, true)
+	if err != nil {
+		t.Fatalf("render %s: %v", dfxStaging, err)
+	}
+	stagingQuery, err := dashParseSQL(stagingRun.body)
+	if err != nil || len(stagingQuery.branches) != 1 {
+		t.Fatalf("parse %s body: %v", dfxStaging, err)
+	}
+	stagingWhere := stagingQuery.branches[0].clauses["WHERE"]
+	stagingQualify := stagingQuery.branches[0].clauses["QUALIFY"]
+
 	orphansAction := pkg.byName["assert_no_orphan_tokens"]
 	orphansRun, err := dfxRender(orphansAction, true)
 	if err != nil {
@@ -223,6 +235,53 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("render %s: %v", dfxTraj, err)
 	}
+	trajFullRun, err := dfxRender(trajAction, false)
+	if err != nil {
+		t.Fatalf("render %s (full): %v", dfxTraj, err)
+	}
+	priorDomQ, err := dfxStmtQuery(trajRun.find("temp table prior_dominated_spans"), 5)
+	if err != nil || len(priorDomQ.branches) != 1 {
+		t.Fatalf("parse prior_dominated_spans query: %v", err)
+	}
+	priorDomFullQ, err := dfxStmtQuery(trajFullRun.find("temp table prior_dominated_spans"), 5)
+	if err != nil || len(priorDomFullQ.branches) != 1 {
+		t.Fatalf("parse prior_dominated_spans (full) query: %v", err)
+	}
+	touchedQ, err := dfxStmtQuery(trajRun.find("temp table touched_traces"), 5)
+	if err != nil || len(touchedQ.branches) != 3 {
+		t.Fatalf("parse touched_traces query: %v (branches=%d)", err, func() int {
+			if touchedQ == nil {
+				return 0
+			}
+			return len(touchedQ.branches)
+		}())
+	}
+	if !slices.Equal(touchedQ.setOps, []string{"UNION DISTINCT", "UNION DISTINCT"}) {
+		t.Fatalf("touched_traces setOps = %v, want [UNION DISTINCT UNION DISTINCT]", touchedQ.setOps)
+	}
+	touchedFullQ, err := dfxStmtQuery(trajFullRun.find("temp table touched_traces"), 5)
+	if err != nil || len(touchedFullQ.branches) != 1 {
+		t.Fatalf("parse touched_traces (full) query: %v", err)
+	}
+	rowsQ, err := dfxStmtQuery(trajRun.find("temp table trajectory_rows"), 5)
+	if err != nil {
+		t.Fatalf("parse trajectory_rows query: %v", err)
+	}
+	spansCTE := dfxCTE(rowsQ, "spans")
+	if spansCTE == nil || len(spansCTE.branches) != 1 {
+		t.Fatalf("missing spans CTE in trajectory_rows")
+	}
+	spansWhere := spansCTE.branches[0].clauses["WHERE"]
+	spansQualify := spansCTE.branches[0].clauses["QUALIFY"]
+	rowsFullQ, err := dfxStmtQuery(trajFullRun.find("temp table trajectory_rows"), 5)
+	if err != nil {
+		t.Fatalf("parse trajectory_rows (full) query: %v", err)
+	}
+	spansFullCTE := dfxCTE(rowsFullQ, "spans")
+	if spansFullCTE == nil || len(spansFullCTE.branches) != 1 {
+		t.Fatalf("missing spans CTE in trajectory_rows (full)")
+	}
+	spansFullWhere := spansFullCTE.branches[0].clauses["WHERE"]
 	postCyclesSQL, err := dfxAssertNotExistsSQL(trajRun.find("assert no_unhandled_cycles"))
 	if err != nil {
 		t.Fatalf("extract post_operations assert no_unhandled_cycles: %v", err)
@@ -235,11 +294,52 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 		t.Fatalf("post_operations assert no_orphan_tokens: %v", err)
 	}
 
+	// stageSpansStep evaluates stg_spans_dedup.sqlx's incremental DELETE +
+	// INSERT SELECT ... WHERE ... QUALIFY ... AST against existing staged rows
+	// and incoming raw v_gen_ai_spans rows.
+	stageSpansStep := func(tb testing.TB, win time.Time, existingStaged, rawSpans []dfxSpanRow) []dfxSpanRow {
+		tb.Helper()
+		kept := make([]dfxSpanRow, 0, len(existingStaged))
+		for _, r := range existingStaged {
+			if r.startTime.Before(win) {
+				kept = append(kept, r)
+			}
+		}
+		var candidates []dfxSpanRow
+		for _, r := range rawSpans {
+			env := map[string]any{
+				"window_start":       win,
+				"__staged_rows__":    kept,
+				"__self_is_staged__": true,
+				"start_time":         r.startTime,
+				"s.start_time":       r.startTime,
+				"trace_id":           r.traceID,
+				"s.trace_id":         r.traceID,
+				"service_name":       r.serviceName,
+				"s.service_name":     r.serviceName,
+				"span_id":            r.spanID,
+				"s.span_id":          r.spanID,
+			}
+			ok, err := dfxEvalBoolToks(stagingWhere, env)
+			if err != nil {
+				tb.Fatalf("evaluating stg_spans_dedup WHERE: %v", err)
+			}
+			if ok {
+				candidates = append(candidates, r)
+			}
+		}
+		deduped, err := dfxApplyStagedQualify(candidates, stagingQualify)
+		if err != nil {
+			tb.Fatalf("evaluating stg_spans_dedup QUALIFY: %v", err)
+		}
+		return append(kept, deduped...)
+	}
+
 	// evalTrajectoryPostOps executes a slice of m_gen_ai_agent_trajectory
 	// post_operations statements in order, validating top-level statement
 	// wrappers and GoogleSQL WITH RECURSIVE placement rules and aborting before
 	// UPDATE stg_run_window SET is_committed = TRUE whenever any ASSERT fails.
-	evalTrajectoryPostOps := func(stmts []dfxStmt, next []dfxSpanRow, win time.Time) (committed bool, cycViol, orphViol map[string][]string, err error) {
+	evalTrajectoryPostOps := func(stmts []dfxStmt, next, priorDominated []dfxSpanRow, win time.Time) (committed bool, cycViol, orphViol map[string][]string, err error) {
 		var tempTableViolations map[string][]string
 		hasTempTable := false
 		assertCyclesRan := false
@@ -258,7 +358,7 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 				if err != nil {
 					return false, nil, nil, fmt.Errorf("assert no_unhandled_cycles wrapper: %w", err)
 				}
-				cycViol, err = dfxEvalUnhandledCyclesAssertion(sqlText, next, win)
+				cycViol, err = dfxEvalUnhandledCyclesAssertionWithPrior(sqlText, next, priorDominated, win)
 				if err != nil {
 					return false, nil, nil, fmt.Errorf("evaluating assert no_unhandled_cycles: %w", err)
 				}
@@ -271,7 +371,7 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 				if err != nil {
 					return false, nil, nil, fmt.Errorf("temp table orphan_token_violations wrapper: %w", err)
 				}
-				tempTableViolations, err = dfxEvalOrphanTokensAssertion(sqlText, next, win)
+				tempTableViolations, err = dfxEvalOrphanTokensAssertionWithPrior(sqlText, next, priorDominated, win)
 				if err != nil {
 					return false, nil, nil, fmt.Errorf("evaluating temp table orphan_token_violations: %w", err)
 				}
@@ -316,24 +416,32 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 		windowStart      time.Time
 		stagedCount      int
 		materializedCnt  int
+		totalInMart      int
+		touchedTraceCnt  int
 		violatingSpanCnt int
 		committed        bool
 		cycleViolations  map[string][]string
 		orphanViolations map[string][]string
 	}
-	runDAGStep := func(now time.Time, incremental bool, prevWin *time.Time, prevCommitted bool, rows []dfxSpanRow, failMartBeforePost bool) ([]dfxSpanRow, dagStepResult) {
+	runDAGStepWith := func(tb testing.TB, now time.Time, incremental bool, prevWin *time.Time, prevCommitted bool, rows []dfxSpanRow, failMartBeforePost bool, activeSpansQualify []dashTok, checkGlobalUniqueness bool, overrideTouchedQ *dashQuery) ([]dfxSpanRow, dagStepResult) {
+		tb.Helper()
 		_, win, committed, err := evalRunWindow(nil, now, incremental, prevWin, prevCommitted)
 		if err != nil {
-			t.Fatalf("evalRunWindow at %v: %v", now, err)
+			tb.Fatalf("evalRunWindow at %v: %v", now, err)
 		}
 		next := slices.Clone(rows)
 		contextStart := win.Add(-24 * time.Hour)
 
 		if failMartBeforePost {
-			stagedCnt, matCnt := 0, 0
+			stagedCnt, matCnt, totalMat := 0, 0, 0
 			for _, r := range next {
+				if r.inMart {
+					totalMat++
+				}
 				if !r.startTime.Before(contextStart) {
-					stagedCnt++
+					if !r.notInStaged {
+						stagedCnt++
+					}
 					if r.inMart {
 						matCnt++
 					}
@@ -343,30 +451,197 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 				windowStart:     win,
 				stagedCount:     stagedCnt,
 				materializedCnt: matCnt,
+				totalInMart:     totalMat,
 				committed:       committed,
 			}
 		}
 
-		// Determine touched traces: s.start_time >= window_start OR (s.start_time >= context_start AND NOT inMart)
-		touched := map[string]bool{}
+		// Collect current mart rows for EXISTS / NOT EXISTS subqueries on SELF.
+		var martSnapshot []dfxSpanRow
 		for _, r := range next {
-			if !r.startTime.Before(win) || (!r.startTime.Before(contextStart) && !r.inMart) {
-				touched[r.traceID+"|"+r.serviceName] = true
+			if r.inMart {
+				martSnapshot = append(martSnapshot, r)
 			}
 		}
 
-		// Build lookup of staged spans in context window for touched traces.
+		// Evaluate pre_operations TEMP TABLE prior_dominated_spans directly from its AST.
+		activePriorDomQ := priorDomQ
+		if !incremental {
+			activePriorDomQ = priorDomFullQ
+		}
+		priorDominatedRows, err := dfxEvalPriorDominatedQuery(activePriorDomQ, next, win)
+		if err != nil {
+			tb.Fatalf("evaluating prior_dominated_spans: %v", err)
+		}
+
+		// Evaluate touched_traces directly from m_gen_ai_agent_trajectory.sqlx AST
+		// (all UNION DISTINCT branches on incremental, including GROUP BY + HAVING
+		// branches, or single branch on full refresh).
+		activeTouchedQ := touchedQ
+		if !incremental {
+			activeTouchedQ = touchedFullQ
+		}
+		if overrideTouchedQ != nil {
+			activeTouchedQ = overrideTouchedQ
+		}
+		touched := map[string]bool{}
+		var touchedRows []dfxSpanRow
+		for bi, br := range activeTouchedQ.branches {
+			fromToks := br.clauses["FROM"]
+			if len(fromToks) < 3 || fromToks[len(fromToks)-2].up != "AS" {
+				tb.Fatalf("touched_traces branch %d FROM %q must end with AS <alias>", bi+1, dashJoin(fromToks))
+			}
+			alias := strings.ToLower(fromToks[len(fromToks)-1].text)
+			tableRef := strings.ToLower(strings.ReplaceAll(dashJoin(fromToks[:len(fromToks)-2]), " ", ""))
+			var sourceRows []dfxSpanRow
+			switch tableRef {
+			case "ref." + dfxStaging:
+				for _, r := range next {
+					if !r.notInStaged {
+						sourceRows = append(sourceRows, r)
+					}
+				}
+			case "self":
+				sourceRows = martSnapshot
+			default:
+				tb.Fatalf("touched_traces branch %d unsupported FROM %q", bi+1, tableRef)
+			}
+			branchWhere := br.clauses["WHERE"]
+			groupByToks := br.clauses["GROUP BY"]
+			havingToks := br.clauses["HAVING"]
+			var matchedRows []dfxSpanRow
+			for _, r := range sourceRows {
+				env := map[string]any{
+					"window_start":             win,
+					"context_start":            contextStart,
+					"__mart_rows__":            martSnapshot,
+					"__staged_rows__":          next,
+					"__prior_dominated_rows__": priorDominatedRows,
+					"start_time":               r.startTime,
+					alias + ".start_time":      r.startTime,
+					"trace_id":                 r.traceID,
+					alias + ".trace_id":        r.traceID,
+					"service_name":             r.serviceName,
+					alias + ".service_name":    r.serviceName,
+					"span_id":                  r.spanID,
+					alias + ".span_id":         r.spanID,
+				}
+				isTouched, err := dfxEvalBoolToks(branchWhere, env)
+				if err != nil {
+					tb.Fatalf("evaluating touched_traces branch %d WHERE: %v", bi+1, err)
+				}
+				if isTouched {
+					matchedRows = append(matchedRows, r)
+				}
+			}
+			if len(groupByToks) == 0 {
+				if len(havingToks) != 0 {
+					tb.Fatalf("touched_traces branch %d has HAVING without GROUP BY", bi+1)
+				}
+				for _, r := range matchedRows {
+					tk := r.traceID + "|" + r.serviceName
+					if !touched[tk] {
+						touched[tk] = true
+						touchedRows = append(touchedRows, dfxSpanRow{traceID: r.traceID, serviceName: r.serviceName})
+					}
+				}
+				continue
+			}
+			wantGB := "TRACE_ID , SERVICE_NAME , SPAN_ID"
+			if gotGB := dfxJoinWithout(groupByToks, alias); gotGB != wantGB {
+				tb.Fatalf("touched_traces branch %d GROUP BY = %q, want %q", bi+1, gotGB, wantGB)
+			}
+			type grpKey struct{ traceID, serviceName, spanID string }
+			grpCounts := map[grpKey]int64{}
+			var grpOrder []grpKey
+			for _, r := range matchedRows {
+				gk := grpKey{r.traceID, r.serviceName, r.spanID}
+				if grpCounts[gk] == 0 {
+					grpOrder = append(grpOrder, gk)
+				}
+				grpCounts[gk]++
+			}
+			for _, gk := range grpOrder {
+				keep := true
+				if len(havingToks) > 0 {
+					var err error
+					keep, err = dfxEvalBoolToks(havingToks, map[string]any{
+						"__group_count__": grpCounts[gk],
+					})
+					if err != nil {
+						tb.Fatalf("evaluating touched_traces branch %d HAVING: %v", bi+1, err)
+					}
+				}
+				if keep {
+					tk := gk.traceID + "|" + gk.serviceName
+					if !touched[tk] {
+						touched[tk] = true
+						touchedRows = append(touchedRows, dfxSpanRow{traceID: gk.traceID, serviceName: gk.serviceName})
+					}
+				}
+			}
+		}
+
+		// Evaluate the spans CTE WHERE + QUALIFY directly from m_gen_ai_agent_trajectory.sqlx AST.
+		activeSpansWhere := spansWhere
+		if !incremental {
+			activeSpansWhere = spansFullWhere
+		}
+		var spansCandidates []dfxSpanRow
+		var candidateNextIdx []int
+		for i, r := range next {
+			if r.notInStaged {
+				continue
+			}
+			env := map[string]any{
+				"window_start":             win,
+				"context_start":            contextStart,
+				"__mart_rows__":            martSnapshot,
+				"__staged_rows__":          next,
+				"__prior_dominated_rows__": priorDominatedRows,
+				"__touched_rows__":         touchedRows,
+				"start_time":               r.startTime,
+				"s.start_time":             r.startTime,
+				"trace_id":                 r.traceID,
+				"s.trace_id":               r.traceID,
+				"service_name":             r.serviceName,
+				"s.service_name":           r.serviceName,
+				"span_id":                  r.spanID,
+				"s.span_id":                r.spanID,
+			}
+			keep, err := dfxEvalBoolToks(activeSpansWhere, env)
+			if err != nil {
+				tb.Fatalf("evaluating spans CTE WHERE: %v", err)
+			}
+			if keep {
+				spansCandidates = append(spansCandidates, r)
+				candidateNextIdx = append(candidateNextIdx, i)
+			}
+		}
+		// Keep winning indices directly from QUALIFY so removing spansQualify
+		// does not mask duplicates behind a single-winner-per-key map.
+		winningRelIdxs, err := dfxApplyStagedQualifyIndices(spansCandidates, activeSpansQualify)
+		if err != nil {
+			tb.Fatalf("evaluating spans CTE QUALIFY: %v", err)
+		}
+		winningNextIdx := map[int]bool{}
 		inContextByKey := map[string]dfxSpanRow{}
-		for _, r := range next {
-			if !r.startTime.Before(contextStart) && touched[r.traceID+"|"+r.serviceName] {
-				inContextByKey[r.traceID+"|"+r.serviceName+"|"+r.spanID] = r
+		for _, relIdx := range winningRelIdxs {
+			nextIdx := candidateNextIdx[relIdx]
+			winningNextIdx[nextIdx] = true
+			r := spansCandidates[relIdx]
+			key := r.traceID + "|" + r.serviceName + "|" + r.spanID
+			if _, exists := inContextByKey[key]; !exists {
+				inContextByKey[key] = r
 			}
 		}
 
 		// A span in a touched trace is materialized by the recursive trajectory
-		// query iff its parent chain reaches a root or orphan root within < 16
-		// hops without repeating a span_id (so self-cycles and mutual cycles are
-		// never emitted).
+		// query iff it survives spans CTE WHERE + QUALIFY and its parent chain
+		// reaches a root or orphan root within < 16 hops without repeating a
+		// span_id (so self-cycles and mutual cycles are never emitted). Losing
+		// or prior-dominated duplicates remain in next (stg_spans_dedup) with
+		// inMart = false.
 		reachesRoot := func(r dfxSpanRow) bool {
 			visited := map[string]bool{r.spanID: true}
 			cur := r
@@ -387,48 +662,62 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 			return false
 		}
 
+		// Mirror DELETE (mart.start_time >= context_start AND trace in touched_traces)
+		// followed by INSERT (surviving non-cycle rows from spans CTE).
 		for i := range next {
 			s := &next[i]
 			if !s.startTime.Before(contextStart) && touched[s.traceID+"|"+s.serviceName] {
-				if reachesRoot(*s) {
+				if winningNextIdx[i] && reachesRoot(*s) {
 					s.inMart = true
-					s.isTokenLeaf = s.rawInput != nil || s.rawOutput != nil || s.rawReasoning != nil
+					s.isTokenLeaf = s.rawInput != nil || s.rawOutput != nil || s.rawReasoning != nil || s.rawCacheRead != nil || s.rawCacheCreation != nil
 					s.inputTokens = s.rawInput
 					s.outputTokens = s.rawOutput
 					s.reasoningTokens = s.rawReasoning
+					s.cacheReadTokens = s.rawCacheRead
+					s.cacheCreationTokens = s.rawCacheCreation
 				} else {
 					s.inMart = false
+					s.isTokenLeaf = false
+					s.inputTokens = nil
+					s.outputTokens = nil
+					s.reasoningTokens = nil
+					s.cacheReadTokens = nil
+					s.cacheCreationTokens = nil
 				}
 			}
 		}
 
-		postCommitted, _, _, err := evalTrajectoryPostOps(trajRun.post, next, win)
+		activeTrajPost := trajRun.post
+		if !incremental {
+			activeTrajPost = trajFullRun.post
+		}
+		postCommitted, _, _, err := evalTrajectoryPostOps(activeTrajPost, next, priorDominatedRows, win)
 		if err != nil {
-			t.Fatalf("evalTrajectoryPostOps: %v", err)
+			tb.Fatalf("evalTrajectoryPostOps: %v", err)
 		}
 
-		cycViol, err := dfxEvalUnhandledCyclesAssertion(postCyclesSQL, next, win)
+		cycViol, err := dfxEvalUnhandledCyclesAssertionWithPrior(postCyclesSQL, next, priorDominatedRows, win)
 		if err != nil {
-			t.Fatalf("dfxEvalUnhandledCyclesAssertion (post_operations): %v", err)
+			tb.Fatalf("dfxEvalUnhandledCyclesAssertion (post_operations): %v", err)
 		}
 		standaloneCycViol, err := dfxEvalUnhandledCyclesAssertion(cyclesRun.body, next, win)
 		if err != nil {
-			t.Fatalf("dfxEvalUnhandledCyclesAssertion (standalone): %v", err)
+			tb.Fatalf("dfxEvalUnhandledCyclesAssertion (standalone): %v", err)
 		}
 		if !reflect.DeepEqual(cycViol, standaloneCycViol) {
-			t.Fatalf("post_operations cycle assertion %v != standalone %v", cycViol, standaloneCycViol)
+			tb.Fatalf("post_operations cycle assertion %v != standalone %v", cycViol, standaloneCycViol)
 		}
 
-		orphViol, err := dfxEvalOrphanTokensAssertion(postOrphansSQL, next, win)
+		orphViol, err := dfxEvalOrphanTokensAssertionWithPrior(postOrphansSQL, next, priorDominatedRows, win)
 		if err != nil {
-			t.Fatalf("dfxEvalOrphanTokensAssertion (post_operations): %v", err)
+			tb.Fatalf("dfxEvalOrphanTokensAssertion (post_operations): %v", err)
 		}
 		standaloneOrphViol, err := dfxEvalOrphanTokensAssertion(orphansRun.body, next, win)
 		if err != nil {
-			t.Fatalf("dfxEvalOrphanTokensAssertion (standalone): %v", err)
+			tb.Fatalf("dfxEvalOrphanTokensAssertion (standalone): %v", err)
 		}
 		if !reflect.DeepEqual(orphViol, standaloneOrphViol) {
-			t.Fatalf("post_operations orphan assertion %v != standalone %v", orphViol, standaloneOrphViol)
+			tb.Fatalf("post_operations orphan assertion %v != standalone %v", orphViol, standaloneOrphViol)
 		}
 
 		violatingSpans := map[string]bool{}
@@ -440,14 +729,27 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 		}
 		wantCommitted := len(violatingSpans) == 0
 		if postCommitted != wantCommitted {
-			t.Fatalf("evalTrajectoryPostOps committed = %v, want %v (violations=%v)", postCommitted, wantCommitted, violatingSpans)
+			tb.Fatalf("evalTrajectoryPostOps committed = %v, want %v (violations=%v)", postCommitted, wantCommitted, violatingSpans)
 		}
 		committed = postCommitted
 
-		stagedCnt, matCnt := 0, 0
+		// Global one-row-per-span uniqueness invariant across ALL rows in the
+		// trajectory mart (including rows older than context_start).
+		martCountByKey := map[string]int{}
+		stagedCnt, matCnt, totalMat := 0, 0, 0
 		for _, r := range next {
+			if r.inMart {
+				totalMat++
+				key := r.traceID + "|" + r.serviceName + "|" + r.spanID
+				martCountByKey[key]++
+				if checkGlobalUniqueness && martCountByKey[key] > 1 {
+					tb.Errorf("global mart uniqueness violated at %v (window=%v): key %q materialized %d times in m_gen_ai_agent_trajectory", now, win, key, martCountByKey[key])
+				}
+			}
 			if !r.startTime.Before(contextStart) {
-				stagedCnt++
+				if !r.notInStaged {
+					stagedCnt++
+				}
 				if r.inMart {
 					matCnt++
 				}
@@ -457,11 +759,17 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 			windowStart:      win,
 			stagedCount:      stagedCnt,
 			materializedCnt:  matCnt,
+			totalInMart:      totalMat,
+			touchedTraceCnt:  len(touched),
 			violatingSpanCnt: len(violatingSpans),
 			committed:        committed,
 			cycleViolations:  cycViol,
 			orphanViolations: orphViol,
 		}
+	}
+	runDAGStep := func(tb testing.TB, now time.Time, incremental bool, prevWin *time.Time, prevCommitted bool, rows []dfxSpanRow, failMartBeforePost bool) ([]dfxSpanRow, dagStepResult) {
+		tb.Helper()
+		return runDAGStepWith(tb, now, incremental, prevWin, prevCommitted, rows, failMartBeforePost, spansQualify, true, nil)
 	}
 
 	// Timeline 1: Mart fails before post_operations at 12:00Z, recovers at 13:00Z, advances at 14:00Z.
@@ -473,7 +781,7 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 		{traceID: "t_0930", serviceName: "svc", spanID: "s_0930", startTime: time.Date(2026, 10, 25, 9, 30, 0, 0, time.UTC), inMart: false, rawInput: dfxInt64(20)},
 		{traceID: "t_1015", serviceName: "svc", spanID: "s_1015", startTime: time.Date(2026, 10, 25, 10, 15, 0, 0, time.UTC), inMart: false, rawInput: dfxInt64(30)},
 	}
-	state1, res1 := runDAGStep(time.Date(2026, 10, 25, 12, 0, 0, 0, time.UTC), true, nil, true, stagedAfterR1, true)
+	state1, res1 := runDAGStep(t, time.Date(2026, 10, 25, 12, 0, 0, 0, time.UTC), true, nil, true, stagedAfterR1, true)
 	if !res1.windowStart.Equal(want0900) || res1.committed {
 		t.Fatalf("Timeline 1 Run 1 = (%v, %v), want (%v, false)", res1.windowStart, res1.committed, want0900)
 	}
@@ -492,11 +800,11 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 		t.Errorf("expected unmaterialized [09:00Z, 10:00Z) spans to fail assert_no_orphan_tokens at 10:00Z cutoff, got %v", unrecViolations)
 	}
 
-	state2, res2 := runDAGStep(time.Date(2026, 10, 25, 13, 0, 0, 0, time.UTC), true, &res1.windowStart, res1.committed, state1, false)
+	state2, res2 := runDAGStep(t, time.Date(2026, 10, 25, 13, 0, 0, 0, time.UTC), true, &res1.windowStart, res1.committed, state1, false)
 	if !res2.windowStart.Equal(want0900) || !res2.committed || res2.stagedCount != 3 || res2.materializedCnt != 3 || res2.violatingSpanCnt != 0 {
 		t.Fatalf("Timeline 1 Run 2 = %+v, want window=09:00Z committed=true 3/3/0", res2)
 	}
-	_, res3 := runDAGStep(time.Date(2026, 10, 25, 14, 0, 0, 0, time.UTC), true, &res2.windowStart, res2.committed, state2, false)
+	_, res3 := runDAGStep(t, time.Date(2026, 10, 25, 14, 0, 0, 0, time.UTC), true, &res2.windowStart, res2.committed, state2, false)
 	if !res3.windowStart.Equal(want1100) || !res3.committed {
 		t.Errorf("Timeline 1 Run 3 = (%v, %v), want (%v, true)", res3.windowStart, res3.committed, want1100)
 	}
@@ -512,19 +820,19 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 		}
 
 		// Run at 2026-10-25 12:00Z: 3 staged / 1 materialized / 2 violations, is_committed = false.
-		curState, step12 := runDAGStep(time.Date(2026, 10, 25, 12, 0, 0, 0, time.UTC), true, nil, true, cycleSpans, false)
+		curState, step12 := runDAGStep(t, time.Date(2026, 10, 25, 12, 0, 0, 0, time.UTC), true, nil, true, cycleSpans, false)
 		if !step12.windowStart.Equal(want0900) || step12.committed || step12.stagedCount != 3 || step12.materializedCnt != 1 || step12.violatingSpanCnt != 2 {
 			t.Fatalf("2026-10-25 12:00Z = %+v, want window=09:00Z committed=false 3 staged / 1 materialized / 2 violations", step12)
 		}
 
 		// Next invocation at 2026-10-25 13:00Z: still pinned at 09:00Z with 3 staged / 1 materialized / 2 violations.
-		_, step13 := runDAGStep(time.Date(2026, 10, 25, 13, 0, 0, 0, time.UTC), true, &step12.windowStart, step12.committed, curState, false)
+		_, step13 := runDAGStep(t, time.Date(2026, 10, 25, 13, 0, 0, 0, time.UTC), true, &step12.windowStart, step12.committed, curState, false)
 		if !step13.windowStart.Equal(want0900) || step13.committed || step13.stagedCount != 3 || step13.materializedCnt != 1 || step13.violatingSpanCnt != 2 {
 			t.Fatalf("2026-10-25 13:00Z = %+v, want window=09:00Z committed=false 3 staged / 1 materialized / 2 violations", step13)
 		}
 
 		// Direct >24h retry at 2026-10-26 13:00Z: still pinned at 2026-10-25 09:00Z with 3 staged / 1 materialized / 2 violations.
-		_, stepDirect24h := runDAGStep(time.Date(2026, 10, 26, 13, 0, 0, 0, time.UTC), true, &step12.windowStart, step12.committed, curState, false)
+		_, stepDirect24h := runDAGStep(t, time.Date(2026, 10, 26, 13, 0, 0, 0, time.UTC), true, &step12.windowStart, step12.committed, curState, false)
 		if !stepDirect24h.windowStart.Equal(want0900) || stepDirect24h.committed || stepDirect24h.stagedCount != 3 || stepDirect24h.materializedCnt != 1 || stepDirect24h.violatingSpanCnt != 2 {
 			t.Fatalf("direct >24h retry at 2026-10-26 13:00Z = %+v, want window=09:00Z committed=false 3 staged / 1 materialized / 2 violations", stepDirect24h)
 		}
@@ -534,7 +842,7 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 		for h := 1; h <= 25; h++ {
 			runNow := time.Date(2026, 10, 25, 12, 0, 0, 0, time.UTC).Add(time.Duration(h) * time.Hour)
 			var stepH dagStepResult
-			curState, stepH = runDAGStep(runNow, true, &prevWin, prevComm, curState, false)
+			curState, stepH = runDAGStep(t, runNow, true, &prevWin, prevComm, curState, false)
 			if !stepH.windowStart.Equal(want0900) || stepH.committed || stepH.stagedCount != 3 || stepH.materializedCnt != 1 || stepH.violatingSpanCnt != 2 {
 				t.Fatalf("hourly retry +%dh (%v) = %+v, want window=09:00Z committed=false 3/1/2", h, runNow, stepH)
 			}
@@ -544,14 +852,14 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 		// Upstream repair before 2026-10-26 14:00Z breaks the cycle (s_cyc_0900 becomes root):
 		// 2026-10-26 14:00Z retains window_start = 2026-10-25 09:00Z, materializes all 3 spans (3/3/0), and commits.
 		curState[0].parentSpanID = ""
-		curState, stepRepair := runDAGStep(time.Date(2026, 10, 26, 14, 0, 0, 0, time.UTC), true, &prevWin, prevComm, curState, false)
+		curState, stepRepair := runDAGStep(t, time.Date(2026, 10, 26, 14, 0, 0, 0, time.UTC), true, &prevWin, prevComm, curState, false)
 		if !stepRepair.windowStart.Equal(want0900) || !stepRepair.committed || stepRepair.stagedCount != 3 || stepRepair.materializedCnt != 3 || stepRepair.violatingSpanCnt != 0 {
 			t.Fatalf("repair run at 2026-10-26 14:00Z = %+v, want window=09:00Z committed=true 3/3/0", stepRepair)
 		}
 
 		// Next run at 2026-10-26 15:00Z advances window_start to 2026-10-26 12:00Z.
 		wantNextDay1200 := time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
-		_, stepAdvance := runDAGStep(time.Date(2026, 10, 26, 15, 0, 0, 0, time.UTC), true, &stepRepair.windowStart, stepRepair.committed, curState, false)
+		_, stepAdvance := runDAGStep(t, time.Date(2026, 10, 26, 15, 0, 0, 0, time.UTC), true, &stepRepair.windowStart, stepRepair.committed, curState, false)
 		if !stepAdvance.windowStart.Equal(wantNextDay1200) || !stepAdvance.committed {
 			t.Fatalf("advance run at 2026-10-26 15:00Z = (%v, %v), want (%v, true)", stepAdvance.windowStart, stepAdvance.committed, wantNextDay1200)
 		}
@@ -563,16 +871,16 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 		selfCycle := []dfxSpanRow{
 			{traceID: "t_self", serviceName: "svc", spanID: "s_self_0930", parentSpanID: "s_self_0930", startTime: time.Date(2026, 10, 25, 9, 30, 0, 0, time.UTC), rawInput: dfxInt64(42)},
 		}
-		curState, s12 := runDAGStep(time.Date(2026, 10, 25, 12, 0, 0, 0, time.UTC), true, nil, true, selfCycle, false)
+		curState, s12 := runDAGStep(t, time.Date(2026, 10, 25, 12, 0, 0, 0, time.UTC), true, nil, true, selfCycle, false)
 		if !s12.windowStart.Equal(want0900) || s12.committed || s12.stagedCount != 1 || s12.materializedCnt != 0 || s12.violatingSpanCnt != 1 ||
 			!slices.Equal(s12.orphanViolations["s_self_0930"], []string{"span_missing_from_trajectory"}) {
 			t.Fatalf("2026-10-25 12:00Z = %+v, want 1 staged / 0 materialized / 1 violation", s12)
 		}
-		curState, s13 := runDAGStep(time.Date(2026, 10, 25, 13, 0, 0, 0, time.UTC), true, &s12.windowStart, s12.committed, curState, false)
+		curState, s13 := runDAGStep(t, time.Date(2026, 10, 25, 13, 0, 0, 0, time.UTC), true, &s12.windowStart, s12.committed, curState, false)
 		if !s13.windowStart.Equal(want0900) || s13.committed || s13.stagedCount != 1 || s13.materializedCnt != 0 || s13.violatingSpanCnt != 1 {
 			t.Fatalf("2026-10-25 13:00Z = %+v, want 1 staged / 0 materialized / 1 violation", s13)
 		}
-		_, sNextDay := runDAGStep(time.Date(2026, 10, 26, 13, 0, 0, 0, time.UTC), true, &s13.windowStart, s13.committed, curState, false)
+		_, sNextDay := runDAGStep(t, time.Date(2026, 10, 26, 13, 0, 0, 0, time.UTC), true, &s13.windowStart, s13.committed, curState, false)
 		if !sNextDay.windowStart.Equal(want0900) || sNextDay.committed || sNextDay.stagedCount != 1 || sNextDay.materializedCnt != 0 || sNextDay.violatingSpanCnt != 1 {
 			t.Fatalf("2026-10-26 13:00Z = %+v, want 1 staged / 0 materialized / 1 violation", sNextDay)
 		}
@@ -589,7 +897,7 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 
 		// Full refresh at 2026-10-25 12:00Z fails after stg_spans_dedup commits:
 		// stg_run_window holds window_start = 1970-01-01 00:00:00Z, is_committed = FALSE.
-		curState, fullStep := runDAGStep(time.Date(2026, 10, 25, 12, 0, 0, 0, time.UTC), false, nil, true, backfillSpans, true)
+		curState, fullStep := runDAGStep(t, time.Date(2026, 10, 25, 12, 0, 0, 0, time.UTC), false, nil, true, backfillSpans, true)
 		if !fullStep.windowStart.Equal(epoch) || fullStep.committed || fullStep.stagedCount != 2 || fullStep.materializedCnt != 0 {
 			t.Fatalf("failed full refresh = %+v, want window=1970-01-01T00:00:00Z committed=false 2 staged / 0 materialized", fullStep)
 		}
@@ -598,14 +906,14 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 		// window_start = 1970-01-01 00:00:00Z via LEAST(...) and materializes
 		// both the >24h-old span (2026-10-23 09:00Z) and the recent span:
 		// 2 staged / 2 materialized / 0 violations, is_committed = TRUE.
-		curState, incRetry := runDAGStep(time.Date(2026, 10, 25, 13, 0, 0, 0, time.UTC), true, &fullStep.windowStart, fullStep.committed, curState, false)
+		curState, incRetry := runDAGStep(t, time.Date(2026, 10, 25, 13, 0, 0, 0, time.UTC), true, &fullStep.windowStart, fullStep.committed, curState, false)
 		if !incRetry.windowStart.Equal(epoch) || !incRetry.committed || incRetry.stagedCount != 2 || incRetry.materializedCnt != 2 || incRetry.violatingSpanCnt != 0 {
 			t.Fatalf("normal incremental retry after failed full refresh = %+v, want window=1970-01-01T00:00:00Z committed=true 2/2/0", incRetry)
 		}
 
 		// Next normal incremental run at 2026-10-25 14:00Z sees is_committed = TRUE
 		// and advances window_start to 2026-10-25 11:00Z.
-		_, nextInc := runDAGStep(time.Date(2026, 10, 25, 14, 0, 0, 0, time.UTC), true, &incRetry.windowStart, incRetry.committed, curState, false)
+		_, nextInc := runDAGStep(t, time.Date(2026, 10, 25, 14, 0, 0, 0, time.UTC), true, &incRetry.windowStart, incRetry.committed, curState, false)
 		if !nextInc.windowStart.Equal(want1100) || !nextInc.committed {
 			t.Fatalf("next incremental run at 14:00Z = (%v, %v), want (%v, true)", nextInc.windowStart, nextInc.committed, want1100)
 		}
@@ -621,7 +929,7 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 				inMart:    true, isTokenLeaf: true, inputTokens: dfxInt64(10), rawInput: dfxInt64(10),
 			},
 		}
-		committed, cycViol, orphViol, err := evalTrajectoryPostOps(trajRun.post, cleanRow, want0900)
+		committed, cycViol, orphViol, err := evalTrajectoryPostOps(trajRun.post, cleanRow, nil, want0900)
 		if err != nil || !committed || len(cycViol) != 0 || len(orphViol) != 0 {
 			t.Fatalf("clean post_operations = (committed=%v, cyc=%v, orph=%v, err=%v), want (true, empty, empty, nil)", committed, cycViol, orphViol, err)
 		}
@@ -635,7 +943,7 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 				inMart:    true, isTokenLeaf: false, inputTokens: dfxInt64(10), rawInput: dfxInt64(10),
 			},
 		}
-		committed, cycViol, orphViol, err = evalTrajectoryPostOps(trajRun.post, orphanDroppedRow, want0900)
+		committed, cycViol, orphViol, err = evalTrajectoryPostOps(trajRun.post, orphanDroppedRow, nil, want0900)
 		if err != nil || committed || len(cycViol) != 0 || !slices.Equal(orphViol["s_drop"], []string{"rollup_token_changed"}) {
 			t.Fatalf("orphan-token violation post_operations = (committed=%v, cyc=%v, orph=%v, err=%v), want committed=false orph[s_drop]=[rollup_token_changed]", committed, cycViol, orphViol, err)
 		}
@@ -647,13 +955,13 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 		}
 		badStmts := slices.Clone(trajRun.post)
 		badStmts[3] = dfxStmt{kind: "assert no_orphan_tokens", toks: badToks}
-		if _, _, _, err := evalTrajectoryPostOps(badStmts, cleanRow, want0900); err == nil || !strings.Contains(err.Error(), "WITH RECURSIVE is not allowed inside a parenthesized subquery or ASSERT NOT EXISTS") {
+		if _, _, _, err := evalTrajectoryPostOps(badStmts, cleanRow, nil, want0900); err == nil || !strings.Contains(err.Error(), "WITH RECURSIVE is not allowed inside a parenthesized subquery or ASSERT NOT EXISTS") {
 			t.Fatalf("expected WITH RECURSIVE inside ASSERT NOT EXISTS to fail statement validator, got %v", err)
 		}
 
 		// Reordering UPDATE before ASSERT NOT EXISTS is rejected.
 		reordered := []dfxStmt{trajRun.post[0], trajRun.post[1], trajRun.post[4], trajRun.post[2], trajRun.post[3]}
-		if _, _, _, err := evalTrajectoryPostOps(reordered, cleanRow, want0900); err == nil {
+		if _, _, _, err := evalTrajectoryPostOps(reordered, cleanRow, nil, want0900); err == nil {
 			t.Fatal("expected UPDATE before assert no_orphan_tokens to fail")
 		}
 
@@ -698,6 +1006,907 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 			}
 		}
 	})
+	// Timeline 6: cross-window duplicate/shared (trace_id, service_name, span_id)
+	// rows across < window_start and >= window_start must be prevented at staging
+	// (stg_spans_dedup.sqlx) and, even if pre-existing duplicates already sit in
+	// stg_spans_dedup, must never materialize a second mart row at +24h (with or
+	// without a new sibling span touching the trace), double-count leaf tokens,
+	// or deadlock a subsequent backdated window run.
+	t.Run("cross-window duplicate stg_spans_dedup rows canonicalize cleanly and advance window_start", func(t *testing.T) {
+		run1TS := time.Date(2026, 12, 30, 11, 30, 0, 0, time.UTC)      // window_start = 2026-12-30 08:00Z
+		run2TS := time.Date(2026, 12, 30, 12, 30, 0, 0, time.UTC)      // window_start = 2026-12-30 09:00Z
+		backdatedTS := time.Date(2026, 12, 30, 13, 30, 0, 0, time.UTC) // window_start = 2026-12-30 10:00Z
+		wantWin1 := time.Date(2026, 12, 30, 8, 0, 0, 0, time.UTC)
+		wantWin2 := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
+		wantBackdatedWin := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+		rowATS := time.Date(2026, 12, 30, 8, 59, 59, 0, time.UTC)
+		rowBTS := time.Date(2026, 12, 30, 9, 0, 1, 0, time.UTC)
+		sibling24hTS := time.Date(2026, 12, 31, 9, 30, 0, 0, time.UTC)
+
+		countSpanInMartAndLeafTokens := func(rows []dfxSpanRow, spanID string) (inMartCnt int, leafInputSum int64) {
+			for _, r := range rows {
+				if r.spanID == spanID && r.inMart {
+					inMartCnt++
+					if r.isTokenLeaf && r.inputTokens != nil {
+						leafInputSum += *r.inputTokens
+					}
+				}
+			}
+			return inMartCnt, leafInputSum
+		}
+
+		cases := []struct {
+			name        string
+			rowAToken   *int64
+			rowBToken   *int64
+			wantLeafSum int64
+		}{
+			{name: "RowA=100_RowB=NULL", rowAToken: dfxInt64(100), rowBToken: nil, wantLeafSum: 100},
+			{name: "RowA=NULL_RowB=100", rowAToken: nil, rowBToken: dfxInt64(100), wantLeafSum: 0},
+			{name: "RowA=100_RowB=120", rowAToken: dfxInt64(100), rowBToken: dfxInt64(120), wantLeafSum: 100},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				// Subcase A: Full staging + trajectory pipeline (stg_spans_dedup.sqlx
+				// suppresses dominated >= window_start Row B when Row A < window_start
+				// already exists).
+				t.Run("staging_prevents_dominated_cross_window_duplicate", func(t *testing.T) {
+					rawR1 := []dfxSpanRow{
+						{traceID: "t_dup", serviceName: "svc", spanID: "s1", startTime: rowATS, rawInput: tc.rowAToken},
+					}
+					stagedR1 := stageSpansStep(t, wantWin1, nil, rawR1)
+					if len(stagedR1) != 1 {
+						t.Fatalf("Run 1 staged len = %d, want 1", len(stagedR1))
+					}
+					state1, res1 := runDAGStep(t, run1TS, true, nil, true, stagedR1, false)
+					if !res1.windowStart.Equal(wantWin1) || !res1.committed || res1.materializedCnt != 1 || res1.violatingSpanCnt != 0 {
+						t.Fatalf("Run 1 = %+v, want window=%v committed=true mat=1 viol=0", res1, wantWin1)
+					}
+
+					rawR2 := []dfxSpanRow{
+						{traceID: "t_dup", serviceName: "svc", spanID: "s1", startTime: rowATS, rawInput: tc.rowAToken},
+						{traceID: "t_dup", serviceName: "svc", spanID: "s1", startTime: rowBTS, rawInput: tc.rowBToken},
+					}
+					stagedR2 := stageSpansStep(t, wantWin2, state1, rawR2)
+					if len(stagedR2) != 1 || !stagedR2[0].startTime.Equal(rowATS) {
+						t.Fatalf("Run 2 stg_spans_dedup kept %d rows (%+v), want only earlier Row A (%v)", len(stagedR2), stagedR2, rowATS)
+					}
+					state2, res2 := runDAGStep(t, run2TS, true, &res1.windowStart, res1.committed, stagedR2, false)
+					if !res2.windowStart.Equal(wantWin2) || !res2.committed || res2.violatingSpanCnt != 0 {
+						t.Fatalf("Run 2 = %+v, want window=%v committed=true viol=0", res2, wantWin2)
+					}
+
+					// Step hourly through +30h (including +24h where context_start = 2026-12-30 09:00Z)
+					// with a new sibling span s2 arriving at +24h on the same trace.
+					curState := state2
+					prevWin, prevComm := res2.windowStart, res2.committed
+					for h := 1; h <= 30; h++ {
+						runTS := run2TS.Add(time.Duration(h) * time.Hour)
+						wantWin := wantWin2.Add(time.Duration(h) * time.Hour)
+						rawH := slices.Clone(rawR2)
+						if h >= 24 {
+							rawH = append(rawH, dfxSpanRow{
+								traceID: "t_dup", serviceName: "svc", spanID: "s2", startTime: sibling24hTS, rawInput: dfxInt64(50),
+							})
+						}
+						curState = stageSpansStep(t, wantWin, curState, rawH)
+						var resH dagStepResult
+						curState, resH = runDAGStep(t, runTS, true, &prevWin, prevComm, curState, false)
+						if !resH.windowStart.Equal(wantWin) || !resH.committed || resH.violatingSpanCnt != 0 {
+							t.Fatalf("hourly +%dh (%v) = %+v, want window=%v committed=true viol=0", h, runTS, resH, wantWin)
+						}
+						inMartS1, leafSumS1 := countSpanInMartAndLeafTokens(curState, "s1")
+						if inMartS1 != 1 || leafSumS1 != tc.wantLeafSum {
+							t.Fatalf("hourly +%dh s1 = (inMart=%d, leafSum=%d), want (1, %d)", h, inMartS1, leafSumS1, tc.wantLeafSum)
+						}
+						prevWin, prevComm = resH.windowStart, resH.committed
+					}
+
+					// Subsequent backdated 10:00Z run commits cleanly with 0 violations.
+					_, resBack := runDAGStep(t, backdatedTS, true, &prevWin, prevComm, curState, false)
+					if !resBack.windowStart.Equal(wantBackdatedWin) || !resBack.committed || resBack.violatingSpanCnt != 0 {
+						t.Fatalf("backdated 10:00Z run = %+v, want window=%v committed=true viol=0", resBack, wantBackdatedWin)
+					}
+				})
+
+				// Subcase B: Defense-in-depth when pre-existing cross-window duplicates
+				// (Row A < 09:00Z and Row B >= 09:00Z) already coexist in stg_spans_dedup
+				// across quiescent and sibling-touched +24h runs + backdated 10:00Z run.
+				for _, withSiblingAt24h := range []bool{false, true} {
+					subName := "preexisting_dup_quiescent_24h"
+					if withSiblingAt24h {
+						subName = "preexisting_dup_sibling_s2_at_24h"
+					}
+					t.Run(subName, func(t *testing.T) {
+						rowsR1 := []dfxSpanRow{
+							{traceID: "t_dup", serviceName: "svc", spanID: "s1", startTime: rowATS, rawInput: tc.rowAToken},
+						}
+						state1, res1 := runDAGStep(t, run1TS, true, nil, true, rowsR1, false)
+						if !res1.windowStart.Equal(wantWin1) || !res1.committed || res1.materializedCnt != 1 || res1.violatingSpanCnt != 0 {
+							t.Fatalf("Run 1 = %+v, want window=%v committed=true mat=1 viol=0", res1, wantWin1)
+						}
+
+						// Pre-existing Row B coexists in stg_spans_dedup alongside Row A.
+						rowsR2 := append(slices.Clone(state1), dfxSpanRow{
+							traceID: "t_dup", serviceName: "svc", spanID: "s1", startTime: rowBTS, rawInput: tc.rowBToken,
+						})
+						state2, res2 := runDAGStep(t, run2TS, true, &res1.windowStart, res1.committed, rowsR2, false)
+						if !res2.windowStart.Equal(wantWin2) || !res2.committed || res2.stagedCount != 2 || res2.materializedCnt != 1 || res2.violatingSpanCnt != 0 {
+							t.Fatalf("Run 2 = %+v, want window=%v committed=true staged=2 mat=1 viol=0", res2, wantWin2)
+						}
+						if !state2[0].inMart || state2[1].inMart {
+							t.Fatalf("Run 2 mart ownership = (RowA=%v, RowB=%v), want (true, false)", state2[0].inMart, state2[1].inMart)
+						}
+
+						curState := state2
+						prevWin, prevComm := res2.windowStart, res2.committed
+						for h := 1; h <= 30; h++ {
+							runTS := run2TS.Add(time.Duration(h) * time.Hour)
+							wantWin := wantWin2.Add(time.Duration(h) * time.Hour)
+							if withSiblingAt24h && h == 24 {
+								curState = append(slices.Clone(curState), dfxSpanRow{
+									traceID: "t_dup", serviceName: "svc", spanID: "s2", startTime: sibling24hTS, rawInput: dfxInt64(50),
+								})
+							}
+							var resH dagStepResult
+							curState, resH = runDAGStep(t, runTS, true, &prevWin, prevComm, curState, false)
+							if !resH.windowStart.Equal(wantWin) || !resH.committed || resH.violatingSpanCnt != 0 {
+								t.Fatalf("hourly +%dh (%v) = %+v, want window=%v committed=true viol=0", h, runTS, resH, wantWin)
+							}
+							if h == 24 && !withSiblingAt24h && resH.touchedTraceCnt != 0 {
+								t.Fatalf("quiescent +24h run spuriously touched %d trace(s), want 0", resH.touchedTraceCnt)
+							}
+							if h == 24 && withSiblingAt24h {
+								inMartS2, leafSumS2 := countSpanInMartAndLeafTokens(curState, "s2")
+								if inMartS2 != 1 || leafSumS2 != 50 {
+									t.Fatalf("+24h sibling s2 = (inMart=%d, leafSum=%d), want (1, 50)", inMartS2, leafSumS2)
+								}
+							}
+							inMartS1, leafSumS1 := countSpanInMartAndLeafTokens(curState, "s1")
+							if inMartS1 != 1 || leafSumS1 != tc.wantLeafSum {
+								t.Fatalf("hourly +%dh s1 = (inMart=%d, leafSum=%d, RowA.inMart=%v, RowB.inMart=%v), want (1, %d, true, false)",
+									h, inMartS1, leafSumS1, curState[0].inMart, curState[1].inMart, tc.wantLeafSum)
+							}
+							if !curState[0].inMart || curState[1].inMart {
+								t.Fatalf("hourly +%dh mart ownership = (RowA=%v, RowB=%v), want (true, false)", h, curState[0].inMart, curState[1].inMart)
+							}
+							prevWin, prevComm = resH.windowStart, resH.committed
+						}
+
+						// Backdated 10:00Z run (window_start=2026-12-30 10:00Z, context_start=2026-12-29 10:00Z)
+						// sees both Row A and Row B inside [context_start, +inf) and must still commit cleanly.
+						backState, resBack := runDAGStep(t, backdatedTS, true, &prevWin, prevComm, curState, false)
+						if !resBack.windowStart.Equal(wantBackdatedWin) || !resBack.committed || resBack.violatingSpanCnt != 0 {
+							t.Fatalf("backdated 10:00Z run = %+v, want window=%v committed=true viol=0", resBack, wantBackdatedWin)
+						}
+						inMartS1, leafSumS1 := countSpanInMartAndLeafTokens(backState, "s1")
+						if inMartS1 != 1 || leafSumS1 != tc.wantLeafSum {
+							t.Fatalf("backdated 10:00Z s1 = (inMart=%d, leafSum=%d), want (1, %d)", inMartS1, leafSumS1, tc.wantLeafSum)
+						}
+					})
+				}
+			})
+		}
+
+		// Tie-breaker check: equal start_time isolates end_time DESC,
+		// span_name ASC, and duration_nano DESC independently across both
+		// stageSpansStep and runDAGStep.
+		t.Run("same_start_time_tiebreakers", func(t *testing.T) {
+			tieCases := []struct {
+				name     string
+				rows     []dfxSpanRow
+				wantWin  int
+				wantDesc string
+			}{
+				{
+					name: "end_time_desc",
+					rows: []dfxSpanRow{
+						{
+							traceID: "t_tie", serviceName: "svc", spanID: "s_tie",
+							startTime: rowBTS, endTime: rowBTS.Add(2 * time.Second), spanName: "a_span", durationNano: 9000,
+							rawInput: dfxInt64(50),
+						},
+						{
+							traceID: "t_tie", serviceName: "svc", spanID: "s_tie",
+							startTime: rowBTS, endTime: rowBTS.Add(5 * time.Second), spanName: "z_span", durationNano: 1000,
+							rawInput: dfxInt64(90),
+						},
+					},
+					wantWin:  1,
+					wantDesc: "later end_time",
+				},
+				{
+					name: "span_name_asc",
+					rows: []dfxSpanRow{
+						{
+							traceID: "t_tie", serviceName: "svc", spanID: "s_tie",
+							startTime: rowBTS, endTime: rowBTS.Add(5 * time.Second), spanName: "z_span", durationNano: 9000,
+							rawInput: dfxInt64(50),
+						},
+						{
+							traceID: "t_tie", serviceName: "svc", spanID: "s_tie",
+							startTime: rowBTS, endTime: rowBTS.Add(5 * time.Second), spanName: "a_span", durationNano: 1000,
+							rawInput: dfxInt64(90),
+						},
+					},
+					wantWin:  1,
+					wantDesc: "lexicographically smaller span_name",
+				},
+				{
+					name: "duration_nano_desc",
+					rows: []dfxSpanRow{
+						{
+							traceID: "t_tie", serviceName: "svc", spanID: "s_tie",
+							startTime: rowBTS, endTime: rowBTS.Add(5 * time.Second), spanName: "same_span", durationNano: 2000,
+							rawInput: dfxInt64(50),
+						},
+						{
+							traceID: "t_tie", serviceName: "svc", spanID: "s_tie",
+							startTime: rowBTS, endTime: rowBTS.Add(5 * time.Second), spanName: "same_span", durationNano: 8000,
+							rawInput: dfxInt64(90),
+						},
+					},
+					wantWin:  1,
+					wantDesc: "larger duration_nano",
+				},
+			}
+			for _, tc := range tieCases {
+				t.Run(tc.name, func(t *testing.T) {
+					stagedTie := stageSpansStep(t, wantWin2, nil, tc.rows)
+					if len(stagedTie) != 1 {
+						t.Fatalf("stageSpansStep kept %d rows, want 1", len(stagedTie))
+					}
+					wantRow := tc.rows[tc.wantWin]
+					if !stagedTie[0].endTime.Equal(wantRow.endTime) || stagedTie[0].spanName != wantRow.spanName || stagedTie[0].durationNano != wantRow.durationNano {
+						t.Fatalf("stageSpansStep winner = %+v, want %s (%+v)", stagedTie[0], tc.wantDesc, wantRow)
+					}
+
+					stateTie, resTie := runDAGStep(t, run2TS, true, nil, true, tc.rows, false)
+					if !resTie.committed || resTie.stagedCount != 2 || resTie.materializedCnt != 1 || resTie.violatingSpanCnt != 0 {
+						t.Fatalf("runDAGStep tie-breaker = %+v, want committed=true staged=2 mat=1 viol=0", resTie)
+					}
+					if stateTie[1-tc.wantWin].inMart || !stateTie[tc.wantWin].inMart {
+						t.Fatalf("runDAGStep winner = (row0=%v, row1=%v), want row%d (%s) to win", stateTie[0].inMart, stateTie[1].inMart, tc.wantWin, tc.wantDesc)
+					}
+				})
+			}
+		})
+
+		// Prior-dominated emitted mart duplicates self-heal automatically on
+		// incremental runs (touched_traces branch 2 selects prior-dominated
+		// emitted traces so DELETE + INSERT purges dominated Row B without
+		// touching expired single-row protected mart rows), while both the
+		// post_operations commit barrier and standalone assert_no_unhandled_cycles
+		// still fail closed if a dominated duplicate remains unhealed in the mart.
+		t.Run("prior_dominated_emitted_mart_duplicate_self_heals_and_assertions_fail_closed", func(t *testing.T) {
+			run24hTS := run2TS.Add(24 * time.Hour)
+			wantWin24h := wantWin2.Add(24 * time.Hour) // context_start = 2026-12-30 09:00Z
+			preUpgradeRows := []dfxSpanRow{
+				{
+					traceID: "t_dup", serviceName: "svc", spanID: "s1",
+					startTime: rowATS, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(100), rawInput: dfxInt64(100),
+				},
+				{
+					traceID: "t_dup", serviceName: "svc", spanID: "s1",
+					startTime: rowBTS, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(100), rawInput: dfxInt64(100),
+				},
+				// Expired protected single-row mart span absent from stg_spans_dedup
+				// must remain untouched and must NOT be flagged.
+				{
+					traceID: "t_expired", serviceName: "svc", spanID: "s_protected",
+					startTime: rowBTS, notInStaged: true, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(25), rawInput: dfxInt64(25),
+				},
+			}
+
+			// 1. Direct pre-heal assertion check: if Row B remains unhealed in the
+			// mart (for example after a spans CTE regression), both post_operations
+			// and standalone assert_no_unhandled_cycles fail closed with
+			// span_in_trajectory_more_than_once and block is_committed = TRUE.
+			priorDomRows, err := dfxEvalPriorDominatedQuery(priorDomQ, preUpgradeRows, wantWin24h)
+			if err != nil {
+				t.Fatalf("dfxEvalPriorDominatedQuery: %v", err)
+			}
+			postCommitted, postCyc, _, err := evalTrajectoryPostOps(trajRun.post, preUpgradeRows, priorDomRows, wantWin24h)
+			if err != nil {
+				t.Fatalf("evalTrajectoryPostOps on unhealed duplicate: %v", err)
+			}
+			if postCommitted {
+				t.Fatal("expected commit barrier to block is_committed=TRUE on unhealed prior-dominated duplicate")
+			}
+			if !slices.Equal(postCyc["s1"], []string{"span_in_trajectory_more_than_once"}) {
+				t.Fatalf("post_operations cycle violations = %v, want s1:[span_in_trajectory_more_than_once]", postCyc)
+			}
+			if _, fp := postCyc["s_protected"]; fp {
+				t.Fatalf("expired protected mart row s_protected falsely flagged: %v", postCyc)
+			}
+			standaloneCyc, err := dfxEvalUnhandledCyclesAssertion(cyclesRun.body, preUpgradeRows, wantWin24h)
+			if err != nil {
+				t.Fatalf("dfxEvalUnhandledCyclesAssertion on unhealed duplicate: %v", err)
+			}
+			if !reflect.DeepEqual(standaloneCyc, postCyc) {
+				t.Fatalf("standalone cycle violations %v != post_operations %v", standaloneCyc, postCyc)
+			}
+
+			// Mutation proof: dropping the UNION ALL branch misses the unhealed duplicate.
+			for _, cycSQL := range []string{cyclesRun.body, postCyclesSQL} {
+				unionIdx := strings.Index(cycSQL, "UNION ALL")
+				if unionIdx < 0 {
+					t.Fatal("missing UNION ALL in cycle assertion SQL")
+				}
+				mutNoUnion := cycSQL[:unionIdx]
+				gotMut, err := dfxEvalUnhandledCyclesAssertionWithPrior(mutNoUnion, preUpgradeRows, priorDomRows, wantWin24h)
+				if err != nil {
+					t.Fatalf("dfxEvalUnhandledCyclesAssertionWithPrior (no UNION ALL): %v", err)
+				}
+				if len(gotMut) != 0 {
+					t.Fatalf("dropping UNION ALL unexpectedly caught prior-dominated duplicate: %v", gotMut)
+				}
+			}
+
+			// 2. Automatic self-healing on incremental run without any sibling span:
+			// touched_traces branch 2 picks up t_dup, DELETE + INSERT purges Row B,
+			// Row A and expired s_protected stay in mart, and the run commits cleanly.
+			healedState, resHeal := runDAGStep(t, run24hTS, true, nil, true, preUpgradeRows, false)
+			if !resHeal.committed || len(resHeal.cycleViolations) != 0 || resHeal.touchedTraceCnt != 1 ||
+				!healedState[0].inMart || healedState[1].inMart || !healedState[2].inMart {
+				t.Fatalf("self-heal run = (res=%+v, RowA=%v, RowB=%v, expired=%v), want committed=true 0 violations touched=1 RowA=true RowB=false expired=true",
+					resHeal, healedState[0].inMart, healedState[1].inMart, healedState[2].inMart)
+			}
+		})
+
+		// Exercises prior_candidates's FROM ${self()} branch when Row B is absent
+		// from stg_spans_dedup (notInStaged: true, inMart: true) while Row A sits
+		// in stg_spans_dedup in [context_start - 7d, context_start).
+		t.Run("not_in_staged_prior_dominated_mart_row_self_heals_via_self_candidates", func(t *testing.T) {
+			run24hTS := run2TS.Add(24 * time.Hour)
+			wantWin24h := wantWin2.Add(24 * time.Hour) // context_start = 2026-12-30 09:00Z
+			rows := []dfxSpanRow{
+				{
+					traceID: "t_selfcand", serviceName: "svc", spanID: "s1",
+					startTime: rowATS, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(100), rawInput: dfxInt64(100),
+				},
+				{
+					traceID: "t_selfcand", serviceName: "svc", spanID: "s1",
+					startTime: rowBTS, notInStaged: true, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(100), rawInput: dfxInt64(100),
+				},
+			}
+			priorDomRows, err := dfxEvalPriorDominatedQuery(priorDomQ, rows, wantWin24h)
+			if err != nil {
+				t.Fatalf("dfxEvalPriorDominatedQuery: %v", err)
+			}
+			if len(priorDomRows) != 1 || priorDomRows[0].spanID != "s1" {
+				t.Fatalf("prior_dominated_spans = %+v, want [s1] via FROM ${self()} branch", priorDomRows)
+			}
+			preHealViol, err := dfxEvalUnhandledCyclesAssertion(cyclesRun.body, rows, wantWin24h)
+			if err != nil {
+				t.Fatalf("dfxEvalUnhandledCyclesAssertion: %v", err)
+			}
+			if !slices.Equal(preHealViol["s1"], []string{"span_in_trajectory_more_than_once"}) {
+				t.Fatalf("pre-heal standalone cycle violations = %v, want s1:[span_in_trajectory_more_than_once]", preHealViol)
+			}
+			healed, res := runDAGStep(t, run24hTS, true, nil, true, rows, false)
+			if !res.committed || len(res.cycleViolations) != 0 || res.touchedTraceCnt != 1 || !healed[0].inMart || healed[1].inMart {
+				t.Fatalf("notInStaged self-heal = (res=%+v, RowA=%v, RowB=%v), want committed=true 0 violations touched=1 RowA=true RowB=false",
+					res, healed[0].inMart, healed[1].inMart)
+			}
+		})
+
+		// Exact backdated --vars=run_timestamp backfill scenario: Row B (>8 days
+		// after Row A) was legitimately admitted at W1 for both a trace with a
+		// sibling span (t_bf) and a solo trace with no sibling (t_bf_solo). A
+		// backdated --vars=run_timestamp backfill at W2 pulls Row A into
+		// [W2 - 8d, W2) (so stg_spans_dedup removes Row B) and into [C2 - 7d, C2)
+		// (so prior_dominated_spans catches Row B via self_candidates).
+		// touched_traces branch 2 picks up both traces (and is the sole trigger
+		// for t_bf_solo), purges Row B from the mart during DELETE + INSERT while
+		// preserving Row A and sibling s2, commits cleanly without deadlocking,
+		// and the next ordinary hourly run advances without resurrecting Row B.
+		t.Run("backdated_run_timestamp_backfill_self_heals_without_deadlock", func(t *testing.T) {
+			tDec01 := time.Date(2026, 12, 1, 0, 30, 0, 0, time.UTC)
+			tDec09Span := time.Date(2026, 12, 9, 1, 30, 0, 0, time.UTC)
+			tDec09Sibling := time.Date(2026, 12, 9, 1, 40, 0, 0, time.UTC)
+			run1Now := time.Date(2026, 12, 1, 3, 30, 0, 0, time.UTC)     // W0 = 2026-12-01 00:00Z
+			run2Now := time.Date(2026, 12, 9, 4, 30, 0, 0, time.UTC)     // W1 = 2026-12-09 01:00Z
+			backfillNow := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC) // W2 = 2026-12-08 12:00Z, C2 = 2026-12-07 12:00Z
+			nextHourNow := time.Date(2026, 12, 9, 5, 30, 0, 0, time.UTC) // W3 = 2026-12-09 02:00Z
+			wantW0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+			wantW1 := time.Date(2026, 12, 9, 1, 0, 0, 0, time.UTC)
+			wantW2 := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+			wantW3 := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
+
+			// carryMartState combines newly staged rows from stageSpansStep with
+			// existing m_gen_ai_agent_trajectory state (preserving inMart flags on
+			// matching rows and retaining mart-only rows deleted from staging as
+			// notInStaged=true, inMart=true, matching separate BigQuery tables).
+			carryMartState := func(staged, prevState []dfxSpanRow) []dfxSpanRow {
+				out := slices.Clone(staged)
+				for _, prev := range prevState {
+					if !prev.inMart {
+						continue
+					}
+					matched := false
+					for i := range out {
+						if !out[i].notInStaged &&
+							out[i].traceID == prev.traceID &&
+							out[i].serviceName == prev.serviceName &&
+							out[i].spanID == prev.spanID &&
+							out[i].startTime.Equal(prev.startTime) {
+							out[i].inMart = true
+							out[i].isTokenLeaf = prev.isTokenLeaf
+							out[i].inputTokens = prev.inputTokens
+							out[i].outputTokens = prev.outputTokens
+							out[i].reasoningTokens = prev.reasoningTokens
+							out[i].cacheReadTokens = prev.cacheReadTokens
+							out[i].cacheCreationTokens = prev.cacheCreationTokens
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						martOnly := prev
+						martOnly.notInStaged = true
+						out = append(out, martOnly)
+					}
+				}
+				return out
+			}
+			findMartRows := func(rows []dfxSpanRow, traceID, spanID string) []time.Time {
+				var out []time.Time
+				for _, r := range rows {
+					if r.inMart && r.traceID == traceID && r.spanID == spanID {
+						out = append(out, r.startTime)
+					}
+				}
+				return out
+			}
+
+			// Step 1: Row A arrives for both t_bf and t_bf_solo at W0.
+			raw0 := []dfxSpanRow{
+				{traceID: "t_bf", serviceName: "svc", spanID: "s1", startTime: tDec01, rawInput: dfxInt64(100)},
+				{traceID: "t_bf_solo", serviceName: "svc", spanID: "s1", startTime: tDec01, rawInput: dfxInt64(100)},
+			}
+			staged0 := stageSpansStep(t, wantW0, nil, raw0)
+			state0, res0 := runDAGStep(t, run1Now, true, nil, true, staged0, false)
+			if !res0.windowStart.Equal(wantW0) || !res0.committed || len(findMartRows(state0, "t_bf", "s1")) != 1 || len(findMartRows(state0, "t_bf_solo", "s1")) != 1 {
+				t.Fatalf("Step 1 (W0) = %+v, want window=%v committed=true both traces inMart", res0, wantW0)
+			}
+
+			// Step 2: >8 days later at W1, Row B (redelivered s1) arrives for both
+			// traces, plus sibling s2 on t_bf only. Because Row A is >8 days before
+			// W1 (outside stg_spans_dedup's 8-day lookback and >7d before C1), Row B
+			// is legitimately admitted into both stg_spans_dedup and the mart.
+			raw1 := []dfxSpanRow{
+				{traceID: "t_bf", serviceName: "svc", spanID: "s1", startTime: tDec01, rawInput: dfxInt64(100)},
+				{traceID: "t_bf", serviceName: "svc", spanID: "s1", startTime: tDec09Span, rawInput: dfxInt64(100)},
+				{traceID: "t_bf", serviceName: "svc", spanID: "s2", startTime: tDec09Sibling, rawInput: dfxInt64(50)},
+				{traceID: "t_bf_solo", serviceName: "svc", spanID: "s1", startTime: tDec01, rawInput: dfxInt64(100)},
+				{traceID: "t_bf_solo", serviceName: "svc", spanID: "s1", startTime: tDec09Span, rawInput: dfxInt64(100)},
+			}
+			staged1 := carryMartState(stageSpansStep(t, wantW1, state0, raw1), state0)
+			if len(staged1) != 5 {
+				t.Fatalf("Step 2 staged len = %d, want 5", len(staged1))
+			}
+			// Row A (Dec 01) and Row B (Dec 09, >8d apart) legitimately coexist
+			// before the backdated backfill pulls Row A back into [C2 - 7d, C2).
+			state1, res1 := runDAGStepWith(t, run2Now, true, &res0.windowStart, res0.committed, staged1, false, spansQualify, false, nil)
+			if !res1.windowStart.Equal(wantW1) || !res1.committed ||
+				len(findMartRows(state1, "t_bf", "s1")) != 2 ||
+				len(findMartRows(state1, "t_bf", "s2")) != 1 ||
+				len(findMartRows(state1, "t_bf_solo", "s1")) != 2 {
+				t.Fatalf("Step 2 (W1) = %+v, want committed=true with Row A + Row B in mart for both traces", res1)
+			}
+
+			// Step 3: Operator runs backdated --vars=run_timestamp=2026-12-08T15:00:00Z
+			// (W2 = 2026-12-08 12:00Z, C2 = 2026-12-07 12:00Z).
+			// First, stg_spans_dedup at W2 deletes >= W2 and suppresses Row B (Row A
+			// at Dec 01 00:30Z is inside [W2 - 8d, W2)), leaving Row B as mart-only
+			// (notInStaged=true, inMart=true). Then m_gen_ai_agent_trajectory's
+			// touched_traces branch 2 picks up both t_bf and t_bf_solo (the sole
+			// trigger for t_bf_solo), purges Row B from the mart, preserves Row A
+			// and s2, and commits cleanly without deadlocking.
+			staged2 := carryMartState(stageSpansStep(t, wantW2, state1, raw1), state1)
+			state2, res2 := runDAGStep(t, backfillNow, true, &res1.windowStart, res1.committed, staged2, false)
+			if !res2.windowStart.Equal(wantW2) || !res2.committed || res2.violatingSpanCnt != 0 || res2.touchedTraceCnt != 2 {
+				t.Fatalf("Step 3 (backdated W2) = %+v, want window=%v committed=true viol=0 touched=2", res2, wantW2)
+			}
+			if got := findMartRows(state2, "t_bf", "s1"); len(got) != 1 || !got[0].Equal(tDec01) {
+				t.Fatalf("Step 3 t_bf/s1 mart rows = %v, want [%v]", got, tDec01)
+			}
+			if got := findMartRows(state2, "t_bf", "s2"); len(got) != 1 || !got[0].Equal(tDec09Sibling) {
+				t.Fatalf("Step 3 t_bf/s2 mart rows = %v, want [%v]", got, tDec09Sibling)
+			}
+			if got := findMartRows(state2, "t_bf_solo", "s1"); len(got) != 1 || !got[0].Equal(tDec01) {
+				t.Fatalf("Step 3 t_bf_solo/s1 mart rows = %v, want [%v]", got, tDec01)
+			}
+
+			// Step 4: Next ordinary hourly run at W3 advances cleanly with global
+			// mart uniqueness intact and zero resurrection of Row B.
+			staged3 := carryMartState(stageSpansStep(t, wantW3, state2, raw1), state2)
+			state3, res3 := runDAGStep(t, nextHourNow, true, &res2.windowStart, res2.committed, staged3, false)
+			if !res3.windowStart.Equal(wantW3) || !res3.committed || res3.violatingSpanCnt != 0 {
+				t.Fatalf("Step 4 (next hourly W3) = %+v, want window=%v committed=true viol=0", res3, wantW3)
+			}
+			if got := findMartRows(state3, "t_bf", "s1"); len(got) != 1 || !got[0].Equal(tDec01) {
+				t.Fatalf("Step 4 t_bf/s1 mart rows = %v, want [%v]", got, tDec01)
+			}
+			if got := findMartRows(state3, "t_bf_solo", "s1"); len(got) != 1 || !got[0].Equal(tDec01) {
+				t.Fatalf("Step 4 t_bf_solo/s1 mart rows = %v, want [%v]", got, tDec01)
+			}
+		})
+
+		// Expired protected mart rows absent from stg_spans_dedup: valid single-row
+		// spans (emitted_rows == 1) pass with 0 violations, while multi-row
+		// duplicates (emitted_rows > 1) fail closed with
+		// span_in_trajectory_more_than_once and block is_committed = TRUE.
+		t.Run("expired_protected_multi_row_duplicate_caught_while_single_row_allowed", func(t *testing.T) {
+			wantWin24h := wantWin2.Add(24 * time.Hour)
+			rows := []dfxSpanRow{
+				{
+					traceID: "t_exp_ok", serviceName: "svc", spanID: "s_exp_ok",
+					startTime: rowBTS, notInStaged: true, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(15), rawInput: dfxInt64(15),
+				},
+				{
+					traceID: "t_exp_dup", serviceName: "svc", spanID: "s_exp_dup",
+					startTime: rowBTS, notInStaged: true, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(20), rawInput: dfxInt64(20),
+				},
+				{
+					traceID: "t_exp_dup", serviceName: "svc", spanID: "s_exp_dup",
+					startTime: rowBTS.Add(time.Second), notInStaged: true, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(20), rawInput: dfxInt64(20),
+				},
+			}
+			for name, cycSQL := range map[string]string{
+				"standalone":      cyclesRun.body,
+				"post_operations": postCyclesSQL,
+			} {
+				got, err := dfxEvalUnhandledCyclesAssertionWithPrior(cycSQL, rows, nil, wantWin24h)
+				if err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				if !slices.Equal(got["s_exp_dup"], []string{"span_in_trajectory_more_than_once"}) {
+					t.Fatalf("%s violations = %v, want s_exp_dup:[span_in_trajectory_more_than_once]", name, got)
+				}
+				if _, fp := got["s_exp_ok"]; fp {
+					t.Fatalf("%s falsely flagged single-row expired protected span s_exp_ok: %v", name, got)
+				}
+				// Mutation proof: dropping the OR (emitted.emitted_rows > 1 ...) clause misses s_exp_dup.
+				orIdx := strings.Index(cycSQL, "OR (")
+				if orIdx < 0 {
+					t.Fatalf("%s missing OR ( clause in branch 2", name)
+				}
+				mutNoOr := cycSQL[:orIdx]
+				gotMut, err := dfxEvalUnhandledCyclesAssertionWithPrior(mutNoOr, rows, nil, wantWin24h)
+				if err != nil {
+					t.Fatalf("%s (mutated no OR): %v", name, err)
+				}
+				if len(gotMut) != 0 {
+					t.Fatalf("%s dropping OR clause unexpectedly caught expired multi-row duplicate: %v", name, gotMut)
+				}
+			}
+			postCommitted, postCyc, _, err := evalTrajectoryPostOps(trajRun.post, rows, nil, wantWin24h)
+			if err != nil {
+				t.Fatalf("evalTrajectoryPostOps: %v", err)
+			}
+			if postCommitted || !slices.Equal(postCyc["s_exp_dup"], []string{"span_in_trajectory_more_than_once"}) {
+				t.Fatalf("post_operations = (committed=%v, cyc=%v), want committed=false s_exp_dup:[span_in_trajectory_more_than_once]", postCommitted, postCyc)
+			}
+		})
+
+		// Bounded lookback alignment: stg_spans_dedup uses an 8-day lookback before
+		// window_start (so [window_start - 8d, window_start) is a superset of
+		// [context_start - 7d, context_start) and eliminates the (7d, 8d]
+		// admission/suppression/resurrection band), while trajectory and assertions
+		// use the 7-day lookback before context_start.
+		t.Run("bounded_prior_lookback_window_and_8_day_staging_alignment", func(t *testing.T) {
+			run24hTS := run2TS.Add(24 * time.Hour)
+			wantWin24h := wantWin2.Add(24 * time.Hour) // context_start = 2026-12-30 09:00Z
+			contextStart24h := wantWin24h.Add(-24 * time.Hour)
+			within7dTS := contextStart24h.Add(-6 * 24 * time.Hour)
+			beyond7dTS := contextStart24h.Add(-8 * 24 * time.Hour)
+
+			// 1. stg_spans_dedup 8-day lookback: 6d, 7d12h, and exact 8d boundary are
+			// suppressed; 9d (outside 8-day lookback) is not.
+			for _, tc := range []struct {
+				name    string
+				age     time.Duration
+				wantLen int
+			}{
+				{name: "6d_suppressed", age: 6 * 24 * time.Hour, wantLen: 1},
+				{name: "7d12h_suppressed", age: 7*24*time.Hour + 12*time.Hour, wantLen: 1},
+				{name: "8d_boundary_suppressed", age: 8 * 24 * time.Hour, wantLen: 1},
+				{name: "9d_admitted", age: 9 * 24 * time.Hour, wantLen: 2},
+			} {
+				got := stageSpansStep(
+					t,
+					wantWin2,
+					[]dfxSpanRow{{traceID: "t_lb", serviceName: "svc", spanID: "s_" + tc.name, startTime: wantWin2.Add(-tc.age), rawInput: dfxInt64(10)}},
+					[]dfxSpanRow{{traceID: "t_lb", serviceName: "svc", spanID: "s_" + tc.name, startTime: rowBTS, rawInput: dfxInt64(10)}},
+				)
+				if len(got) != tc.wantLen {
+					t.Fatalf("stg_spans_dedup %s kept %d rows, want %d", tc.name, len(got), tc.wantLen)
+				}
+			}
+
+			// 2. Exact (7d, 8d] redelivery timeline: Row A (Dec 01 00:30Z) and Row B
+			// (Dec 08 01:30Z, 7d 1h later) arriving at W1 = Dec 08 01:00Z must be
+			// rejected at staging with zero 24-hour resurrection at W2 = Dec 09 01:00Z.
+			tDec01 := time.Date(2026, 12, 1, 0, 30, 0, 0, time.UTC)
+			tDec08 := time.Date(2026, 12, 8, 1, 30, 0, 0, time.UTC)
+			w1 := time.Date(2026, 12, 8, 1, 0, 0, 0, time.UTC)
+			w2 := time.Date(2026, 12, 9, 1, 0, 0, 0, time.UTC)
+			r1Now := time.Date(2026, 12, 8, 4, 30, 0, 0, time.UTC)
+			r2Now := time.Date(2026, 12, 9, 4, 30, 0, 0, time.UTC)
+			priorA := []dfxSpanRow{
+				{traceID: "t_band", serviceName: "svc", spanID: "s_band", startTime: tDec01, inMart: true, isTokenLeaf: true, inputTokens: dfxInt64(100), rawInput: dfxInt64(100)},
+			}
+			rawBand := []dfxSpanRow{
+				{traceID: "t_band", serviceName: "svc", spanID: "s_band", startTime: tDec01, rawInput: dfxInt64(100)},
+				{traceID: "t_band", serviceName: "svc", spanID: "s_band", startTime: tDec08, rawInput: dfxInt64(100)},
+			}
+			stagedW1 := stageSpansStep(t, w1, priorA, rawBand)
+			if len(stagedW1) != 1 || !stagedW1[0].startTime.Equal(tDec01) {
+				t.Fatalf("(7d, 8d] redelivery at W1 staged %d rows (%+v), want only Row A", len(stagedW1), stagedW1)
+			}
+			stateW1, resW1 := runDAGStep(t, r1Now, true, nil, true, stagedW1, false)
+			if !resW1.committed || resW1.violatingSpanCnt != 0 {
+				t.Fatalf("W1 run = %+v, want committed=true viol=0", resW1)
+			}
+			stagedW2 := stageSpansStep(t, w2, stateW1, rawBand)
+			stateW2, resW2 := runDAGStep(t, r2Now, true, &resW1.windowStart, resW1.committed, stagedW2, false)
+			if !resW2.committed || resW2.violatingSpanCnt != 0 || len(stateW2) != 1 || !stateW2[0].inMart {
+				t.Fatalf("W2 (+24h) run = (res=%+v, rows=%d), want committed=true viol=0 1 row (zero resurrection)", resW2, len(stateW2))
+			}
+
+			// 3. Trajectory mart + cycle assertion: 6d prior suppresses, 8d prior does not.
+			rows6d := []dfxSpanRow{
+				{traceID: "t_lb6", serviceName: "svc", spanID: "s_6d", startTime: within7dTS, inMart: true, isTokenLeaf: true, inputTokens: dfxInt64(10), rawInput: dfxInt64(10)},
+				{traceID: "t_lb6", serviceName: "svc", spanID: "s_6d", startTime: rowBTS, inMart: false, rawInput: dfxInt64(10)},
+			}
+			state6d, res6d := runDAGStep(t, run24hTS, true, nil, true, rows6d, false)
+			if !res6d.committed || state6d[1].inMart || res6d.touchedTraceCnt != 0 {
+				t.Fatalf("6d prior DAG step = (res=%+v, RowB.inMart=%v), want committed=true RowB.inMart=false touched=0", res6d, state6d[1].inMart)
+			}
+
+			rows8d := []dfxSpanRow{
+				{traceID: "t_lb8", serviceName: "svc", spanID: "s_8d", startTime: beyond7dTS, inMart: false, rawInput: dfxInt64(10)},
+				{traceID: "t_lb8", serviceName: "svc", spanID: "s_8d", startTime: rowBTS, inMart: false, rawInput: dfxInt64(10)},
+			}
+			state8d, res8d := runDAGStep(t, run24hTS, true, nil, true, rows8d, false)
+			if !res8d.committed || !state8d[1].inMart || res8d.touchedTraceCnt != 1 {
+				t.Fatalf("8d prior DAG step = (res=%+v, RowB.inMart=%v), want committed=true RowB.inMart=true touched=1", res8d, state8d[1].inMart)
+			}
+		})
+
+		// In-context [context_start, window_start) duplicate self-healing across
+		// backdated --vars=run_timestamp backfills and post-upgrade runs:
+		//   1. Two copies 2 seconds apart around backfill window_start (08:59:59Z
+		//      and 09:00:01Z) after staging drops 09:00:01Z self-heal cleanly.
+		//   2. Single stale later mart copy (09:00:01Z) with earlier staged copy
+		//      (08:59:59Z) self-heals via branch 2 (s.start_time < m.start_time).
+		//   3. Same-timestamp duplicate mart rows in [context_start, window_start)
+		//      self-heal via branch 3 (HAVING COUNT(*) > 1).
+		//   4. Healthy quiescent traces and expired protected rows absent from
+		//      stg_spans_dedup are never spuriously touched.
+		t.Run("in_context_2s_apart_backfill_and_same_timestamp_duplicates_self_heal", func(t *testing.T) {
+			touchedSQL := dashJoin(trajRun.find("temp table touched_traces").toks[5:])
+			parseTouchedMut := func(t *testing.T, label, sql string) *dashQuery {
+				t.Helper()
+				q, err := dashParseSQL(sql)
+				if err != nil {
+					t.Fatalf("parse mutated touched_traces (%s): %v", label, err)
+				}
+				return q
+			}
+
+			// Mutants isolating the two new in-context self-heal predicates:
+			//   - noEarlierStagedQ: drops OR EXISTS (s.start_time < m.start_time) from branch 2
+			//   - noDupCountBranchQ: drops branch 3 (HAVING COUNT(*) > 1)
+			//   - neitherInContextQ: drops both (pre-R5 behavior)
+			orEarlierNeedle := " OR EXISTS ( SELECT 1 FROM ref." + dfxStaging + " AS S WHERE S . START_TIME >= CONTEXT_START AND S . START_TIME < M . START_TIME AND S . TRACE_ID = M . TRACE_ID AND S . SERVICE_NAME IS NOT DISTINCT FROM M . SERVICE_NAME AND S . SPAN_ID = M . SPAN_ID )"
+			if !strings.Contains(touchedSQL, orEarlierNeedle) {
+				t.Fatalf("touched_traces SQL missing earlier-staged clause:\n%s", touchedSQL)
+			}
+			lastUnion := strings.LastIndex(touchedSQL, " UNION DISTINCT ")
+			if lastUnion < 0 {
+				t.Fatalf("touched_traces SQL missing branch 3 UNION DISTINCT:\n%s", touchedSQL)
+			}
+			noEarlierStagedQ := parseTouchedMut(t, "no_earlier_staged", strings.Replace(touchedSQL, orEarlierNeedle, "", 1))
+			noDupCountBranchQ := parseTouchedMut(t, "no_dup_count_branch", touchedSQL[:lastUnion])
+			neitherInContextQ := parseTouchedMut(t, "neither_in_context", strings.Replace(touchedSQL[:lastUnion], orEarlierNeedle, "", 1))
+
+			// 1. Exact 2-seconds-apart backfill scenario: Row A (08:59:59Z) and
+			// Row B (09:00:01Z) both sit in the mart; backfill at window_start =
+			// 09:00:00Z drops Row B from stg_spans_dedup while Row A stays inside
+			// [context_start, window_start). prior_dominated_spans is empty.
+			twoSecRows := []dfxSpanRow{
+				{
+					traceID: "t_2s", serviceName: "svc", spanID: "s1",
+					startTime: rowATS, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(100), rawInput: dfxInt64(100),
+				},
+				{
+					traceID: "t_2s", serviceName: "svc", spanID: "s1",
+					startTime: rowBTS, notInStaged: true, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(100), rawInput: dfxInt64(100),
+				},
+			}
+			// Verify staging at wantWin2 (09:00:00Z) indeed drops Row B when both are raw.
+			staged2s := stageSpansStep(t, wantWin2, twoSecRows[:1], []dfxSpanRow{
+				{traceID: "t_2s", serviceName: "svc", spanID: "s1", startTime: rowATS, rawInput: dfxInt64(100)},
+				{traceID: "t_2s", serviceName: "svc", spanID: "s1", startTime: rowBTS, rawInput: dfxInt64(100)},
+			})
+			if len(staged2s) != 1 || !staged2s[0].startTime.Equal(rowATS) {
+				t.Fatalf("2s staging kept %+v, want only Row A (%v)", staged2s, rowATS)
+			}
+			healed2s, res2s := runDAGStep(t, run2TS, true, nil, true, twoSecRows, false)
+			if !res2s.committed || res2s.violatingSpanCnt != 0 || res2s.touchedTraceCnt != 1 || !healed2s[0].inMart || healed2s[1].inMart {
+				t.Fatalf("2s backfill self-heal = (res=%+v, RowA=%v, RowB=%v), want committed=true viol=0 touched=1 RowA=true RowB=false",
+					res2s, healed2s[0].inMart, healed2s[1].inMart)
+			}
+			// Mutant proof: without either in-context branch, the 2s backfill deadlocks.
+			mutState2s, mutRes2s := runDAGStepWith(t, run2TS, true, nil, true, twoSecRows, false, spansQualify, false, neitherInContextQ)
+			if mutRes2s.committed || mutRes2s.touchedTraceCnt != 0 || !mutState2s[0].inMart || !mutState2s[1].inMart ||
+				!slices.Equal(mutRes2s.cycleViolations["s1"], []string{"span_in_trajectory_more_than_once"}) {
+				t.Fatalf("mutant without in-context self-heal unexpectedly avoided deadlock: res=%+v RowA=%v RowB=%v",
+					mutRes2s, mutState2s[0].inMart, mutState2s[1].inMart)
+			}
+
+			// 2. Single stale later mart row (09:00:01Z) with earlier staged row
+			// (08:59:59Z): COUNT(*) == 1 in mart, so branch 2 (s.start_time <
+			// m.start_time) is the sole trigger that replaces Row B with Row A.
+			staleLaterRows := []dfxSpanRow{
+				{
+					traceID: "t_late_only", serviceName: "svc", spanID: "s1",
+					startTime: rowATS, inMart: false, rawInput: dfxInt64(100),
+				},
+				{
+					traceID: "t_late_only", serviceName: "svc", spanID: "s1",
+					startTime: rowBTS, notInStaged: true, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(999), rawInput: dfxInt64(999),
+				},
+			}
+			healedLate, resLate := runDAGStep(t, run2TS, true, nil, true, staleLaterRows, false)
+			if !resLate.committed || resLate.touchedTraceCnt != 1 || !healedLate[0].inMart || healedLate[1].inMart {
+				t.Fatalf("stale-later self-heal = (res=%+v, RowA=%v, RowB=%v), want committed=true touched=1 RowA=true RowB=false",
+					resLate, healedLate[0].inMart, healedLate[1].inMart)
+			}
+			// Mutant proof: dropping s.start_time < m.start_time fails to touch t_late_only.
+			mutLate, mutResLate := runDAGStepWith(t, run2TS, true, nil, true, staleLaterRows, false, spansQualify, false, noEarlierStagedQ)
+			if mutResLate.touchedTraceCnt != 0 || mutLate[0].inMart || !mutLate[1].inMart {
+				t.Fatalf("mutant dropping earlier-staged clause unexpectedly healed t_late_only: res=%+v RowA=%v RowB=%v",
+					mutResLate, mutLate[0].inMart, mutLate[1].inMart)
+			}
+
+			// 3. Same-timestamp duplicate mart rows in [context_start, window_start):
+			// s.start_time < m.start_time is FALSE, so branch 3 (HAVING COUNT(*) > 1)
+			// is the sole trigger that self-heals t_same_ts.
+			sameTS := time.Date(2026, 12, 30, 8, 30, 0, 0, time.UTC)
+			sameTSRows := []dfxSpanRow{
+				{
+					traceID: "t_same_ts", serviceName: "svc", spanID: "s1",
+					startTime: sameTS, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(75), rawInput: dfxInt64(75),
+				},
+				{
+					traceID: "t_same_ts", serviceName: "svc", spanID: "s1",
+					startTime: sameTS, notInStaged: true, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(75), rawInput: dfxInt64(75),
+				},
+			}
+			healedSame, resSame := runDAGStep(t, run2TS, true, nil, true, sameTSRows, false)
+			if !resSame.committed || resSame.violatingSpanCnt != 0 || resSame.touchedTraceCnt != 1 || !healedSame[0].inMart || healedSame[1].inMart {
+				t.Fatalf("same-timestamp duplicate self-heal = (res=%+v, Row0=%v, Row1=%v), want committed=true viol=0 touched=1 Row0=true Row1=false",
+					resSame, healedSame[0].inMart, healedSame[1].inMart)
+			}
+			// Mutant proof: dropping branch 3 (HAVING COUNT(*) > 1) deadlocks on t_same_ts.
+			mutSame, mutResSame := runDAGStepWith(t, run2TS, true, nil, true, sameTSRows, false, spansQualify, false, noDupCountBranchQ)
+			if mutResSame.committed || mutResSame.touchedTraceCnt != 0 || !mutSame[0].inMart || !mutSame[1].inMart ||
+				!slices.Equal(mutResSame.cycleViolations["s1"], []string{"span_in_trajectory_more_than_once"}) {
+				t.Fatalf("mutant dropping HAVING COUNT(*) > 1 branch unexpectedly healed t_same_ts: res=%+v Row0=%v Row1=%v",
+					mutResSame, mutSame[0].inMart, mutSame[1].inMart)
+			}
+
+			// 4. Healthy quiescent trace in [context_start, window_start) + expired
+			// single-row protected trace absent from stg_spans_dedup: zero touches,
+			// both untouched, committed=true.
+			quiescentRows := []dfxSpanRow{
+				{
+					traceID: "t_healthy", serviceName: "svc", spanID: "s_ok",
+					startTime: sameTS, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(30), rawInput: dfxInt64(30),
+				},
+				{
+					traceID: "t_exp_single", serviceName: "svc", spanID: "s_exp",
+					startTime: sameTS, notInStaged: true, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(40), rawInput: dfxInt64(40),
+				},
+			}
+			qState, qRes := runDAGStep(t, run2TS, true, nil, true, quiescentRows, false)
+			if !qRes.committed || qRes.touchedTraceCnt != 0 || !qState[0].inMart || !qState[1].inMart {
+				t.Fatalf("quiescent healthy + expired single = (res=%+v, healthy=%v, expired=%v), want committed=true touched=0 both inMart",
+					qRes, qState[0].inMart, qState[1].inMart)
+			}
+
+			// 5. Expired protected multi-row duplicate absent from stg_spans_dedup:
+			// NOT touched/deleted by incremental DELETE, and fails closed on
+			// span_in_trajectory_more_than_once for manual remediation.
+			expiredDupRows := []dfxSpanRow{
+				{
+					traceID: "t_exp_dup", serviceName: "svc", spanID: "s_exp_dup",
+					startTime: sameTS, notInStaged: true, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(25), rawInput: dfxInt64(25),
+				},
+				{
+					traceID: "t_exp_dup", serviceName: "svc", spanID: "s_exp_dup",
+					startTime: sameTS.Add(time.Second), notInStaged: true, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(25), rawInput: dfxInt64(25),
+				},
+			}
+			expState, expRes := runDAGStepWith(t, run2TS, true, nil, true, expiredDupRows, false, spansQualify, false, nil)
+			if expRes.committed || expRes.touchedTraceCnt != 0 || !expState[0].inMart || !expState[1].inMart ||
+				!slices.Equal(expRes.cycleViolations["s_exp_dup"], []string{"span_in_trajectory_more_than_once"}) {
+				t.Fatalf("expired protected multi-row duplicate = (res=%+v, row0=%v, row1=%v), want committed=false touched=0 both preserved + violation",
+					expRes, expState[0].inMart, expState[1].inMart)
+			}
+		})
+
+		// Full refresh emits an empty typed prior_dominated_spans table (LIMIT 0,
+		// 0 rows, no scan of stg_spans_dedup) and rebuilds touched_traces +
+		// trajectory_rows cleanly through post_operations, while invalid
+		// WHERE-without-FROM or non-zero LIMIT queries are rejected.
+		t.Run("full_refresh_emits_empty_prior_dominated_spans_and_rebuilds", func(t *testing.T) {
+			epoch := time.Unix(0, 0).UTC()
+			rows := []dfxSpanRow{
+				{traceID: "t_full", serviceName: "svc", spanID: "s_full", startTime: rowBTS, rawInput: dfxInt64(42)},
+			}
+			gotPrior, err := dfxEvalPriorDominatedQuery(priorDomFullQ, rows, epoch)
+			if err != nil {
+				t.Fatalf("dfxEvalPriorDominatedQuery (full): %v", err)
+			}
+			if len(gotPrior) != 0 {
+				t.Fatalf("full refresh prior_dominated_spans = %+v, want empty", gotPrior)
+			}
+			if _, err := dashParseSQL("SELECT CAST(NULL AS STRING) AS trace_id, CAST(NULL AS STRING) AS service_name, CAST(NULL AS STRING) AS span_id WHERE FALSE"); err == nil || !strings.Contains(err.Error(), "Query without FROM clause cannot have a WHERE clause") {
+				t.Fatalf("tableless WHERE FALSE err = %v, want Query without FROM clause cannot have a WHERE clause", err)
+			}
+			limitOneQ, err := dashParseSQL("SELECT CAST(NULL AS STRING) AS trace_id, CAST(NULL AS STRING) AS service_name, CAST(NULL AS STRING) AS span_id LIMIT 1")
+			if err != nil {
+				t.Fatalf("parse LIMIT 1 query: %v", err)
+			}
+			if _, err := dfxEvalPriorDominatedQuery(limitOneQ, rows, epoch); err == nil {
+				t.Fatal("dfxEvalPriorDominatedQuery unexpectedly accepted tableless LIMIT 1")
+			}
+			fullState, resFull := runDAGStep(t, run2TS, false, nil, true, rows, false)
+			if !resFull.windowStart.Equal(epoch) || !resFull.committed || resFull.materializedCnt != 1 || resFull.violatingSpanCnt != 0 || !fullState[0].inMart {
+				t.Fatalf("full refresh DAG step = (res=%+v, inMart=%v), want window=epoch committed=true mat=1 viol=0 inMart=true", resFull, fullState[0].inMart)
+			}
+		})
+
+		// Removing spans CTE QUALIFY must emit duplicate mart rows in runDAGStep
+		// instead of being masked by the test harness, triggering
+		// span_in_trajectory_more_than_once and blocking commit.
+		t.Run("missing_spans_qualify_emits_duplicate_mart_rows", func(t *testing.T) {
+			dupRows := []dfxSpanRow{
+				{traceID: "t_noq", serviceName: "svc", spanID: "s_dup", startTime: rowBTS, endTime: rowBTS.Add(2 * time.Second), spanName: "a", durationNano: 2000, rawInput: dfxInt64(10)},
+				{traceID: "t_noq", serviceName: "svc", spanID: "s_dup", startTime: rowBTS.Add(time.Second), endTime: rowBTS.Add(5 * time.Second), spanName: "b", durationNano: 4000, rawInput: dfxInt64(10)},
+			}
+			stateNoQ, resNoQ := runDAGStepWith(t, run2TS, true, nil, true, dupRows, false, nil, false, nil)
+			if !stateNoQ[0].inMart || !stateNoQ[1].inMart || resNoQ.materializedCnt != 2 {
+				t.Fatalf("without spans QUALIFY expected both duplicates emitted (mat=2), got Row0=%v Row1=%v mat=%d", stateNoQ[0].inMart, stateNoQ[1].inMart, resNoQ.materializedCnt)
+			}
+			if resNoQ.committed || !slices.Equal(resNoQ.cycleViolations["s_dup"], []string{"span_in_trajectory_more_than_once"}) {
+				t.Fatalf("without spans QUALIFY = (committed=%v, cyc=%v), want committed=false s_dup:[span_in_trajectory_more_than_once]", resNoQ.committed, resNoQ.cycleViolations)
+			}
+		})
+	})
 }
 
 // dfxSpanRow models a staged/emitted trajectory span row for testing the
@@ -708,6 +1917,10 @@ type dfxSpanRow struct {
 	spanID              string
 	parentSpanID        string
 	startTime           time.Time
+	endTime             time.Time
+	spanName            string
+	durationNano        int64
+	notInStaged         bool
 	inMart              bool
 	isTokenLeaf         bool
 	inputTokens         *int64
@@ -720,6 +1933,216 @@ type dfxSpanRow struct {
 	rawReasoning        *int64
 	rawCacheRead        *int64
 	rawCacheCreation    *int64
+}
+
+// dfxApplyStagedQualifyIndices evaluates the staged/spans CTE's
+// QUALIFY ROW_NUMBER() OVER (PARTITION BY trace_id, service_name, span_id
+// ORDER BY ...) = 1 clause and returns the winning indices into rows. If
+// qualifyToks is empty, every row index is returned untouched so SQL mutations
+// removing QUALIFY surface duplicates instead of masking them.
+func dfxApplyStagedQualifyIndices(rows []dfxSpanRow, qualifyToks []dashTok) ([]int, error) {
+	if len(qualifyToks) == 0 {
+		out := make([]int, len(rows))
+		for i := range rows {
+			out[i] = i
+		}
+		return out, nil
+	}
+	joined := dfxJoinWithout(qualifyToks, "s")
+	const prefix = "ROW_NUMBER ( ) OVER ( PARTITION BY TRACE_ID , SERVICE_NAME , SPAN_ID ORDER BY "
+	const suffix = " ) = 1"
+	if !strings.HasPrefix(joined, prefix) || !strings.HasSuffix(joined, suffix) {
+		return nil, fmt.Errorf("unsupported staged QUALIFY clause %q", joined)
+	}
+	orderBody := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(joined, prefix), suffix))
+	type orderTerm struct {
+		col  string
+		desc bool
+	}
+	var terms []orderTerm
+	for _, rawPart := range strings.Split(orderBody, ",") {
+		fields := strings.Fields(strings.TrimSpace(rawPart))
+		if len(fields) < 1 || len(fields) > 2 {
+			return nil, fmt.Errorf("unsupported ORDER BY term %q in staged QUALIFY", rawPart)
+		}
+		term := orderTerm{col: fields[0]}
+		if len(fields) == 2 {
+			switch fields[1] {
+			case "ASC":
+				term.desc = false
+			case "DESC":
+				term.desc = true
+			default:
+				return nil, fmt.Errorf("unsupported ORDER BY direction %q in staged QUALIFY", fields[1])
+			}
+		}
+		switch term.col {
+		case "START_TIME", "END_TIME", "SPAN_NAME", "DURATION_NANO":
+		default:
+			return nil, fmt.Errorf("unsupported ORDER BY column %q in staged QUALIFY", term.col)
+		}
+		terms = append(terms, term)
+	}
+	if len(terms) == 0 {
+		return nil, fmt.Errorf("staged QUALIFY ORDER BY has no terms")
+	}
+
+	lessByTerms := func(a, b dfxSpanRow) bool {
+		for _, term := range terms {
+			var cmp int
+			switch term.col {
+			case "START_TIME":
+				cmp = a.startTime.Compare(b.startTime)
+			case "END_TIME":
+				cmp = a.endTime.Compare(b.endTime)
+			case "SPAN_NAME":
+				cmp = strings.Compare(a.spanName, b.spanName)
+			case "DURATION_NANO":
+				switch {
+				case a.durationNano < b.durationNano:
+					cmp = -1
+				case a.durationNano > b.durationNano:
+					cmp = 1
+				}
+			}
+			if cmp != 0 {
+				if term.desc {
+					return cmp > 0
+				}
+				return cmp < 0
+			}
+		}
+		return false
+	}
+
+	var keyOrder []string
+	winnerIdxByKey := map[string]int{}
+	for i, r := range rows {
+		key := r.traceID + "|" + r.serviceName + "|" + r.spanID
+		curIdx, exists := winnerIdxByKey[key]
+		if !exists {
+			keyOrder = append(keyOrder, key)
+			winnerIdxByKey[key] = i
+			continue
+		}
+		if lessByTerms(r, rows[curIdx]) {
+			winnerIdxByKey[key] = i
+		}
+	}
+	out := make([]int, 0, len(keyOrder))
+	for _, key := range keyOrder {
+		out = append(out, winnerIdxByKey[key])
+	}
+	return out, nil
+}
+
+// dfxApplyStagedQualify evaluates the staged CTE's QUALIFY ROW_NUMBER() OVER
+// (PARTITION BY trace_id, service_name, span_id ORDER BY ...) = 1 clause from
+// its parsed SQL tokens. If qualifyToks is empty, rows are returned untouched
+// so SQL mutations removing QUALIFY surface cross-window duplicates.
+func dfxApplyStagedQualify(rows []dfxSpanRow, qualifyToks []dashTok) ([]dfxSpanRow, error) {
+	idxs, err := dfxApplyStagedQualifyIndices(rows, qualifyToks)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]dfxSpanRow, 0, len(idxs))
+	for _, idx := range idxs {
+		out = append(out, rows[idx])
+	}
+	return out, nil
+}
+
+// dfxEvalPriorDominatedQuery evaluates the pre_operations CREATE TEMP TABLE
+// prior_dominated_spans query AST against staged and mart rows (or evaluates
+// the tableless LIMIT 0 empty-typed query emitted on full refresh, rejecting
+// invalid WHERE-without-FROM or non-zero LIMIT queries).
+func dfxEvalPriorDominatedQuery(q *dashQuery, rows []dfxSpanRow, win time.Time) ([]dfxSpanRow, error) {
+	if q == nil || len(q.branches) != 1 {
+		return nil, errors.New("prior_dominated_spans query must have 1 outer branch")
+	}
+	if len(q.ctes) == 0 && len(q.branches[0].clauses["FROM"]) == 0 {
+		if _, hasWhere := q.branches[0].clauses["WHERE"]; hasWhere {
+			return nil, errors.New("Query without FROM clause cannot have a WHERE clause")
+		}
+		if gotLimit := dashJoin(q.branches[0].clauses["LIMIT"]); gotLimit != "0" {
+			return nil, fmt.Errorf("tableless prior_dominated_spans LIMIT is %q, want %q", gotLimit, "0")
+		}
+		return nil, nil
+	}
+	candCTE := dfxCTE(q, "prior_candidates")
+	if candCTE == nil || len(candCTE.branches) == 0 {
+		return nil, errors.New("prior_dominated_spans missing prior_candidates CTE")
+	}
+	contextStart := win.Add(-24 * time.Hour)
+	baseEnv := map[string]any{
+		"window_start":                       win,
+		"context_start":                      contextStart,
+		"__staged_rows__":                    rows,
+		dfxSharedWindowExpr:                  win,
+		strings.ToUpper(dfxSharedWindowExpr): win,
+		"( SELECT RW . WINDOW_START FROM REF . STG_RUN_WINDOW AS RW )": win,
+	}
+	type key struct{ traceID, serviceName, spanID string }
+	seenCand := map[key]bool{}
+	var candidates []dfxSpanRow
+	for _, br := range candCTE.branches {
+		fromRef := strings.ToLower(strings.ReplaceAll(dashJoin(br.clauses["FROM"]), " ", ""))
+		whereToks := br.clauses["WHERE"]
+		for _, r := range rows {
+			switch fromRef {
+			case "ref." + dfxStaging:
+				if r.notInStaged {
+					continue
+				}
+			case "self", "ref." + dfxTraj:
+				if !r.inMart {
+					continue
+				}
+			default:
+				return nil, fmt.Errorf("unsupported prior_candidates FROM %q", fromRef)
+			}
+			env := maps.Clone(baseEnv)
+			env["start_time"] = r.startTime
+			env["trace_id"] = r.traceID
+			env["service_name"] = r.serviceName
+			env["span_id"] = r.spanID
+			keep := true
+			if len(whereToks) > 0 {
+				var err error
+				keep, err = dfxEvalBoolToks(whereToks, env)
+				if err != nil {
+					return nil, fmt.Errorf("evaluating prior_candidates WHERE: %w", err)
+				}
+			}
+			if !keep {
+				continue
+			}
+			k := key{r.traceID, r.serviceName, r.spanID}
+			if !seenCand[k] {
+				seenCand[k] = true
+				candidates = append(candidates, dfxSpanRow{traceID: r.traceID, serviceName: r.serviceName, spanID: r.spanID})
+			}
+		}
+	}
+	outerWhere := q.branches[0].clauses["WHERE"]
+	var dominated []dfxSpanRow
+	for _, c := range candidates {
+		env := maps.Clone(baseEnv)
+		env["k.trace_id"] = c.traceID
+		env["k.service_name"] = c.serviceName
+		env["k.span_id"] = c.spanID
+		env["trace_id"] = c.traceID
+		env["service_name"] = c.serviceName
+		env["span_id"] = c.spanID
+		ok, err := dfxEvalBoolToks(outerWhere, env)
+		if err != nil {
+			return nil, fmt.Errorf("evaluating prior_dominated_spans WHERE: %w", err)
+		}
+		if ok {
+			dominated = append(dominated, c)
+		}
+	}
+	return dominated, nil
 }
 
 func dfxInt64(v int64) *int64 { return &v }
@@ -891,6 +2314,14 @@ func dfxEvalBoolToks(toks []dashTok, env map[string]any) (bool, error) {
 			}
 			return t.text, nil
 		}
+		if t.up == "COUNT" && pos+3 < len(toks) && toks[pos+1].is("(") && toks[pos+2].is("*") && toks[pos+3].is(")") {
+			val, ok := env["__group_count__"]
+			if !ok {
+				return nil, errors.New("COUNT(*) used without __group_count__ in AST evaluator")
+			}
+			pos += 4
+			return val, nil
+		}
 		if t.up == "EXISTS" && pos+1 < len(toks) && toks[pos+1].is("(") {
 			closeIdx, err := findMatchingClose(pos + 1)
 			if err != nil {
@@ -911,16 +2342,39 @@ func dfxEvalBoolToks(toks []dashTok, env map[string]any) (bool, error) {
 				return nil, fmt.Errorf("EXISTS subquery FROM %q must end with AS <alias>", dashJoin(fromToks))
 			}
 			alias := strings.ToLower(fromToks[len(fromToks)-1].text)
+			tableRef := strings.ToLower(strings.ReplaceAll(dashJoin(fromToks[:len(fromToks)-2]), " ", ""))
 			subWhere := sb.clauses["WHERE"]
-			rowsVal, ok := env["__mart_rows__"]
-			if !ok {
-				return nil, errors.New("missing __mart_rows__ in environment for EXISTS subquery")
+			var rowSetKey string
+			switch tableRef {
+			case "touched_traces":
+				rowSetKey = "__touched_rows__"
+			case "prior_dominated_spans":
+				rowSetKey = "__prior_dominated_rows__"
+			case "staged":
+				rowSetKey = "__staged_filtered_rows__"
+			case "ref." + dfxStaging:
+				rowSetKey = "__staged_rows__"
+			case "self":
+				if isStaged, _ := env["__self_is_staged__"].(bool); isStaged {
+					rowSetKey = "__staged_rows__"
+				} else {
+					rowSetKey = "__mart_rows__"
+				}
+			default:
+				rowSetKey = "__mart_rows__"
 			}
-			martRows, ok := rowsVal.([]dfxSpanRow)
+			rowsVal, ok := env[rowSetKey]
 			if !ok {
-				return nil, errors.New("__mart_rows__ has unexpected type")
+				return nil, fmt.Errorf("missing %s in environment for EXISTS subquery on %q", rowSetKey, tableRef)
 			}
-			for _, mr := range martRows {
+			subRows, ok := rowsVal.([]dfxSpanRow)
+			if !ok {
+				return nil, fmt.Errorf("%s has unexpected type", rowSetKey)
+			}
+			for _, mr := range subRows {
+				if rowSetKey == "__staged_rows__" && mr.notInStaged {
+					continue
+				}
 				subEnv := maps.Clone(env)
 				subEnv[alias+".trace_id"] = mr.traceID
 				subEnv[alias+".service_name"] = mr.serviceName
@@ -931,9 +2385,13 @@ func dfxEvalBoolToks(toks []dashTok, env map[string]any) (bool, error) {
 				subEnv[alias+".input_tokens"] = mr.inputTokens
 				subEnv[alias+".output_tokens"] = mr.outputTokens
 				subEnv[alias+".reasoning_tokens"] = mr.reasoningTokens
+				subEnv[alias+".cache_read_tokens"] = mr.cacheReadTokens
+				subEnv[alias+".cache_creation_tokens"] = mr.cacheCreationTokens
 				subEnv[alias+".raw_input_tokens"] = mr.rawInput
 				subEnv[alias+".raw_output_tokens"] = mr.rawOutput
 				subEnv[alias+".raw_reasoning_tokens"] = mr.rawReasoning
+				subEnv[alias+".raw_cache_read_tokens"] = mr.rawCacheRead
+				subEnv[alias+".raw_cache_creation_tokens"] = mr.rawCacheCreation
 				matched, err := dfxEvalBoolToks(subWhere, subEnv)
 				if err != nil {
 					return nil, err
@@ -957,31 +2415,40 @@ func dfxEvalBoolToks(toks []dashTok, env map[string]any) (bool, error) {
 					break
 				}
 			}
-			if commaIdx < 0 || commaIdx+4 != closeIdx || toks[commaIdx+1].up != "INTERVAL" || toks[commaIdx+3].up != "HOUR" {
+			if commaIdx < 0 || commaIdx+4 != closeIdx || toks[commaIdx+1].up != "INTERVAL" {
 				return nil, fmt.Errorf("unsupported TIMESTAMP_SUB call %q", dashJoin(toks[pos:closeIdx+1]))
 			}
-			hrs, err := strconv.Atoi(toks[commaIdx+2].text)
+			var unit time.Duration
+			switch toks[commaIdx+3].up {
+			case "HOUR":
+				unit = time.Hour
+			case "DAY":
+				unit = 24 * time.Hour
+			default:
+				return nil, fmt.Errorf("unsupported TIMESTAMP_SUB unit %q in %q", toks[commaIdx+3].text, dashJoin(toks[pos:closeIdx+1]))
+			}
+			amount, err := strconv.Atoi(toks[commaIdx+2].text)
 			if err != nil {
 				return nil, err
 			}
 			baseToks := toks[pos+2 : commaIdx]
-			var baseTime time.Time
-			if v, ok := env[dashJoin(baseToks)]; ok {
-				if bt, ok := v.(time.Time); ok {
-					baseTime = bt
-				}
-			} else if len(baseToks) == 1 {
-				if v, ok := env[strings.ToLower(baseToks[0].text)]; ok {
-					if bt, ok := v.(time.Time); ok {
-						baseTime = bt
-					}
-				}
+			savedToks, savedPos := toks, pos
+			toks, pos = baseToks, 0
+			baseVal, err := parseVal()
+			consumed := pos == len(toks)
+			toks, pos = savedToks, savedPos
+			if err != nil {
+				return nil, fmt.Errorf("unknown base timestamp %q in TIMESTAMP_SUB: %w", dashJoin(baseToks), err)
 			}
-			if baseTime.IsZero() {
-				return nil, fmt.Errorf("unknown base timestamp %q in TIMESTAMP_SUB", dashJoin(baseToks))
+			if !consumed {
+				return nil, fmt.Errorf("trailing tokens in TIMESTAMP_SUB base expression %q", dashJoin(baseToks))
+			}
+			baseTime, ok := baseVal.(time.Time)
+			if !ok || baseTime.IsZero() {
+				return nil, fmt.Errorf("base expression %q in TIMESTAMP_SUB evaluated to %T, want non-zero time.Time", dashJoin(baseToks), baseVal)
 			}
 			pos = closeIdx + 1
-			return baseTime.Add(-time.Duration(hrs) * time.Hour), nil
+			return baseTime.Add(-time.Duration(amount) * unit), nil
 		}
 		if t.up == "COALESCE" && pos+1 < len(toks) && toks[pos+1].is("(") {
 			closeIdx, err := findMatchingClose(pos + 1)
@@ -1254,26 +2721,33 @@ func dfxParseIfViolation(toks []dashTok) ([]dashTok, string, string, error) {
 
 // dfxEvalUnhandledCyclesAssertion parses sqlText (the rendered SQL of
 // assert_no_unhandled_cycles.sqlx or the first ASSERT NOT EXISTS query in
-// m_gen_ai_agent_trajectory's post_operations) and evaluates its staged CTE
-// (SELECT DISTINCT, FROM, WHERE), emitted CTE (FROM, WHERE, GROUP BY,
-// COUNT(*)), and outer SELECT (FROM staged LEFT JOIN emitted ON ..., WHERE,
-// and IF(...) violation expression) directly from the parsed SQL AST against
-// rows in the 24-hour context window anchored at windowStart.
+// m_gen_ai_agent_trajectory's post_operations) and evaluates its CTEs and
+// outer SELECT branches directly from the parsed SQL AST against rows in the
+// 24-hour context window anchored at windowStart.
 func dfxEvalUnhandledCyclesAssertion(sqlText string, rows []dfxSpanRow, windowStart time.Time) (map[string][]string, error) {
+	return dfxEvalUnhandledCyclesAssertionWithPrior(sqlText, rows, nil, windowStart)
+}
+
+func dfxEvalUnhandledCyclesAssertionWithPrior(sqlText string, rows, priorDominated []dfxSpanRow, windowStart time.Time) (map[string][]string, error) {
 	q, err := dashParseSQL(sqlText)
 	if err != nil {
 		return nil, fmt.Errorf("parsing unhandled cycles assertion SQL: %w", err)
 	}
 	stagedCTE := dfxCTE(q, "staged")
 	emittedCTE := dfxCTE(q, "emitted")
-	if stagedCTE == nil || len(stagedCTE.branches) != 1 || emittedCTE == nil || len(emittedCTE.branches) != 1 || len(q.branches) != 1 {
-		return nil, errors.New("expected staged and emitted CTEs and 1 final SELECT branch")
+	if stagedCTE == nil || len(stagedCTE.branches) != 1 || emittedCTE == nil || len(emittedCTE.branches) != 1 || (len(q.branches) != 1 && len(q.branches) != 2) {
+		return nil, errors.New("expected staged and emitted CTEs and 1 or 2 final SELECT branches")
 	}
 
 	contextStart := windowStart.Add(-24 * time.Hour)
+	if priorDominated == nil {
+		priorDominated = []dfxSpanRow{}
+	}
 	baseEnv := map[string]any{
 		"window_start":                       windowStart,
 		"context_start":                      contextStart,
+		"__staged_rows__":                    rows,
+		"__prior_dominated_rows__":           priorDominated,
 		dfxSharedWindowExpr:                  windowStart,
 		strings.ToUpper(dfxSharedWindowExpr): windowStart,
 		"( SELECT RW . WINDOW_START FROM REF . STG_RUN_WINDOW AS RW )": windowStart,
@@ -1297,55 +2771,7 @@ func dfxEvalUnhandledCyclesAssertion(sqlText string, rows []dfxSpanRow, windowSt
 		env[prefix+"raw_cache_creation_tokens"] = r.rawCacheCreation
 	}
 
-	// 1. Parse and evaluate staged CTE (SELECT DISTINCT ... FROM ref.stg_spans_dedup WHERE ...).
-	sb := stagedCTE.branches[0]
-	if len(sb.toks) < 2 || sb.toks[1].up != "DISTINCT" {
-		return nil, errors.New("staged CTE must use SELECT DISTINCT")
-	}
-	if gotFrom, wantFrom := dashJoin(sb.clauses["FROM"]), "ref."+dfxStaging; gotFrom != wantFrom {
-		return nil, fmt.Errorf("staged CTE FROM is %q, want %q", gotFrom, wantFrom)
-	}
-	stagedWhere := sb.clauses["WHERE"]
-	if len(stagedWhere) == 0 {
-		return nil, errors.New("staged CTE missing WHERE clause")
-	}
-	stagedKeySource := map[string]string{}
-	for _, it := range sb.items {
-		stagedKeySource[strings.ToLower(it.name)] = strings.ToLower(strings.ReplaceAll(dashJoin(it.body), " ", ""))
-	}
-	for _, keyCol := range []string{"trace_id", "service_name", "span_id"} {
-		if stagedKeySource[keyCol] == "" {
-			return nil, fmt.Errorf("staged CTE missing key item %s", keyCol)
-		}
-	}
-	type stagedRow struct {
-		traceID, serviceName, spanID string
-	}
-	var stagedRows []stagedRow
-	seenStaged := map[stagedRow]bool{}
-	for _, r := range rows {
-		env := maps.Clone(baseEnv)
-		bindRow(env, "", r)
-		bindRow(env, "s.", r)
-		keep, err := dfxEvalBoolToks(stagedWhere, env)
-		if err != nil {
-			return nil, fmt.Errorf("evaluating staged WHERE: %w", err)
-		}
-		if !keep {
-			continue
-		}
-		sr := stagedRow{
-			traceID:     fmt.Sprint(env[stagedKeySource["trace_id"]]),
-			serviceName: fmt.Sprint(env[stagedKeySource["service_name"]]),
-			spanID:      fmt.Sprint(env[stagedKeySource["span_id"]]),
-		}
-		if !seenStaged[sr] {
-			seenStaged[sr] = true
-			stagedRows = append(stagedRows, sr)
-		}
-	}
-
-	// 2. Parse and evaluate emitted CTE (SELECT ..., COUNT(*) AS emitted_rows FROM ref.m_gen_ai_agent_trajectory WHERE ... GROUP BY ...).
+	// 1. Parse and evaluate emitted CTE first (needed by prior_candidates in standalone assertion).
 	eb := emittedCTE.branches[0]
 	if gotFrom, wantFrom := dashJoin(eb.clauses["FROM"]), "ref."+dfxTraj; gotFrom != wantFrom {
 		return nil, fmt.Errorf("emitted CTE FROM is %q, want %q", gotFrom, wantFrom)
@@ -1440,7 +2866,172 @@ func dfxEvalUnhandledCyclesAssertion(sqlText string, rows []dfxSpanRow, windowSt
 		er.emittedRows++
 	}
 
-	// 3. Parse and evaluate outer SELECT (FROM staged LEFT JOIN emitted ON ... WHERE ...).
+	// 2. Parse and evaluate staged CTE (with optional staged_raw / prior_candidates /
+	// prior_dominated_spans CTE chain in standalone assert_no_unhandled_cycles.sqlx).
+	type stagedRow struct {
+		traceID, serviceName, spanID string
+	}
+	var stagedRows []stagedRow
+	if stagedRawCTE := dfxCTE(q, "staged_raw"); stagedRawCTE != nil {
+		if len(stagedRawCTE.branches) != 1 {
+			return nil, errors.New("staged_raw CTE must have 1 branch")
+		}
+		srb := stagedRawCTE.branches[0]
+		if len(srb.toks) < 2 || srb.toks[1].up != "DISTINCT" {
+			return nil, errors.New("staged_raw CTE must use SELECT DISTINCT")
+		}
+		if gotFrom := dashJoin(srb.clauses["FROM"]); gotFrom != "ref."+dfxStaging && gotFrom != "ref."+dfxStaging+" AS S" {
+			return nil, fmt.Errorf("staged_raw CTE FROM is %q, want %q or %q", gotFrom, "ref."+dfxStaging, "ref."+dfxStaging+" AS S")
+		}
+		srWhere := srb.clauses["WHERE"]
+		if len(srWhere) == 0 {
+			return nil, errors.New("staged_raw CTE missing WHERE clause")
+		}
+		seenRaw := map[stagedRow]bool{}
+		var stagedRawRows []stagedRow
+		for _, r := range rows {
+			if r.notInStaged {
+				continue
+			}
+			env := maps.Clone(baseEnv)
+			bindRow(env, "", r)
+			bindRow(env, "s.", r)
+			keep, err := dfxEvalBoolToks(srWhere, env)
+			if err != nil {
+				return nil, fmt.Errorf("evaluating staged_raw WHERE: %w", err)
+			}
+			if !keep {
+				continue
+			}
+			sr := stagedRow{traceID: r.traceID, serviceName: r.serviceName, spanID: r.spanID}
+			if !seenRaw[sr] {
+				seenRaw[sr] = true
+				stagedRawRows = append(stagedRawRows, sr)
+			}
+		}
+
+		// Evaluate prior_candidates and prior_dominated_spans CTEs from AST.
+		priorDomCTE := dfxCTE(q, "prior_dominated_spans")
+		if priorDomCTE == nil || len(priorDomCTE.branches) != 1 {
+			return nil, errors.New("expected prior_dominated_spans CTE alongside staged_raw")
+		}
+		candCTE := dfxCTE(q, "prior_candidates")
+		if candCTE == nil || len(candCTE.branches) == 0 {
+			return nil, errors.New("expected prior_candidates CTE alongside staged_raw")
+		}
+		seenCand := map[stagedRow]bool{}
+		var candidates []stagedRow
+		for _, cb := range candCTE.branches {
+			switch dashJoin(cb.clauses["FROM"]) {
+			case "STAGED_RAW":
+				for _, sr := range stagedRawRows {
+					if !seenCand[sr] {
+						seenCand[sr] = true
+						candidates = append(candidates, sr)
+					}
+				}
+			case "EMITTED":
+				for _, er := range emittedRows {
+					sr := stagedRow{traceID: er.traceID, serviceName: er.serviceName, spanID: er.spanID}
+					if !seenCand[sr] {
+						seenCand[sr] = true
+						candidates = append(candidates, sr)
+					}
+				}
+			default:
+				return nil, fmt.Errorf("unsupported prior_candidates FROM %q", dashJoin(cb.clauses["FROM"]))
+			}
+		}
+		pdWhere := priorDomCTE.branches[0].clauses["WHERE"]
+		var computedPriorDom []dfxSpanRow
+		for _, c := range candidates {
+			env := maps.Clone(baseEnv)
+			env["k.trace_id"] = c.traceID
+			env["k.service_name"] = c.serviceName
+			env["k.span_id"] = c.spanID
+			env["trace_id"] = c.traceID
+			env["service_name"] = c.serviceName
+			env["span_id"] = c.spanID
+			ok, err := dfxEvalBoolToks(pdWhere, env)
+			if err != nil {
+				return nil, fmt.Errorf("evaluating prior_dominated_spans WHERE: %w", err)
+			}
+			if ok {
+				computedPriorDom = append(computedPriorDom, dfxSpanRow{traceID: c.traceID, serviceName: c.serviceName, spanID: c.spanID})
+			}
+		}
+		baseEnv["__prior_dominated_rows__"] = computedPriorDom
+
+		sb := stagedCTE.branches[0]
+		if gotFrom := dashJoin(sb.clauses["FROM"]); gotFrom != "STAGED_RAW" && gotFrom != "STAGED_RAW AS S" {
+			return nil, fmt.Errorf("staged CTE FROM is %q, want STAGED_RAW [AS S]", gotFrom)
+		}
+		stagedWhere := sb.clauses["WHERE"]
+		for _, sr := range stagedRawRows {
+			env := maps.Clone(baseEnv)
+			env["s.trace_id"] = sr.traceID
+			env["s.service_name"] = sr.serviceName
+			env["s.span_id"] = sr.spanID
+			env["trace_id"] = sr.traceID
+			env["service_name"] = sr.serviceName
+			env["span_id"] = sr.spanID
+			keep, err := dfxEvalBoolToks(stagedWhere, env)
+			if err != nil {
+				return nil, fmt.Errorf("evaluating staged WHERE: %w", err)
+			}
+			if keep {
+				stagedRows = append(stagedRows, sr)
+			}
+		}
+	} else {
+		sb := stagedCTE.branches[0]
+		if len(sb.toks) < 2 || sb.toks[1].up != "DISTINCT" {
+			return nil, errors.New("staged CTE must use SELECT DISTINCT")
+		}
+		if gotFrom := dashJoin(sb.clauses["FROM"]); gotFrom != "ref."+dfxStaging && gotFrom != "ref."+dfxStaging+" AS S" {
+			return nil, fmt.Errorf("staged CTE FROM is %q, want %q or %q", gotFrom, "ref."+dfxStaging, "ref."+dfxStaging+" AS S")
+		}
+		stagedWhere := sb.clauses["WHERE"]
+		if len(stagedWhere) == 0 {
+			return nil, errors.New("staged CTE missing WHERE clause")
+		}
+		stagedKeySource := map[string]string{}
+		for _, it := range sb.items {
+			stagedKeySource[strings.ToLower(it.name)] = strings.ToLower(strings.ReplaceAll(dashJoin(it.body), " ", ""))
+		}
+		for _, keyCol := range []string{"trace_id", "service_name", "span_id"} {
+			if stagedKeySource[keyCol] == "" {
+				return nil, fmt.Errorf("staged CTE missing key item %s", keyCol)
+			}
+		}
+		seenStaged := map[stagedRow]bool{}
+		for _, r := range rows {
+			if r.notInStaged {
+				continue
+			}
+			env := maps.Clone(baseEnv)
+			bindRow(env, "", r)
+			bindRow(env, "s.", r)
+			keep, err := dfxEvalBoolToks(stagedWhere, env)
+			if err != nil {
+				return nil, fmt.Errorf("evaluating staged WHERE: %w", err)
+			}
+			if !keep {
+				continue
+			}
+			sr := stagedRow{
+				traceID:     fmt.Sprint(env[stagedKeySource["trace_id"]]),
+				serviceName: fmt.Sprint(env[stagedKeySource["service_name"]]),
+				spanID:      fmt.Sprint(env[stagedKeySource["span_id"]]),
+			}
+			if !seenStaged[sr] {
+				seenStaged[sr] = true
+				stagedRows = append(stagedRows, sr)
+			}
+		}
+	}
+
+	// 3. Parse and evaluate outer SELECT branch 0 (FROM staged LEFT JOIN emitted ON ... WHERE ...).
 	b := q.branches[0]
 	outerJoinOn, err := dfxExtractLeftJoinOn(b.clauses["FROM"])
 	if err != nil {
@@ -1523,6 +3114,57 @@ func dfxEvalUnhandledCyclesAssertion(sqlText string, rows []dfxSpanRow, windowSt
 			}
 			if !slices.Contains(violations[sr.spanID], v) {
 				violations[sr.spanID] = append(violations[sr.spanID], v)
+			}
+		}
+	}
+
+	// 4. Evaluate optional branch 1 (UNION ALL SELECT ... FROM emitted WHERE
+	// EXISTS (prior_dominated_spans) OR (emitted.emitted_rows > 1 AND NOT EXISTS (staged))).
+	if len(q.branches) == 2 {
+		b2 := q.branches[1]
+		if gotFrom := dashJoin(b2.clauses["FROM"]); gotFrom != "EMITTED" {
+			return nil, fmt.Errorf("unhandled cycles branch 2 FROM is %q, want EMITTED", gotFrom)
+		}
+		b2Where := b2.clauses["WHERE"]
+		if len(b2Where) == 0 {
+			return nil, errors.New("unhandled cycles branch 2 missing WHERE clause")
+		}
+		var b2Violation string
+		for _, it := range b2.items {
+			if strings.EqualFold(it.name, "violation") && len(it.body) == 1 {
+				if m := dfxViolationRE.FindStringSubmatch(it.body[0].text); m != nil {
+					b2Violation = m[1]
+				}
+			}
+		}
+		if b2Violation == "" {
+			return nil, errors.New("unhandled cycles branch 2 missing violation string literal")
+		}
+		stagedAsSpanRows := make([]dfxSpanRow, 0, len(stagedRows))
+		for _, sr := range stagedRows {
+			stagedAsSpanRows = append(stagedAsSpanRows, dfxSpanRow{
+				traceID:     sr.traceID,
+				serviceName: sr.serviceName,
+				spanID:      sr.spanID,
+			})
+		}
+		for _, er := range emittedRows {
+			env := maps.Clone(baseEnv)
+			env["__staged_filtered_rows__"] = stagedAsSpanRows
+			env["emitted.trace_id"] = er.traceID
+			env["emitted.service_name"] = er.serviceName
+			env["emitted.span_id"] = er.spanID
+			env["emitted.emitted_rows"] = dfxInt64(er.emittedRows)
+			env["trace_id"] = er.traceID
+			env["service_name"] = er.serviceName
+			env["span_id"] = er.spanID
+			env["emitted_rows"] = dfxInt64(er.emittedRows)
+			keep, err := dfxEvalBoolToks(b2Where, env)
+			if err != nil {
+				return nil, fmt.Errorf("evaluating unhandled cycles branch 2 WHERE: %w", err)
+			}
+			if keep && !slices.Contains(violations[er.spanID], b2Violation) {
+				violations[er.spanID] = append(violations[er.spanID], b2Violation)
 			}
 		}
 	}
@@ -1680,15 +3322,24 @@ func dfxEvalStringArrayToks(toks []dashTok, env map[string]any) ([]string, error
 // items, row_violations CASE WHEN branches, double_counted WHERE, missing WHERE
 // (including its NOT EXISTS subquery), and the final UNION ALL branches.
 func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart time.Time) (map[string][]string, error) {
+	return dfxEvalOrphanTokensAssertionWithPrior(sqlText, rows, nil, windowStart)
+}
+
+func dfxEvalOrphanTokensAssertionWithPrior(sqlText string, rows, priorDominated []dfxSpanRow, windowStart time.Time) (map[string][]string, error) {
 	q, err := dashParseSQL(sqlText)
 	if err != nil {
 		return nil, fmt.Errorf("parsing assertion SQL: %w", err)
 	}
 
 	contextStart := windowStart.Add(-24 * time.Hour)
+	if priorDominated == nil {
+		priorDominated = []dfxSpanRow{}
+	}
 	baseEnv := map[string]any{
 		"window_start":                       windowStart,
 		"context_start":                      contextStart,
+		"__staged_rows__":                    rows,
+		"__prior_dominated_rows__":           priorDominated,
 		dfxSharedWindowExpr:                  windowStart,
 		strings.ToUpper(dfxSharedWindowExpr): windowStart,
 		"( SELECT RW . WINDOW_START FROM REF . STG_RUN_WINDOW AS RW )": windowStart,
@@ -1710,9 +3361,15 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 		env[prefix+"raw_reasoning_tokens"] = r.rawReasoning
 		env[prefix+"raw_cache_read_tokens"] = r.rawCacheRead
 		env[prefix+"raw_cache_creation_tokens"] = r.rawCacheCreation
+		env[prefix+"gen_ai_usage_input_tokens"] = r.rawInput
+		env[prefix+"gen_ai_usage_output_tokens"] = r.rawOutput
+		env[prefix+"gen_ai_usage_reasoning_tokens"] = r.rawReasoning
+		env[prefix+"gen_ai_usage_cache_read_input_tokens"] = r.rawCacheRead
+		env[prefix+"gen_ai_usage_cache_creation_input_tokens"] = r.rawCacheCreation
 	}
 
-	// Parse staged CTE and evaluate its WHERE predicate on rows.
+	// Parse staged CTE and evaluate its WHERE predicate and optional QUALIFY
+	// canonicalization on rows.
 	stagedCTE := dfxCTE(q, "staged")
 	if stagedCTE == nil || len(stagedCTE.branches) != 1 {
 		return nil, errors.New("missing staged CTE")
@@ -1723,6 +3380,9 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 	}
 	var staged []dfxSpanRow
 	for _, r := range rows {
+		if r.notInStaged {
+			continue
+		}
 		env := maps.Clone(baseEnv)
 		bindRow(env, "", r)
 		bindRow(env, "s.", r)
@@ -1734,19 +3394,35 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 			staged = append(staged, r)
 		}
 	}
+	staged, err = dfxApplyStagedQualify(staged, stagedCTE.branches[0].clauses["QUALIFY"])
+	if err != nil {
+		return nil, fmt.Errorf("evaluating staged QUALIFY: %w", err)
+	}
 
-	// Parse trajectory_context CTE and evaluate its JOIN ON and WHERE predicates.
+	// Parse trajectory_context CTE and evaluate its JOIN source, JOIN ON, and
+	// WHERE predicates. Joining staged uses the canonicalized staged slice;
+	// joining ref.stg_spans_dedup directly reads raw un-canonicalized rows.
 	tcCTE := dfxCTE(q, "trajectory_context")
 	if tcCTE == nil || len(tcCTE.branches) != 1 {
 		return nil, errors.New("missing trajectory_context CTE")
 	}
-	tcJoinOn, err := dfxExtractJoinOn(tcCTE.branches[0].clauses["FROM"])
+	tcFrom := tcCTE.branches[0].clauses["FROM"]
+	tcJoinOn, err := dfxExtractJoinOn(tcFrom)
 	if err != nil {
 		return nil, fmt.Errorf("trajectory_context FROM: %w", err)
 	}
 	tcWhere := tcCTE.branches[0].clauses["WHERE"]
 	if len(tcWhere) == 0 {
 		return nil, errors.New("trajectory_context missing WHERE clause")
+	}
+	tcJoinSource := staged
+	for i, tok := range tcFrom {
+		if tok.depth == tcFrom[0].depth && tok.up == "JOIN" && i+1 < len(tcFrom) {
+			if tcFrom[i+1].text == "ref."+dfxStaging {
+				tcJoinSource = rows
+			}
+			break
+		}
 	}
 
 	var martRows []dfxSpanRow
@@ -1758,7 +3434,7 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 
 	var context []dfxSpanRow
 	for _, m := range martRows {
-		for _, s := range staged {
+		for _, s := range tcJoinSource {
 			jEnv := maps.Clone(baseEnv)
 			bindRow(jEnv, "m.", m)
 			bindRow(jEnv, "s.", s)
@@ -2949,6 +4625,102 @@ func TestDataformOrphanTokensAssertionSemantics(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("cross-window duplicate stg_spans_dedup rows pass on canonicalized SQL and fail if QUALIFY or JOIN staged is removed", func(t *testing.T) {
+		rowATS := windowStart.Add(-1 * time.Second)
+		rowBTS := windowStart.Add(1 * time.Second)
+
+		fwdRows := []dfxSpanRow{
+			{
+				traceID: "t_xwin", serviceName: "svc", spanID: "s1",
+				startTime: rowATS, inMart: true, isTokenLeaf: true,
+				inputTokens: dfxInt64(100), rawInput: dfxInt64(100),
+			},
+			{
+				traceID: "t_xwin", serviceName: "svc", spanID: "s1",
+				startTime: rowBTS, inMart: false, rawInput: nil,
+			},
+		}
+		revRows := []dfxSpanRow{
+			{
+				traceID: "t_xwin", serviceName: "svc", spanID: "s1",
+				startTime: rowATS, inMart: true, isTokenLeaf: false,
+				inputTokens: nil, rawInput: nil,
+			},
+			{
+				traceID: "t_xwin", serviceName: "svc", spanID: "s1",
+				startTime: rowBTS, inMart: false, rawInput: dfxInt64(100),
+			},
+		}
+
+		for _, sqlSrc := range []string{run.body, postOrphansSQL} {
+			gotFwd, err := dfxEvalOrphanTokensAssertion(sqlSrc, fwdRows, windowStart)
+			if err != nil {
+				t.Fatalf("dfxEvalOrphanTokensAssertion (fwd): %v", err)
+			}
+			if len(gotFwd) != 0 {
+				t.Errorf("canonicalized SQL reported violations on cross-window RowA=100/RowB=NULL: %v", gotFwd)
+			}
+			gotRev, err := dfxEvalOrphanTokensAssertion(sqlSrc, revRows, windowStart)
+			if err != nil {
+				t.Fatalf("dfxEvalOrphanTokensAssertion (rev): %v", err)
+			}
+			if len(gotRev) != 0 {
+				t.Errorf("canonicalized SQL reported violations on cross-window RowA=NULL/RowB=100: %v", gotRev)
+			}
+
+			// Dropping QUALIFY from staged reproduces the cross-window deadlock violations.
+			qualIdx := strings.Index(sqlSrc, "QUALIFY ROW_NUMBER()")
+			if qualIdx < 0 {
+				t.Fatal("failed to locate staged QUALIFY in rendered SQL")
+			}
+			endQual := strings.Index(sqlSrc[qualIdx:], ") = 1")
+			if endQual < 0 {
+				t.Fatal("failed to locate end of staged QUALIFY in rendered SQL")
+			}
+			mutNoQualify := sqlSrc[:qualIdx] + sqlSrc[qualIdx+endQual+len(") = 1"):]
+			gotNoQualFwd, err := dfxEvalOrphanTokensAssertion(mutNoQualify, fwdRows, windowStart)
+			if err != nil {
+				t.Fatalf("dfxEvalOrphanTokensAssertion (no QUALIFY fwd): %v", err)
+			}
+			if !slices.Equal(gotNoQualFwd["s1"], []string{"projected_token_differs_from_raw"}) {
+				t.Errorf("dropping staged QUALIFY on RowA=100/RowB=NULL gave %v, want s1:[projected_token_differs_from_raw]", gotNoQualFwd)
+			}
+			gotNoQualRev, err := dfxEvalOrphanTokensAssertion(mutNoQualify, revRows, windowStart)
+			if err != nil {
+				t.Fatalf("dfxEvalOrphanTokensAssertion (no QUALIFY rev): %v", err)
+			}
+			if !slices.Equal(gotNoQualRev["s1"], []string{"rollup_token_changed"}) {
+				t.Errorf("dropping staged QUALIFY on RowA=NULL/RowB=100 gave %v, want s1:[rollup_token_changed]", gotNoQualRev)
+			}
+
+			// Bypassing staged CTE in trajectory_context reproduces the same violations.
+			mutBypassStaged := strings.Replace(sqlSrc, "JOIN staged AS s", "JOIN `ref.stg_spans_dedup` AS s", 1)
+			if mutBypassStaged == sqlSrc {
+				t.Fatal("failed to mutate JOIN staged AS s in rendered SQL")
+			}
+			gotBypassFwd, err := dfxEvalOrphanTokensAssertion(mutBypassStaged, fwdRows, windowStart)
+			if err != nil {
+				t.Fatalf("dfxEvalOrphanTokensAssertion (bypass staged fwd): %v", err)
+			}
+			if !slices.Equal(gotBypassFwd["s1"], []string{"projected_token_differs_from_raw"}) {
+				t.Errorf("bypassing staged CTE on RowA=100/RowB=NULL gave %v, want s1:[projected_token_differs_from_raw]", gotBypassFwd)
+			}
+
+			// Reversing s.start_time ASC -> s.start_time DESC picks the wrong canonical row.
+			mutWrongOrder := strings.Replace(sqlSrc, "ORDER BY s.start_time ASC", "ORDER BY s.start_time DESC", 1)
+			if mutWrongOrder == sqlSrc {
+				t.Fatal("failed to mutate staged QUALIFY ORDER BY in rendered SQL")
+			}
+			gotWrongOrder, err := dfxEvalOrphanTokensAssertion(mutWrongOrder, fwdRows, windowStart)
+			if err != nil {
+				t.Fatalf("dfxEvalOrphanTokensAssertion (wrong ORDER BY): %v", err)
+			}
+			if !slices.Equal(gotWrongOrder["s1"], []string{"projected_token_differs_from_raw"}) {
+				t.Errorf("reversing staged QUALIFY ORDER BY gave %v, want s1:[projected_token_differs_from_raw]", gotWrongOrder)
+			}
+		}
+	})
 }
 
 // TestDataformTargetResolutionAndVarsOverride verifies that Dataform resolves
@@ -3834,4 +5606,437 @@ func TestDataformModelPricingAndCostSemantics(t *testing.T) {
 			assertRatEq(t, tc.sql, got, rat(tc.want))
 		}
 	})
+}
+
+// dfxEvalLogWhere3VL evaluates m_otel_log_volume_rollup's logs CTE WHERE clause
+// under GoogleSQL three-valued logic (true / false / NULL-unknown) so missing
+// COALESCE guards or dropped GenAI predicates fail row-level checks.
+func dfxEvalLogWhere3VL(toks []dashTok, ts, win time.Time, eventName *string, attrs map[string]string) (bool, error) {
+	pos := 0
+	var parseOr func() (*bool, error)
+	var parseAnd func() (*bool, error)
+	var parseNot func() (*bool, error)
+	var parsePrimary func() (*bool, error)
+	var parseVal func() (any, error)
+
+	boolPtr := func(b bool) *bool { return &b }
+	unquoteSQL := func(s string) string {
+		if len(s) >= 2 && (s[0] == '\'' || s[0] == '"') {
+			return s[1 : len(s)-1]
+		}
+		return s
+	}
+	sqlLike := func(val, pat string) bool {
+		var b strings.Builder
+		b.WriteByte('^')
+		for i := 0; i < len(pat); i++ {
+			switch pat[i] {
+			case '%':
+				b.WriteString(".*")
+			case '_':
+				b.WriteByte('.')
+			default:
+				b.WriteString(regexp.QuoteMeta(pat[i : i+1]))
+			}
+		}
+		b.WriteByte('$')
+		return regexp.MustCompile(b.String()).MatchString(val)
+	}
+	isNilVal := func(v any) bool {
+		if v == nil {
+			return true
+		}
+		if p, ok := v.(*string); ok {
+			return p == nil
+		}
+		return false
+	}
+	asString := func(v any) (string, bool) {
+		switch x := v.(type) {
+		case string:
+			return x, true
+		case *string:
+			if x != nil {
+				return *x, true
+			}
+		}
+		return "", false
+	}
+	evalArg := func(argToks []dashTok) (any, error) {
+		savedToks, savedPos := toks, pos
+		toks, pos = argToks, 0
+		v, err := parseVal()
+		consumed := pos == len(toks)
+		toks, pos = savedToks, savedPos
+		if err != nil {
+			return nil, err
+		}
+		if !consumed {
+			return nil, fmt.Errorf("trailing tokens in function argument %q", dashJoin(argToks))
+		}
+		return v, nil
+	}
+	splitCallArgs := func(openIdx, closeIdx int) [][]dashTok {
+		argDepth := toks[openIdx].depth + 1
+		var args [][]dashTok
+		start := openIdx + 1
+		for i := openIdx + 1; i <= closeIdx; i++ {
+			if i == closeIdx || (toks[i].depth == argDepth && toks[i].is(",")) {
+				args = append(args, toks[start:i])
+				start = i + 1
+			}
+		}
+		return args
+	}
+
+	parseVal = func() (any, error) {
+		if pos >= len(toks) {
+			return nil, errors.New("unexpected end of log WHERE expression")
+		}
+		t := toks[pos]
+		if t.is("(") {
+			closeIdx := dashClosing(toks, pos)
+			if closeIdx < 0 {
+				return nil, fmt.Errorf("unclosed '(' at token %d", pos)
+			}
+			inner := toks[pos+1 : closeIdx]
+			pos = closeIdx + 1
+			savedToks, savedPos := toks, pos
+			toks, pos = inner, 0
+			v, err := parseOr()
+			consumed := pos == len(toks)
+			toks, pos = savedToks, savedPos
+			if err != nil {
+				return nil, err
+			}
+			if !consumed {
+				return nil, fmt.Errorf("trailing tokens inside parentheses %q", dashJoin(inner))
+			}
+			return v, nil
+		}
+		if t.kind == dashString {
+			pos++
+			return unquoteSQL(t.text), nil
+		}
+		if t.up == "NULL" {
+			pos++
+			return (*string)(nil), nil
+		}
+		if t.up == "NULLIF" && pos+1 < len(toks) && toks[pos+1].is("(") {
+			closeIdx := dashClosing(toks, pos+1)
+			if closeIdx < 0 {
+				return nil, errors.New("unclosed NULLIF(")
+			}
+			args := splitCallArgs(pos+1, closeIdx)
+			pos = closeIdx + 1
+			if len(args) != 2 {
+				return nil, fmt.Errorf("NULLIF expects 2 args, got %d", len(args))
+			}
+			a, err := evalArg(args[0])
+			if err != nil {
+				return nil, err
+			}
+			b, err := evalArg(args[1])
+			if err != nil {
+				return nil, err
+			}
+			sa, okA := asString(a)
+			sb, okB := asString(b)
+			if !okA {
+				return (*string)(nil), nil
+			}
+			if okB && sa == sb {
+				return (*string)(nil), nil
+			}
+			return sa, nil
+		}
+		if t.up == "COALESCE" && pos+1 < len(toks) && toks[pos+1].is("(") {
+			closeIdx := dashClosing(toks, pos+1)
+			if closeIdx < 0 {
+				return nil, errors.New("unclosed COALESCE(")
+			}
+			args := splitCallArgs(pos+1, closeIdx)
+			pos = closeIdx + 1
+			for _, aToks := range args {
+				v, err := evalArg(aToks)
+				if err != nil {
+					return nil, err
+				}
+				if !isNilVal(v) {
+					return v, nil
+				}
+			}
+			return (*string)(nil), nil
+		}
+		if t.up == "JSON_VALUE" && pos+1 < len(toks) && toks[pos+1].is("(") {
+			closeIdx := dashClosing(toks, pos+1)
+			if closeIdx < 0 {
+				return nil, errors.New("unclosed JSON_VALUE(")
+			}
+			args := splitCallArgs(pos+1, closeIdx)
+			pos = closeIdx + 1
+			if len(args) != 2 || len(args[0]) != 1 || args[0][0].up != "ATTRIBUTES" {
+				return nil, fmt.Errorf("unsupported JSON_VALUE call")
+			}
+			pathVal, err := evalArg(args[1])
+			if err != nil {
+				return nil, err
+			}
+			pathStr, ok := asString(pathVal)
+			if !ok || !strings.HasPrefix(pathStr, "$.") {
+				return nil, fmt.Errorf("unsupported JSON_VALUE path %v", pathVal)
+			}
+			key := strings.Trim(strings.TrimPrefix(pathStr, "$."), `"`)
+			if v, ok := attrs[key]; ok {
+				return v, nil
+			}
+			return (*string)(nil), nil
+		}
+		if t.kind == dashWord || t.kind == dashIdent {
+			pos++
+			switch strings.ToLower(t.text) {
+			case "timestamp":
+				return ts, nil
+			case "window_start":
+				return win, nil
+			case "event_name":
+				return eventName, nil
+			default:
+				return nil, fmt.Errorf("unknown identifier %q in log WHERE evaluator", t.text)
+			}
+		}
+		return nil, fmt.Errorf("unexpected token %q in log WHERE evaluator", t.text)
+	}
+
+	parsePrimary = func() (*bool, error) {
+		val, err := parseVal()
+		if err != nil {
+			return nil, err
+		}
+		if pos < len(toks) && toks[pos].up == "IS" {
+			pos++
+			notFlag := false
+			if pos < len(toks) && toks[pos].up == "NOT" {
+				notFlag = true
+				pos++
+			}
+			if pos < len(toks) && toks[pos].up == "NULL" {
+				pos++
+				isNull := isNilVal(val)
+				if notFlag {
+					return boolPtr(!isNull), nil
+				}
+				return boolPtr(isNull), nil
+			}
+			return nil, fmt.Errorf("unsupported IS predicate in log WHERE at token %d", pos)
+		}
+		if pos < len(toks) && toks[pos].up == "LIKE" {
+			pos++
+			rhs, err := parseVal()
+			if err != nil {
+				return nil, err
+			}
+			ls, okL := asString(val)
+			rs, okR := asString(rhs)
+			if !okL || !okR {
+				return nil, nil // SQL 3VL: NULL LIKE pattern -> UNKNOWN
+			}
+			return boolPtr(sqlLike(ls, rs)), nil
+		}
+		if pos < len(toks) && (toks[pos].text == ">=" || toks[pos].text == "<" || toks[pos].text == "=" || toks[pos].text == "!=") {
+			op := toks[pos].text
+			pos++
+			rhs, err := parseVal()
+			if err != nil {
+				return nil, err
+			}
+			lt, okL := val.(time.Time)
+			rt, okR := rhs.(time.Time)
+			if okL && okR {
+				switch op {
+				case ">=":
+					return boolPtr(!lt.Before(rt)), nil
+				case "<":
+					return boolPtr(lt.Before(rt)), nil
+				case "=":
+					return boolPtr(lt.Equal(rt)), nil
+				case "!=":
+					return boolPtr(!lt.Equal(rt)), nil
+				}
+			}
+			return nil, fmt.Errorf("unsupported comparison %T %s %T", val, op, rhs)
+		}
+		if bp, ok := val.(*bool); ok {
+			return bp, nil
+		}
+		return nil, fmt.Errorf("expected boolean expression in log WHERE, got %T", val)
+	}
+
+	parseNot = func() (*bool, error) {
+		if pos < len(toks) && toks[pos].up == "NOT" {
+			pos++
+			v, err := parseNot()
+			if err != nil {
+				return nil, err
+			}
+			if v == nil {
+				return nil, nil // NOT UNKNOWN -> UNKNOWN
+			}
+			return boolPtr(!*v), nil
+		}
+		return parsePrimary()
+	}
+
+	parseAnd = func() (*bool, error) {
+		lhs, err := parseNot()
+		if err != nil {
+			return nil, err
+		}
+		for pos < len(toks) && toks[pos].up == "AND" {
+			pos++
+			rhs, err := parseNot()
+			if err != nil {
+				return nil, err
+			}
+			switch {
+			case (lhs != nil && !*lhs) || (rhs != nil && !*rhs):
+				lhs = boolPtr(false)
+			case lhs == nil || rhs == nil:
+				lhs = nil
+			default:
+				lhs = boolPtr(true)
+			}
+		}
+		return lhs, nil
+	}
+
+	parseOr = func() (*bool, error) {
+		lhs, err := parseAnd()
+		if err != nil {
+			return nil, err
+		}
+		for pos < len(toks) && toks[pos].up == "OR" {
+			pos++
+			rhs, err := parseAnd()
+			if err != nil {
+				return nil, err
+			}
+			switch {
+			case (lhs != nil && *lhs) || (rhs != nil && *rhs):
+				lhs = boolPtr(true)
+			case lhs == nil || rhs == nil:
+				lhs = nil
+			default:
+				lhs = boolPtr(false)
+			}
+		}
+		return lhs, nil
+	}
+
+	res, err := parseOr()
+	if err != nil {
+		return false, err
+	}
+	if pos != len(toks) {
+		return false, fmt.Errorf("trailing token %q at %d in log WHERE", toks[pos].text, pos)
+	}
+	// SQL WHERE retains a row iff the predicate evaluates to TRUE (both FALSE and UNKNOWN drop the row).
+	return res != nil && *res, nil
+}
+
+// TestDataformLogVolumeRollupFilterSemantics evaluates m_otel_log_volume_rollup's
+// logs CTE WHERE predicate directly from its parsed AST under SQL three-valued
+// logic, proving gen_ai.evaluation.name logs are excluded while NULL event_name
+// non-GenAI logs are preserved (and mutations removing either guard fail).
+func TestDataformLogVolumeRollupFilterSemantics(t *testing.T) {
+	files := dashLoadFileSet(t)
+	pkg := dfxLoad(files)
+	action := pkg.byName[dfxLogRollup]
+	if action == nil {
+		t.Fatalf("missing action %s", dfxLogRollup)
+	}
+	run, err := dfxRender(action, true)
+	if err != nil {
+		t.Fatalf("render %s: %v", dfxLogRollup, err)
+	}
+	parseLogsWhere := func(sqlBody string) []dashTok {
+		t.Helper()
+		q, err := dashParseSQL(sqlBody)
+		if err != nil {
+			t.Fatalf("parse %s body: %v", dfxLogRollup, err)
+		}
+		logsCTE := dfxCTE(q, "logs")
+		if logsCTE == nil || len(logsCTE.branches) != 1 {
+			t.Fatalf("%s missing logs CTE", dfxLogRollup)
+		}
+		whereToks := logsCTE.branches[0].clauses["WHERE"]
+		if len(whereToks) == 0 {
+			t.Fatalf("%s logs CTE missing WHERE clause", dfxLogRollup)
+		}
+		return whereToks
+	}
+
+	whereToks := parseLogsWhere(run.body)
+	win := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
+	inWin := win.Add(15 * time.Minute)
+	beforeWin := win.Add(-1 * time.Minute)
+	strPtr := func(s string) *string { return &s }
+
+	cases := []struct {
+		name      string
+		ts        time.Time
+		eventName *string
+		attrs     map[string]string
+		wantKeep  bool
+	}{
+		{name: "non_genai_null_event_name_preserved", ts: inWin, eventName: nil, attrs: nil, wantKeep: true},
+		{name: "non_genai_empty_event_name_preserved", ts: inWin, eventName: strPtr(""), attrs: nil, wantKeep: true},
+		{name: "non_genai_http_event_preserved", ts: inWin, eventName: strPtr("http.request"), attrs: map[string]string{"http.method": "GET"}, wantKeep: true},
+		{name: "genai_eval_name_excluded_even_with_null_event_name", ts: inWin, eventName: nil, attrs: map[string]string{"gen_ai.evaluation.name": "hallucination"}, wantKeep: false},
+		{name: "genai_event_name_prefix_excluded", ts: inWin, eventName: strPtr("gen_ai.content.prompt"), attrs: nil, wantKeep: false},
+		{name: "genai_attr_event_name_prefix_excluded", ts: inWin, eventName: strPtr(""), attrs: map[string]string{"event.name": "gen_ai.choice"}, wantKeep: false},
+		{name: "genai_system_attr_excluded", ts: inWin, eventName: nil, attrs: map[string]string{"gen_ai.system": "vertex_ai"}, wantKeep: false},
+		{name: "genai_provider_name_attr_excluded", ts: inWin, eventName: nil, attrs: map[string]string{"gen_ai.provider.name": "gcp.vertex_ai"}, wantKeep: false},
+		{name: "vertex_agent_invocation_id_excluded", ts: inWin, eventName: nil, attrs: map[string]string{"gcp.vertex.agent.invocation_id": "inv-1"}, wantKeep: false},
+		{name: "before_window_start_excluded", ts: beforeWin, eventName: nil, attrs: nil, wantKeep: false},
+	}
+	for _, tc := range cases {
+		got, err := dfxEvalLogWhere3VL(whereToks, tc.ts, win, tc.eventName, tc.attrs)
+		if err != nil {
+			t.Fatalf("%s: dfxEvalLogWhere3VL error: %v", tc.name, err)
+		}
+		if got != tc.wantKeep {
+			t.Errorf("%s: kept = %v, want %v", tc.name, got, tc.wantKeep)
+		}
+	}
+
+	// Mutation 1: removing gen_ai.evaluation.name leaks evaluation logs into the non-GenAI rollup.
+	const evalLine = `OR JSON_VALUE(attributes, '$."gen_ai.evaluation.name"') IS NOT NULL`
+	if !strings.Contains(run.body, evalLine) {
+		t.Fatalf("%s body missing %s", dfxLogRollup, evalLine)
+	}
+	mutNoEvalWhere := parseLogsWhere(strings.Replace(run.body, evalLine, "", 1))
+	leakedEval, err := dfxEvalLogWhere3VL(mutNoEvalWhere, inWin, win, nil, map[string]string{"gen_ai.evaluation.name": "hallucination"})
+	if err != nil {
+		t.Fatalf("mutated (no eval predicate) eval: %v", err)
+	}
+	if !leakedEval {
+		t.Errorf("removing gen_ai.evaluation.name predicate did not leak evaluation log (kept=false, want true)")
+	}
+
+	// Mutation 2: removing COALESCE(..., '') causes SQL three-valued logic
+	// (NULL LIKE 'gen_ai.%' -> UNKNOWN, NOT UNKNOWN -> UNKNOWN) to silently
+	// drop normal non-GenAI logs with NULL event_name.
+	const coalExpr = `COALESCE(NULLIF(event_name, ''), JSON_VALUE(attributes, '$."event.name"'), '')`
+	if !strings.Contains(run.body, coalExpr) {
+		t.Fatalf("%s body missing %s", dfxLogRollup, coalExpr)
+	}
+	mutNoCoalesceWhere := parseLogsWhere(strings.Replace(run.body, coalExpr, `NULLIF(event_name, '')`, 1))
+	keptNullEvent, err := dfxEvalLogWhere3VL(mutNoCoalesceWhere, inWin, win, nil, nil)
+	if err != nil {
+		t.Fatalf("mutated (no COALESCE) eval: %v", err)
+	}
+	if keptNullEvent {
+		t.Errorf("removing COALESCE(..., '') did not drop NULL event_name non-GenAI log under 3VL (kept=true, want false)")
+	}
 }
