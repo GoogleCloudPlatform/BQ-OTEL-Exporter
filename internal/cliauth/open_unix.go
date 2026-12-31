@@ -26,29 +26,50 @@ func openRegularFileOS(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
 }
 
-// inspectProcessSubstitutionPipe reports whether path refers to an already-open
-// anonymous kernel pipe under /dev/fd/<n>, /dev/stdin, or (on Linux)
-// /proc/self/fd/<n>, and returns the open descriptor's (dev, ino) identity so
-// callers can verify the opened file matches the exact kernel pipe.
-func inspectProcessSubstitutionPipe(path string) (pipeFDIdentity, bool) {
-	return inspectProcessSubstitutionPipeForOS(runtime.GOOS, path, os.Readlink, os.Lstat, fstatPipeFD)
+// inspectInheritedCredentialsFD reports whether path refers to an already-open
+// anonymous kernel pipe or inherited regular file under /dev/fd/<n>,
+// /dev/stdin, or (on Linux) /proc/self/fd/<n>, and returns the open
+// descriptor's (dev, ino, size, kind) identity so callers can verify the opened
+// file matches the exact descriptor target across platforms where stat(2) on
+// devfs/fdescfs reports a different st_dev than fstat(2).
+var inspectInheritedCredentialsFD = inspectInheritedCredentialsFDOS
+
+func inspectInheritedCredentialsFDOS(path string) (inheritedFDIdentity, bool) {
+	return inspectInheritedCredentialsFDForOS(runtime.GOOS, path, os.Readlink, os.Lstat, fstatInheritedFD)
 }
 
-func fstatPipeFD(fd int) (pipeFDIdentity, bool, error) {
+func fstatInheritedFD(fd int) (inheritedFDIdentity, bool, error) {
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+	if err != nil {
+		return inheritedFDIdentity{}, false, err
+	}
+	if flags&unix.O_ACCMODE == unix.O_WRONLY {
+		return inheritedFDIdentity{}, false, nil
+	}
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return pipeFDIdentity{}, false, err
+		return inheritedFDIdentity{}, false, err
 	}
-	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFIFO {
-		return pipeFDIdentity{}, false, nil
+	switch uint32(st.Mode) & unix.S_IFMT {
+	case unix.S_IFIFO:
+		return inheritedFDIdentity{
+			dev:  uint64(st.Dev),
+			ino:  uint64(st.Ino),
+			kind: inheritedFDPipe,
+		}, true, nil
+	case unix.S_IFREG:
+		return inheritedFDIdentity{
+			dev:  uint64(st.Dev),
+			ino:  uint64(st.Ino),
+			size: int64(st.Size),
+			kind: inheritedFDRegular,
+		}, true, nil
+	default:
+		return inheritedFDIdentity{}, false, nil
 	}
-	return pipeFDIdentity{
-		dev: uint64(st.Dev),
-		ino: uint64(st.Ino),
-	}, true, nil
 }
 
-func parseProcessSubstitutionFDPath(goos, cleaned string) (fd int, isDevStdin bool, ok bool) {
+func parseInheritedFDPath(goos, cleaned string) (fd int, isDevStdin bool, ok bool) {
 	if cleaned == "/dev/stdin" {
 		return 0, true, true
 	}
@@ -76,88 +97,109 @@ func parseProcessSubstitutionFDPath(goos, cleaned string) (fd int, isDevStdin bo
 	return parsed, false, true
 }
 
-func isAllowedNonLinuxDevFDMode(mode fs.FileMode) bool {
+func isAllowedNonLinuxDevFDMode(mode fs.FileMode, kind inheritedFDKind) bool {
 	if mode&fs.ModeSymlink != 0 {
 		return false
 	}
-	if mode&fs.ModeNamedPipe != 0 {
-		return true
+	// BSD /dev/fd/<n> and direct /dev/stdin entries can be character devices
+	// (S_IFCHR -> fs.ModeDevice|fs.ModeCharDevice); the pre-open fstat(2) check
+	// already verified fd <n> is an already-open S_IFIFO pipe or S_IFREG file.
+	if mode&(fs.ModeDevice|fs.ModeCharDevice) == fs.ModeDevice|fs.ModeCharDevice {
+		return kind == inheritedFDPipe || kind == inheritedFDRegular
 	}
-	// BSD /dev/fd/<n> and direct /dev/stdin entries are character devices
-	// (S_IFCHR -> fs.ModeDevice|fs.ModeCharDevice); the pre-open fstat(2)
-	// check already verified fd <n> is an already-open S_IFIFO pipe.
-	return mode&(fs.ModeDevice|fs.ModeCharDevice) == fs.ModeDevice|fs.ModeCharDevice
+	switch kind {
+	case inheritedFDPipe:
+		return mode&fs.ModeNamedPipe != 0
+	case inheritedFDRegular:
+		return mode.IsRegular()
+	default:
+		return false
+	}
 }
 
-func inspectProcessSubstitutionPipeForOS(
+func inspectInheritedCredentialsFDForOS(
 	goos, path string,
 	readlinkFn func(string) (string, error),
 	lstatFn func(string) (fs.FileInfo, error),
-	fstatFn func(int) (pipeFDIdentity, bool, error),
-) (pipeFDIdentity, bool) {
-	cleaned := filepath.Clean(path)
-	fd, isDevStdin, ok := parseProcessSubstitutionFDPath(goos, cleaned)
-	if !ok {
-		return pipeFDIdentity{}, false
+	fstatFn func(int) (inheritedFDIdentity, bool, error),
+) (inheritedFDIdentity, bool) {
+	if path != filepath.Clean(path) {
+		return inheritedFDIdentity{}, false
 	}
-	// Verify fd is already open as an S_IFIFO pipe in this process before
-	// opening path so a writer-less named FIFO cannot block os.Open(path).
-	fdID, isFIFO, err := fstatFn(fd)
-	if err != nil || !isFIFO {
-		return pipeFDIdentity{}, false
+	fd, isDevStdin, ok := parseInheritedFDPath(goos, path)
+	if !ok {
+		return inheritedFDIdentity{}, false
+	}
+	// Verify fd is already open as an S_IFIFO pipe or S_IFREG regular file in
+	// this process before opening path so a writer-less named FIFO cannot block
+	// os.Open(path) and regular-file descriptors carry their exact (dev, ino, size).
+	fdID, ok, err := fstatFn(fd)
+	if err != nil || !ok {
+		return inheritedFDIdentity{}, false
 	}
 	if goos == "linux" {
+		targetPath := path
 		if isDevStdin {
-			linkTarget, linkErr := readlinkFn(cleaned)
+			linkTarget, linkErr := readlinkFn(path)
 			if linkErr != nil {
-				return pipeFDIdentity{}, false
+				return inheritedFDIdentity{}, false
 			}
 			if linkTarget != "/proc/self/fd/0" && linkTarget != "/dev/fd/0" && linkTarget != "fd/0" {
-				return pipeFDIdentity{}, false
+				return inheritedFDIdentity{}, false
 			}
-			target, fdErr := readlinkFn("/proc/self/fd/0")
-			if fdErr != nil || !strings.HasPrefix(target, "pipe:[") {
-				return pipeFDIdentity{}, false
-			}
-			return fdID, true
+			targetPath = "/proc/self/fd/0"
 		}
-		target, linkErr := readlinkFn(cleaned)
-		if linkErr != nil || !strings.HasPrefix(target, "pipe:[") {
-			return pipeFDIdentity{}, false
+		target, linkErr := readlinkFn(targetPath)
+		if linkErr != nil {
+			return inheritedFDIdentity{}, false
+		}
+		switch fdID.kind {
+		case inheritedFDPipe:
+			if !strings.HasPrefix(target, "pipe:[") {
+				return inheritedFDIdentity{}, false
+			}
+		case inheritedFDRegular:
+			if !strings.HasPrefix(target, "/") {
+				return inheritedFDIdentity{}, false
+			}
+		default:
+			return inheritedFDIdentity{}, false
 		}
 		return fdID, true
 	}
-	lstatInfo, lstatErr := lstatFn(cleaned)
+	lstatInfo, lstatErr := lstatFn(path)
 	if lstatErr != nil {
-		return pipeFDIdentity{}, false
+		return inheritedFDIdentity{}, false
 	}
 	if isDevStdin && lstatInfo.Mode()&fs.ModeSymlink != 0 {
-		target, linkErr := readlinkFn(cleaned)
-		if linkErr != nil || (target != "fd/0" && target != "/dev/fd/0") {
-			return pipeFDIdentity{}, false
+		target, linkErr := readlinkFn(path)
+		if linkErr != nil || (target != "fd/0" && target != "./fd/0" && target != "/dev/fd/0") {
+			return inheritedFDIdentity{}, false
 		}
 		lstatInfo, lstatErr = lstatFn("/dev/fd/0")
 		if lstatErr != nil {
-			return pipeFDIdentity{}, false
+			return inheritedFDIdentity{}, false
 		}
 	}
-	if !isAllowedNonLinuxDevFDMode(lstatInfo.Mode()) {
-		return pipeFDIdentity{}, false
+	if !isAllowedNonLinuxDevFDMode(lstatInfo.Mode(), fdID.kind) {
+		return inheritedFDIdentity{}, false
 	}
 	return fdID, true
 }
 
-func fileMatchesPipeIdentity(f *os.File, want pipeFDIdentity) bool {
+var statInheritedCredentialsFile = statInheritedCredentialsFileOS
+
+func statInheritedCredentialsFileOS(f *os.File) (inheritedFDIdentity, bool) {
 	if f == nil {
-		return false
+		return inheritedFDIdentity{}, false
 	}
 	rawConn, err := f.SyscallConn()
 	if err != nil {
-		return false
+		return inheritedFDIdentity{}, false
 	}
 	var (
-		got     pipeFDIdentity
-		isFIFO  bool
+		got     inheritedFDIdentity
+		ok      bool
 		statErr error
 	)
 	if ctrlErr := rawConn.Control(func(fd uintptr) {
@@ -165,9 +207,9 @@ func fileMatchesPipeIdentity(f *os.File, want pipeFDIdentity) bool {
 			statErr = unix.EBADF
 			return
 		}
-		got, isFIFO, statErr = fstatPipeFD(int(fd))
+		got, ok, statErr = fstatInheritedFD(int(fd))
 	}); ctrlErr != nil || statErr != nil {
-		return false
+		return inheritedFDIdentity{}, false
 	}
-	return isFIFO && got == want
+	return got, ok
 }

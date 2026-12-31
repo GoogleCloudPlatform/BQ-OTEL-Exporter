@@ -16,10 +16,14 @@ func openRegularFileOS(path string) (*os.File, error) {
 	return os.Open(path)
 }
 
-func inspectProcessSubstitutionPipe(string) (pipeFDIdentity, bool) {
-	return pipeFDIdentity{}, false
+var inspectInheritedCredentialsFD = inspectInheritedCredentialsFDOS
+
+func inspectInheritedCredentialsFDOS(string) (inheritedFDIdentity, bool) {
+	return inheritedFDIdentity{}, false
 }
 
-func fileMatchesPipeIdentity(*os.File, pipeFDIdentity) bool {
-	return false
+var statInheritedCredentialsFile = statInheritedCredentialsFileOS
+
+func statInheritedCredentialsFileOS(*os.File) (inheritedFDIdentity, bool) {
+	return inheritedFDIdentity{}, false
 }

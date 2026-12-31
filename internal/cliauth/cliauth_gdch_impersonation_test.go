@@ -42,6 +42,8 @@ import (
 	bigqueryapi "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/option"
 	storageapi "google.golang.org/api/storage/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 )
@@ -3165,7 +3167,10 @@ func TestZeroFlagAmbientOptionsPreservesScopesAndEndpoint(t *testing.T) {
 	})
 
 	t.Run("option.WithScopes propagates into lazy ambient credential detection", func(t *testing.T) {
-		var gotIAMScopes []string
+		var (
+			scopesMu     sync.Mutex
+			gotIAMScopes []string
+		)
 		stsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"access_token":"src-scope-tok","token_type":"Bearer","expires_in":3600}`)
@@ -3178,7 +3183,9 @@ func TestZeroFlagAmbientOptionsPreservesScopesAndEndpoint(t *testing.T) {
 				Scope []string `json:"scope"`
 			}
 			if json.Unmarshal(body, &req) == nil {
-				gotIAMScopes = req.Scope
+				scopesMu.Lock()
+				gotIAMScopes = slices.Clone(req.Scope)
+				scopesMu.Unlock()
 			}
 			w.Header().Set("Content-Type", "application/json")
 			exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
@@ -3231,8 +3238,11 @@ func TestZeroFlagAmbientOptionsPreservesScopesAndEndpoint(t *testing.T) {
 		if _, err := gotCreds.Token(context.Background()); err != nil {
 			t.Fatalf("creds.Token(): %v", err)
 		}
-		if len(gotIAMScopes) != 1 || gotIAMScopes[0] != customScope {
-			t.Fatalf("IAM generateAccessToken scopes = %v, want [%q]", gotIAMScopes, customScope)
+		scopesMu.Lock()
+		observedScopes := slices.Clone(gotIAMScopes)
+		scopesMu.Unlock()
+		if len(observedScopes) != 1 || observedScopes[0] != customScope {
+			t.Fatalf("IAM generateAccessToken scopes = %v, want [%q]", observedScopes, customScope)
 		}
 	})
 }
@@ -3289,14 +3299,14 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 	t.Setenv("CLOUDSDK_CONFIG", emptyDir)
 	t.Setenv("APPDATA", emptyDir)
 
-	t.Run("permanent_metadata_500_is_cached", func(t *testing.T) {
+	t.Run("permanent_metadata_403_is_cached", func(t *testing.T) {
 		var udHits atomic.Int32
 		metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Metadata-Flavor", "Google")
 			if strings.Contains(r.URL.Path, "universe-domain") {
 				udHits.Add(1)
-				w.WriteHeader(http.StatusInternalServerError)
-				_, _ = io.WriteString(w, "metadata backend error")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, "metadata forbidden")
 				return
 			}
 			_, _ = io.WriteString(w, "ok")
@@ -3315,7 +3325,7 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 
 		_, err1 := creds.UniverseDomain(context.Background())
 		if err1 == nil {
-			t.Fatal("first UniverseDomain() = nil, want error on HTTP 500 metadata")
+			t.Fatal("first UniverseDomain() = nil, want error on HTTP 403 metadata")
 		}
 		hitsAfterFirst := udHits.Load()
 		if hitsAfterFirst == 0 {
@@ -3392,6 +3402,363 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 			t.Fatalf("second UniverseDomain() after caller cancel = %q, %v; want googleapis.com, nil", ud, err2)
 		}
 	})
+
+	t.Run("transient_metadata_timeout_recovers_on_retry_and_caps_consecutive_timeouts", func(t *testing.T) {
+		t.Run("caller_deadline_on_slow_metadata_server_recovers", func(t *testing.T) {
+			var udHits atomic.Int32
+			metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Metadata-Flavor", "Google")
+				if strings.Contains(r.URL.Path, "universe-domain") {
+					if udHits.Add(1) == 1 {
+						select {
+						case <-time.After(2 * time.Second):
+						case <-r.Context().Done():
+						}
+						return
+					}
+					_, _ = io.WriteString(w, "googleapis.com")
+					return
+				}
+				_, _ = io.WriteString(w, "ok")
+			}))
+			defer metaSrv.Close()
+
+			t.Setenv("GCE_METADATA_HOST", strings.TrimPrefix(metaSrv.URL, "http://"))
+
+			creds, closeLazy := newLazyValidatedAmbientCredentials(
+				[]string{bigqueryapi.BigqueryScope},
+				"",
+				"https://bigquery.googleapis.com",
+				"",
+			)
+			defer closeLazy()
+
+			shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			_, err1 := creds.UniverseDomain(shortCtx)
+			if err1 == nil {
+				t.Fatal("first UniverseDomain() = nil, want timeout error")
+			}
+
+			ud, err2 := creds.UniverseDomain(context.Background())
+			if err2 != nil || ud != "googleapis.com" {
+				t.Fatalf("second UniverseDomain() after slow metadata timeout = %q, %v; want googleapis.com, nil", ud, err2)
+			}
+			if udHits.Load() < 2 {
+				t.Fatalf("metadata universe-domain hits = %d, want >= 2", udHits.Load())
+			}
+		})
+
+		t.Run("backend_timeout_recovers_without_poisoning_cache", func(t *testing.T) {
+			for _, tc := range []struct {
+				name       string
+				timeoutErr error
+			}{
+				{name: "net_timeout", timeoutErr: &net.DNSError{Err: "i/o timeout", IsTimeout: true}},
+				{name: "context_deadline", timeoutErr: fmt.Errorf("metadata request: %w", context.DeadlineExceeded)},
+				{name: "grpc_deadline", timeoutErr: status.Error(codes.DeadlineExceeded, "metadata timeout")},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var calls atomic.Int32
+					origDetect := detectAmbientCredentials
+					t.Cleanup(func() { detectAmbientCredentials = origDetect })
+					detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+						c := auth.NewCredentials(&auth.CredentialsOptions{
+							UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+								if calls.Add(1) == 1 {
+									return "", tc.timeoutErr
+								}
+								return "googleapis.com", nil
+							}),
+						})
+						return c, func() {}, nil
+					}
+
+					creds, closeLazy := newLazyValidatedAmbientCredentials(
+						[]string{bigqueryapi.BigqueryScope},
+						"",
+						"https://bigquery.googleapis.com",
+						"",
+					)
+					defer closeLazy()
+
+					_, err1 := creds.UniverseDomain(context.Background())
+					if err1 == nil {
+						t.Fatal("first UniverseDomain() = nil, want timeout error")
+					}
+					ud, err2 := creds.UniverseDomain(context.Background())
+					if err2 != nil || ud != "googleapis.com" {
+						t.Fatalf("second UniverseDomain() after %s = %q, %v; want googleapis.com, nil", tc.name, ud, err2)
+					}
+					if calls.Load() != 2 {
+						t.Fatalf("backend calls = %d, want 2", calls.Load())
+					}
+				})
+			}
+		})
+
+		t.Run("caches_after_bounded_consecutive_backend_timeouts", func(t *testing.T) {
+			var calls atomic.Int32
+			origDetect := detectAmbientCredentials
+			t.Cleanup(func() { detectAmbientCredentials = origDetect })
+			detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+				c := auth.NewCredentials(&auth.CredentialsOptions{
+					UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+						calls.Add(1)
+						return "", &net.DNSError{Err: "i/o timeout", IsTimeout: true}
+					}),
+				})
+				return c, func() {}, nil
+			}
+
+			creds, closeLazy := newLazyValidatedAmbientCredentials(
+				[]string{bigqueryapi.BigqueryScope},
+				"",
+				"https://bigquery.googleapis.com",
+				"",
+			)
+			defer closeLazy()
+
+			for attempt := 1; attempt <= maxTransientUniverseLoadTimeouts; attempt++ {
+				_, err := creds.UniverseDomain(context.Background())
+				if err == nil {
+					t.Fatalf("attempt %d: UniverseDomain() = nil, want timeout error", attempt)
+				}
+				if got := int(calls.Load()); got != attempt {
+					t.Fatalf("attempt %d: backend calls = %d, want %d", attempt, got, attempt)
+				}
+			}
+
+			_, err4 := creds.UniverseDomain(context.Background())
+			if err4 == nil {
+				t.Fatal("attempt 4: UniverseDomain() = nil, want cached timeout error")
+			}
+			if got := int(calls.Load()); got != maxTransientUniverseLoadTimeouts {
+				t.Fatalf("attempt 4: backend calls = %d, want cached at %d", got, maxTransientUniverseLoadTimeouts)
+			}
+		})
+
+		t.Run("permanent_mismatched_universe_still_caches_immediately", func(t *testing.T) {
+			var calls atomic.Int32
+			origDetect := detectAmbientCredentials
+			t.Cleanup(func() { detectAmbientCredentials = origDetect })
+			detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+				c := auth.NewCredentials(&auth.CredentialsOptions{
+					UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+						calls.Add(1)
+						return "other.universe.example", nil
+					}),
+				})
+				return c, func() {}, nil
+			}
+
+			creds, closeLazy := newLazyValidatedAmbientCredentials(
+				[]string{bigqueryapi.BigqueryScope},
+				"",
+				"https://bigquery.googleapis.com",
+				"googleapis.com",
+			)
+			defer closeLazy()
+
+			if _, err := creds.UniverseDomain(context.Background()); err == nil {
+				t.Fatal("first UniverseDomain() = nil, want universe mismatch error")
+			}
+			if _, err := creds.UniverseDomain(context.Background()); err == nil {
+				t.Fatal("second UniverseDomain() = nil, want cached universe mismatch error")
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("backend calls = %d, want 1 (permanent mismatch cached)", got)
+			}
+		})
+	})
+
+	t.Run("direct_Token_fails_with_context_Canceled_after_cleanup", func(t *testing.T) {
+		privPEM := generateRSAPrivateKeyPEM(t)
+		saPath := writeServiceAccountCredFile(t, privPEM, "")
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", saPath)
+
+		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			[]string{bigqueryapi.BigqueryScope},
+			"",
+			"https://bigquery.googleapis.com",
+			"",
+		)
+
+		tok1, err := creds.Token(context.Background())
+		if err != nil {
+			t.Fatalf("initial Token() = %v, want nil", err)
+		}
+		if tok1 == nil || tok1.Value == "" {
+			t.Fatalf("initial Token() returned empty token: %+v", tok1)
+		}
+
+		closeLazy()
+
+		tok2, err := creds.Token(context.Background())
+		if err == nil {
+			t.Fatalf("Token() after cleanup() succeeded with token %q, want error", tok2.Value)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Token() after cleanup() error = %v, want context.Canceled", err)
+		}
+		if !errors.Is(err, errAmbientCredentialsClosed) {
+			t.Fatalf("Token() after cleanup() error = %v, want errAmbientCredentialsClosed", err)
+		}
+		if _, udErr := creds.UniverseDomain(context.Background()); !errors.Is(udErr, context.Canceled) {
+			t.Fatalf("UniverseDomain() after cleanup() error = %v, want context.Canceled", udErr)
+		}
+	})
+
+	t.Run("zero_and_far_future_expiry_tokens_fail_with_context_Canceled_after_cleanup", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+		cases := []struct {
+			name      string
+			tokenVal  string
+			expiresIn string
+		}{
+			{
+				name:      "gdch_omitted_expires_in",
+				tokenVal:  "gdch-zero-expiry-token",
+				expiresIn: "",
+			},
+			{
+				name:      "gdch_100_calendar_year_expires_in",
+				tokenVal:  "gdch-100y-token",
+				expiresIn: `,"expires_in":3155760000`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var hits atomic.Int32
+				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					hits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"access_token":%q,"token_type":"Bearer"%s}`, tc.tokenVal, tc.expiresIn)
+				}))
+				defer srv.Close()
+
+				caPath := writeServerCACertPEM(t, srv)
+				p256PEM, _ := generateECDSAP256KeyAndCACert(t)
+				raw, marshalErr := json.Marshal(gdchPayload(caPath, p256PEM, srv.URL+"/authenticate"))
+				if marshalErr != nil {
+					t.Fatalf("json.Marshal: %v", marshalErr)
+				}
+				credPath := filepath.Join(t.TempDir(), "gdch.json")
+				if writeErr := os.WriteFile(credPath, raw, 0o600); writeErr != nil {
+					t.Fatalf("WriteFile: %v", writeErr)
+				}
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credPath)
+
+				creds, closeLazy := newLazyValidatedAmbientCredentials(
+					[]string{bigqueryapi.BigqueryScope},
+					"",
+					srv.URL,
+					"",
+				)
+
+				tok1, err := creds.Token(context.Background())
+				if err != nil {
+					t.Fatalf("first Token() = %v, want nil", err)
+				}
+				if tok1 == nil || tok1.Value != tc.tokenVal {
+					t.Fatalf("first Token() = %+v, want Value=%q", tok1, tc.tokenVal)
+				}
+				if tok1.Expiry.IsZero() || !tok1.IsValid() {
+					t.Fatalf("first Token() expiry = %v (IsValid=%v), want valid non-zero clamped expiry", tok1.Expiry, tok1.IsValid())
+				}
+
+				tok2, err := creds.Token(context.Background())
+				if err != nil {
+					t.Fatalf("second Token() = %v, want nil", err)
+				}
+				if tok2 == nil || tok2.Value != tc.tokenVal {
+					t.Fatalf("second Token() = %+v, want Value=%q", tok2, tc.tokenVal)
+				}
+				if gotHits := hits.Load(); gotHits != 1 {
+					t.Fatalf("token endpoint hits = %d, want 1 (inner credential cache preserved)", gotHits)
+				}
+
+				closeLazy()
+
+				tok3, err := creds.Token(context.Background())
+				if err == nil {
+					t.Fatalf("Token() after cleanup() succeeded with token %q, want context.Canceled", tok3.Value)
+				}
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("Token() after cleanup() error = %v, want context.Canceled", err)
+				}
+				if !errors.Is(err, errAmbientCredentialsClosed) {
+					t.Fatalf("Token() after cleanup() error = %v, want errAmbientCredentialsClosed", err)
+				}
+				if gotHits := hits.Load(); gotHits != 1 {
+					t.Fatalf("token endpoint hits after cleanup() = %d, want 1", gotHits)
+				}
+			})
+		}
+
+		t.Run("zero_expiry_inner_token_not_mutated_and_blocked_after_cleanup", func(t *testing.T) {
+			origDetect := detectAmbientCredentials
+			t.Cleanup(func() { detectAmbientCredentials = origDetect })
+
+			var innerCalls atomic.Int32
+			innerTok := &auth.Token{Value: "authorized-user-no-expiry", Type: "Bearer"}
+			detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+				innerTP := auth.NewCachedTokenProvider(testTokenProviderFunc(func(context.Context) (*auth.Token, error) {
+					innerCalls.Add(1)
+					return innerTok, nil
+				}), &auth.CachedTokenProviderOptions{DisableAsyncRefresh: true})
+				c := auth.NewCredentials(&auth.CredentialsOptions{
+					TokenProvider: innerTP,
+					UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+						return "googleapis.com", nil
+					}),
+				})
+				return c, func() {}, nil
+			}
+
+			creds, closeLazy := newLazyValidatedAmbientCredentials(
+				[]string{bigqueryapi.BigqueryScope},
+				"",
+				"https://bigquery.googleapis.com",
+				"googleapis.com",
+			)
+
+			tok1, err := creds.Token(context.Background())
+			if err != nil {
+				t.Fatalf("first Token() = %v, want nil", err)
+			}
+			if tok1 == nil || tok1.Value != innerTok.Value || tok1.Expiry.IsZero() || !tok1.IsValid() {
+				t.Fatalf("first Token() = %+v, want valid clamped token", tok1)
+			}
+			if !innerTok.Expiry.IsZero() {
+				t.Fatalf("inner cached Token.Expiry mutated to %v, want zero (shallow clone required)", innerTok.Expiry)
+			}
+
+			tok2, err := creds.Token(context.Background())
+			if err != nil || tok2 == nil || tok2.Value != innerTok.Value {
+				t.Fatalf("second Token() = (%+v, %v), want %q", tok2, err, innerTok.Value)
+			}
+			if got := innerCalls.Load(); got != 1 {
+				t.Fatalf("inner token provider calls = %d, want 1", got)
+			}
+
+			closeLazy()
+
+			if tok3, err := creds.Token(context.Background()); !errors.Is(err, context.Canceled) || !errors.Is(err, errAmbientCredentialsClosed) {
+				t.Fatalf("Token() after cleanup() = (%+v, %v), want errAmbientCredentialsClosed wrapping context.Canceled", tok3, err)
+			}
+			if got := innerCalls.Load(); got != 1 {
+				t.Fatalf("inner token provider calls after cleanup() = %d, want 1", got)
+			}
+		})
+	})
+}
+
+type testTokenProviderFunc func(context.Context) (*auth.Token, error)
+
+func (f testTokenProviderFunc) Token(ctx context.Context) (*auth.Token, error) {
+	return f(ctx)
 }
 
 func TestExplicitOptionScopesLastWinsAndEmpty(t *testing.T) {
@@ -3426,7 +3793,20 @@ func TestExplicitOptionScopesLastWinsAndEmpty(t *testing.T) {
 	t.Run("zeroFlagAmbientOptions_matches_option_WithScopes_last_wins_and_reset", func(t *testing.T) {
 		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 
-		var gotIAMScopes []string
+		var (
+			scopesMu     sync.Mutex
+			gotIAMScopes []string
+		)
+		resetIAMScopes := func() {
+			scopesMu.Lock()
+			gotIAMScopes = nil
+			scopesMu.Unlock()
+		}
+		readIAMScopes := func() []string {
+			scopesMu.Lock()
+			defer scopesMu.Unlock()
+			return slices.Clone(gotIAMScopes)
+		}
 		stsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"access_token":"src-tok","token_type":"Bearer","expires_in":3600}`)
@@ -3439,7 +3819,9 @@ func TestExplicitOptionScopesLastWinsAndEmpty(t *testing.T) {
 				Scope []string `json:"scope"`
 			}
 			if json.Unmarshal(body, &req) == nil {
-				gotIAMScopes = req.Scope
+				scopesMu.Lock()
+				gotIAMScopes = slices.Clone(req.Scope)
+				scopesMu.Unlock()
 			}
 			w.Header().Set("Content-Type", "application/json")
 			exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
@@ -3489,12 +3871,12 @@ func TestExplicitOptionScopesLastWinsAndEmpty(t *testing.T) {
 			t.Fatalf("BigQueryRESTOptions(empty WithScopes): %v", err)
 		}
 		defer cleanupEmpty()
-		gotIAMScopes = nil
+		resetIAMScopes()
 		if _, err := extractCreds(optsEmpty).Token(context.Background()); err != nil {
 			t.Fatalf("Token(empty WithScopes): %v", err)
 		}
-		if !slices.Equal(gotIAMScopes, []string{bigqueryapi.BigqueryScope}) {
-			t.Fatalf("IAM scopes with empty WithScopes() = %v, want [%q]", gotIAMScopes, bigqueryapi.BigqueryScope)
+		if got := readIAMScopes(); !slices.Equal(got, []string{bigqueryapi.BigqueryScope}) {
+			t.Fatalf("IAM scopes with empty WithScopes() = %v, want [%q]", got, bigqueryapi.BigqueryScope)
 		}
 
 		// Later narrower option.WithScopes overwrites earlier broader scope (no over-scoping).
@@ -3509,12 +3891,12 @@ func TestExplicitOptionScopesLastWinsAndEmpty(t *testing.T) {
 			t.Fatalf("BigQueryRESTOptions(scope downgrade): %v", err)
 		}
 		defer cleanupNarrow()
-		gotIAMScopes = nil
+		resetIAMScopes()
 		if _, err := extractCreds(optsNarrow).Token(context.Background()); err != nil {
 			t.Fatalf("Token(scope downgrade): %v", err)
 		}
-		if !slices.Equal(gotIAMScopes, []string{narrowScope}) {
-			t.Fatalf("IAM scopes after scope downgrade = %v, want [%q]", gotIAMScopes, narrowScope)
+		if got := readIAMScopes(); !slices.Equal(got, []string{narrowScope}) {
+			t.Fatalf("IAM scopes after scope downgrade = %v, want [%q]", got, narrowScope)
 		}
 
 		// Trailing empty option.WithScopes() clears prior scope override back to default scopes.
@@ -3527,12 +3909,12 @@ func TestExplicitOptionScopesLastWinsAndEmpty(t *testing.T) {
 			t.Fatalf("BigQueryRESTOptions(trailing empty WithScopes): %v", err)
 		}
 		defer cleanupReset()
-		gotIAMScopes = nil
+		resetIAMScopes()
 		if _, err := extractCreds(optsReset).Token(context.Background()); err != nil {
 			t.Fatalf("Token(trailing empty WithScopes): %v", err)
 		}
-		if !slices.Equal(gotIAMScopes, []string{bigqueryapi.BigqueryScope}) {
-			t.Fatalf("IAM scopes after trailing empty WithScopes() = %v, want [%q]", gotIAMScopes, bigqueryapi.BigqueryScope)
+		if got := readIAMScopes(); !slices.Equal(got, []string{bigqueryapi.BigqueryScope}) {
+			t.Fatalf("IAM scopes after trailing empty WithScopes() = %v, want [%q]", got, bigqueryapi.BigqueryScope)
 		}
 	})
 }
@@ -3573,17 +3955,18 @@ func TestGDCHSafeCredentialsNegotiatesHTTP11ALPN(t *testing.T) {
 			_, _ = io.WriteString(w, `{"access_token":"gdch-alpn-tok","token_type":"Bearer","expires_in":3600}`)
 		}))
 		srv.EnableHTTP2 = true
+		srv.TLS = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			NextProtos: []string{"h2", "http/1.1"},
+			GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				mu.Lock()
+				offeredProtos = slices.Clone(hello.SupportedProtos)
+				mu.Unlock()
+				return nil, nil
+			},
+		}
 		srv.StartTLS()
 		defer srv.Close()
-
-		baseServerTLS := srv.TLS.Clone()
-		baseServerTLS.NextProtos = []string{"h2", "http/1.1"}
-		srv.TLS.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			mu.Lock()
-			offeredProtos = slices.Clone(hello.SupportedProtos)
-			mu.Unlock()
-			return baseServerTLS, nil
-		}
 
 		cloneDefaultTransportForTest(t, func(tr *http.Transport) {
 			tr.TLSClientConfig = &tls.Config{
@@ -3659,17 +4042,18 @@ func TestGDCHSafeCredentialsNegotiatesHTTP11ALPN(t *testing.T) {
 			_, _ = io.WriteString(w, `{"access_token":"gdch-proxy-alpn-tok","token_type":"Bearer","expires_in":3600}`)
 		}))
 		targetSrv.EnableHTTP2 = true
+		targetSrv.TLS = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			NextProtos: []string{"h2", "http/1.1"},
+			GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				mu.Lock()
+				targetOffered = slices.Clone(hello.SupportedProtos)
+				mu.Unlock()
+				return nil, nil
+			},
+		}
 		targetSrv.StartTLS()
 		defer targetSrv.Close()
-
-		targetBaseTLS := targetSrv.TLS.Clone()
-		targetBaseTLS.NextProtos = []string{"h2", "http/1.1"}
-		targetSrv.TLS.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			mu.Lock()
-			targetOffered = slices.Clone(hello.SupportedProtos)
-			mu.Unlock()
-			return targetBaseTLS, nil
-		}
 
 		// Dedicated TLS cert for the HTTPS CONNECT proxy, advertising h2 + http/1.1.
 		proxyCertHolder := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -3684,7 +4068,6 @@ func TestGDCHSafeCredentialsNegotiatesHTTP11ALPN(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = proxyLn.Close() }()
 
 		proxyServerTLS := &tls.Config{
 			MinVersion:   tls.VersionTLS12,
@@ -3700,13 +4083,22 @@ func TestGDCHSafeCredentialsNegotiatesHTTP11ALPN(t *testing.T) {
 				return proxyServerTLS, nil
 			},
 		})
+		var proxyWG sync.WaitGroup
+		t.Cleanup(func() {
+			_ = proxyLn.Close()
+			proxyWG.Wait()
+		})
+		proxyWG.Add(1)
 		go func() {
+			defer proxyWG.Done()
 			for {
 				conn, aErr := proxyTLSListener.Accept()
 				if aErr != nil {
 					return
 				}
+				proxyWG.Add(1)
 				go func(c net.Conn) {
+					defer proxyWG.Done()
 					defer func() { _ = c.Close() }()
 					tc, ok := c.(*tls.Conn)
 					if !ok {
@@ -3736,10 +4128,12 @@ func TestGDCHSafeCredentialsNegotiatesHTTP11ALPN(t *testing.T) {
 					go func() {
 						defer wg.Done()
 						_, _ = io.Copy(up, br)
+						_ = up.Close()
 					}()
 					go func() {
 						defer wg.Done()
 						_, _ = io.Copy(tc, up)
+						_ = tc.Close()
 					}()
 					wg.Wait()
 				}(conn)

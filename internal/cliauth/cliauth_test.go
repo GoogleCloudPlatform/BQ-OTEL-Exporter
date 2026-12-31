@@ -1744,32 +1744,115 @@ func TestConfigIsZeroWhitespaceSliceHasAuthOptionAndNonSeekableFile(t *testing.T
 			t.Fatalf("/dev/stdin subprocess failed: %v\noutput:\n%s", runErr, string(out))
 		}
 	})
+
+	t.Run("inherited regular file on /dev/stdin and /dev/fd/3 works across Validate and option builders", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("inherited /dev/stdin and /dev/fd/3 regular-file tests require Unix")
+		}
+		if _, err := os.Stat("/dev/stdin"); err != nil {
+			t.Skipf("/dev/stdin unavailable on %s: %v", runtime.GOOS, err)
+		}
+		if _, err := os.Stat("/dev/fd"); err != nil {
+			t.Skipf("/dev/fd unavailable on %s: %v", runtime.GOOS, err)
+		}
+		privPEM := generateRSAPrivateKeyPEM(t)
+		saPath := writeServiceAccountCredFile(t, privPEM, "")
+
+		t.Run("regular_file_dev_stdin", func(t *testing.T) {
+			f, err := os.Open(saPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = f.Close() }()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.run=^TestDevStdinPipeCredentialsSubprocess$")
+			cmd.Env = append(os.Environ(), "GO_TEST_DEV_STDIN_HELPER=1", "GO_TEST_INHERITED_FD_PATH=/dev/stdin")
+			cmd.Stdin = f
+			out, runErr := cmd.CombinedOutput()
+			if runErr != nil {
+				t.Fatalf("/dev/stdin regular-file subprocess failed: %v\noutput:\n%s", runErr, string(out))
+			}
+		})
+
+		t.Run("unlinked_regular_file_dev_stdin_herestring", func(t *testing.T) {
+			raw, err := os.ReadFile(saPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tmpPath := filepath.Join(t.TempDir(), "herestring.json")
+			if err := os.WriteFile(tmpPath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Open(tmpPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = f.Close() }()
+			if err := os.Remove(tmpPath); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.run=^TestDevStdinPipeCredentialsSubprocess$")
+			cmd.Env = append(os.Environ(), "GO_TEST_DEV_STDIN_HELPER=1", "GO_TEST_INHERITED_FD_PATH=/dev/stdin")
+			cmd.Stdin = f
+			out, runErr := cmd.CombinedOutput()
+			if runErr != nil {
+				t.Fatalf("/dev/stdin unlinked regular-file subprocess failed: %v\noutput:\n%s", runErr, string(out))
+			}
+		})
+
+		t.Run("regular_file_dev_fd_3", func(t *testing.T) {
+			f, err := os.Open(saPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = f.Close() }()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.run=^TestDevStdinPipeCredentialsSubprocess$")
+			cmd.Env = append(os.Environ(), "GO_TEST_DEV_STDIN_HELPER=1", "GO_TEST_INHERITED_FD_PATH=/dev/fd/3")
+			cmd.ExtraFiles = []*os.File{f}
+			out, runErr := cmd.CombinedOutput()
+			if runErr != nil {
+				t.Fatalf("/dev/fd/3 regular-file subprocess failed: %v\noutput:\n%s", runErr, string(out))
+			}
+		})
+	})
 }
 
 func TestDevStdinPipeCredentialsSubprocess(t *testing.T) {
 	if os.Getenv("GO_TEST_DEV_STDIN_HELPER") != "1" {
 		t.Skip("helper subprocess test")
 	}
-	cfg := &Config{CredentialsFile: "/dev/stdin"}
+	credPath := os.Getenv("GO_TEST_INHERITED_FD_PATH")
+	if credPath == "" {
+		credPath = "/dev/stdin"
+	}
+	cfg := &Config{CredentialsFile: credPath}
 	if err := cfg.Validate(); err != nil {
-		t.Fatalf("Validate(/dev/stdin): %v", err)
+		t.Fatalf("Validate(%s): %v", credPath, err)
 	}
 	ctx := context.Background()
 	_, closeBQ, err := cfg.BigQueryRESTOptions(ctx)
 	if err != nil {
-		t.Fatalf("BigQueryRESTOptions(/dev/stdin): %v", err)
+		t.Fatalf("BigQueryRESTOptions(%s): %v", credPath, err)
 	}
 	defer closeBQ()
 
 	_, closeW, err := cfg.BigQueryWriteOptions(ctx)
 	if err != nil {
-		t.Fatalf("BigQueryWriteOptions(/dev/stdin): %v", err)
+		t.Fatalf("BigQueryWriteOptions(%s): %v", credPath, err)
 	}
 	defer closeW()
 
 	_, closeSt, err := cfg.StorageOptions(ctx, nil)
 	if err != nil {
-		t.Fatalf("StorageOptions(/dev/stdin): %v", err)
+		t.Fatalf("StorageOptions(%s): %v", credPath, err)
 	}
 	defer closeSt()
 }

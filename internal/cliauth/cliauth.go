@@ -40,7 +40,9 @@ import (
 	"google.golang.org/api/option"
 	htransport "google.golang.org/api/transport/http"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 )
@@ -53,6 +55,17 @@ const (
 	maxProxyConnectResponseBytes       = 64 << 10 // 64 KiB upper bound for HTTP CONNECT response headers
 	impersonationResponseHeaderTimeout = 30 * time.Second
 	impersonationClientTimeout         = 60 * time.Second
+	maxTransientUniverseLoadTimeouts   = 3
+	// outerCacheBypassEarlyExpiry forces the outer auth.CachedTokenProvider on
+	// lazyValidatedAmbientCredentials to always delegate to
+	// lazyAmbientTokenProvider.Token while preserving the concrete
+	// *auth.cachedTokenProvider type with DisableAsyncRefresh=true so
+	// httptransport does not re-wrap it with detached async refreshes.
+	// lazyAmbientTokenProvider.Token clamps zero or far-future expiries on a
+	// shallow clone below now+outerCacheBypassEarlyExpiry so the outer cache
+	// never serves a stale token after cleanup(), while actual token caching
+	// still happens inside the loaded underlying credentials' synchronous cache.
+	outerCacheBypassEarlyExpiry = 100 * 365 * 24 * time.Hour
 )
 
 var (
@@ -82,7 +95,7 @@ var (
 	credCacheInitMu            sync.Mutex
 
 	errBigQueryWriteEndpointPath = errors.New("invalid -bigquery-endpoint: Storage Write API gRPC endpoint must not include a URL path (expected https://host[:port], host:port, or loopback http://127.0.0.1:port)")
-	errAmbientCredentialsClosed  = errors.New("ambient credentials have been closed")
+	errAmbientCredentialsClosed  = fmt.Errorf("ambient credentials have been closed: %w", context.Canceled)
 )
 
 // SetImpersonationHTTPTransport installs a module-internal transport wrapper
@@ -437,10 +450,31 @@ func (c *Config) resolveAndValidate(scopes []string) (*resolvedConfig, error) {
 
 const credentialsFlagReadErrPrefix = "reading -credentials-file"
 
-type pipeFDIdentity struct {
-	dev uint64
-	ino uint64
+type inheritedFDKind uint8
+
+const (
+	inheritedFDNone inheritedFDKind = iota
+	inheritedFDPipe
+	inheritedFDRegular
+)
+
+type inheritedFDIdentity struct {
+	dev  uint64
+	ino  uint64
+	size int64
+	kind inheritedFDKind
 }
+
+func (id inheritedFDIdentity) sameTarget(other inheritedFDIdentity) bool {
+	return id.kind != inheritedFDNone &&
+		id.kind == other.kind &&
+		id.dev == other.dev &&
+		id.ino == other.ino
+}
+
+// statCredentialsPath wraps os.Stat so Unix tests can simulate BSD/Darwin
+// devfs stat device-ID divergence on inherited /dev/stdin and /dev/fd/<n> paths.
+var statCredentialsPath = os.Stat
 
 func readBoundedCredentialsReader(path string, r io.Reader, maxBytes int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
@@ -455,22 +489,50 @@ func readBoundedCredentialsReader(path string, r io.Reader, maxBytes int64) ([]b
 }
 
 func readBoundedCredentialsFile(path string) ([]byte, error) {
-	info, err := os.Stat(path)
+	info, err := statCredentialsPath(path)
 	if err != nil {
 		return nil, googlehttp.WrapCredentialsReadError(credentialsFlagReadErrPrefix, path, err)
 	}
 	if info.IsDir() {
 		return nil, fmt.Errorf("%s %q: path is a directory", credentialsFlagReadErrPrefix, path)
 	}
-	if pipeID, ok := inspectProcessSubstitutionPipe(path); ok {
-		f, openErr := os.Open(path)
+	if fdID, ok := inspectInheritedCredentialsFD(path); ok {
+		if fdID.kind == inheritedFDRegular && fdID.size > maxCredentialsFileBytes {
+			return nil, fmt.Errorf("%s %q: file size %d exceeds maximum size of %d bytes",
+				credentialsFlagReadErrPrefix, path, fdID.size, maxCredentialsFileBytes)
+		}
+		var (
+			f       *os.File
+			openErr error
+		)
+		if fdID.kind == inheritedFDRegular {
+			f, openErr = openRegularFile(path)
+		} else {
+			f, openErr = os.Open(path)
+		}
 		if openErr != nil {
 			return nil, googlehttp.WrapCredentialsReadError(credentialsFlagReadErrPrefix, path, openErr)
 		}
 		defer func() { _ = f.Close() }()
 
-		if !fileMatchesPipeIdentity(f, pipeID) {
+		openedID, ok := statInheritedCredentialsFile(f)
+		if !ok || !openedID.sameTarget(fdID) {
 			return nil, fmt.Errorf("%s %q: file changed while opening", credentialsFlagReadErrPrefix, path)
+		}
+		if openedID.kind == inheritedFDRegular && openedID.size > maxCredentialsFileBytes {
+			return nil, fmt.Errorf("%s %q: file size %d exceeds maximum size of %d bytes",
+				credentialsFlagReadErrPrefix, path, openedID.size, maxCredentialsFileBytes)
+		}
+		if openedID.kind == inheritedFDRegular {
+			// On macOS, BSD, and Solaris, opening /dev/fd/<n> or /dev/stdin
+			// duplicates the descriptor and shares its open file offset. Read
+			// positionally from byte 0 via pread(2) so non-zero offsets and
+			// repeated reads do not hit EOF or advance the caller's cursor.
+			return readBoundedCredentialsReader(
+				path,
+				io.NewSectionReader(f, 0, maxCredentialsFileBytes+2),
+				maxCredentialsFileBytes,
+			)
 		}
 		return readBoundedCredentialsReader(path, f, maxCredentialsFileBytes)
 	}
@@ -1386,13 +1448,33 @@ func stsAudienceOriginFromEndpoint(raw string) string {
 	return ep.origin
 }
 
+// detectAmbientCredentials wraps googlehttp.CredentialsWithPolicy so tests can
+// inject deterministic metadata-timeout failures without sleeping on external
+// network dialers.
+var detectAmbientCredentials = googlehttp.CredentialsWithPolicy
+
+func isTransientTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return status.Code(err) == codes.DeadlineExceeded
+}
+
 type lazyAmbientCredentials struct {
 	clientUniverse string
 	detect         credentials.DetectOptions
 	lifetimeCtx    context.Context
 
 	// loadMu serializes one-time credential detection without blocking close().
-	loadMu sync.Mutex
+	loadMu            sync.Mutex
+	transientTimeouts int
 
 	// stateMu protects cached state and shutdown flags and is never held across I/O.
 	stateMu          sync.Mutex
@@ -1499,7 +1581,7 @@ func (l *lazyAmbientCredentials) load(ctx context.Context) (*auth.Credentials, f
 		return nil
 	}
 
-	creds, closeCreds, err := googlehttp.CredentialsWithPolicy(l.detect, nil, policy)
+	creds, closeCreds, err := detectAmbientCredentials(l.detect, nil, policy)
 	if err != nil {
 		return l.storeLoadError(fmt.Errorf("loading credentials: %w", err))
 	}
@@ -1522,8 +1604,15 @@ func (l *lazyAmbientCredentials) load(ctx context.Context) (*auth.Credentials, f
 		if loadCtxErr != nil {
 			return nil, nil, "", err
 		}
+		if isTransientTimeoutError(err) {
+			l.transientTimeouts++
+			if l.transientTimeouts < maxTransientUniverseLoadTimeouts {
+				return nil, nil, "", err
+			}
+		}
 		return l.storeLoadError(err)
 	}
+	l.transientTimeouts = 0
 
 	policyMu.Lock()
 	info := chainInfo
@@ -1590,6 +1679,9 @@ type lazyAmbientTokenProvider struct {
 }
 
 func (p *lazyAmbientTokenProvider) Token(ctx context.Context) (*auth.Token, error) {
+	if p.loader.isClosed() || p.loader.lifetimeCtx.Err() != nil {
+		return nil, errAmbientCredentialsClosed
+	}
 	creds, closeCreds, _, err := p.loader.load(ctx)
 	if err != nil {
 		return nil, err
@@ -1598,11 +1690,19 @@ func (p *lazyAmbientTokenProvider) Token(ctx context.Context) (*auth.Token, erro
 	defer stopCancel()
 
 	tok, err := creds.Token(tokenCtx)
-	if p.loader.isClosed() {
+	if p.loader.isClosed() || p.loader.lifetimeCtx.Err() != nil {
 		if closeCreds != nil {
 			closeCreds()
 		}
 		return nil, errAmbientCredentialsClosed
+	}
+	if err == nil && tok != nil {
+		now := time.Now()
+		if tok.Expiry.IsZero() || !tok.Expiry.Round(0).Add(-outerCacheBypassEarlyExpiry).Before(now) {
+			cloned := *tok
+			cloned.Expiry = now.Add(outerCacheBypassEarlyExpiry / 2)
+			tok = &cloned
+		}
 	}
 	return tok, err
 }
@@ -1623,6 +1723,7 @@ func newLazyValidatedAmbientCredentials(scopes []string, audience, stsAudience, 
 	creds := auth.NewCredentials(&auth.CredentialsOptions{
 		TokenProvider: auth.NewCachedTokenProvider(&lazyAmbientTokenProvider{loader: loader}, &auth.CachedTokenProviderOptions{
 			DisableAsyncRefresh: true,
+			ExpireEarly:         outerCacheBypassEarlyExpiry,
 		}),
 		ProjectIDProvider: auth.CredentialsPropertyFunc(func(ctx context.Context) (string, error) {
 			c, closeCreds, _, err := loader.load(ctx)
