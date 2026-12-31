@@ -95,8 +95,12 @@ type routerEntry struct {
 	key             DestinationKey
 	clientCtx       context.Context
 	clientCancel    context.CancelFunc
+	dialCancel      context.CancelFunc
+	dialDone        chan struct{}
+	dialing         bool
 	writer          routedWriter
 	initErr         error
+	initPanic       any
 	ready           chan struct{}
 	elem            *list.Element
 	lastUsed        time.Time
@@ -332,7 +336,7 @@ func (r *Router) collectExpiredLocked(now time.Time) []*routerEntry {
 	for elem := r.lru.Back(); elem != nil; {
 		prev := elem.Prev()
 		e := elem.Value.(*routerEntry)
-		if e.inFlight == 0 && now.Sub(e.lastUsed) >= r.idleTTL {
+		if e.inFlight == 0 && !e.dialing && now.Sub(e.lastUsed) >= r.idleTTL {
 			r.lru.Remove(elem)
 			delete(r.entries, e.key)
 			e.elem = nil
@@ -428,20 +432,7 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 			e.lastUsed = now
 			r.activeLeases.Add(1)
 			unlockMu()
-			select {
-			case <-e.ready:
-				if e.initErr != nil {
-					r.release(e)
-					return nil, e.initErr
-				}
-				return &WriterLease{router: r, entry: e}, nil
-			case <-ctx.Done():
-				r.release(e)
-				if waitedForCapacity {
-					return nil, capacityWaitErr(ctx.Err())
-				}
-				return nil, ctx.Err()
-			}
+			return r.waitForEntry(ctx, e, false, waitedForCapacity, capacityWaitErr)
 		}
 
 		// Coalesce concurrent misses for the same uncached destination behind
@@ -557,6 +548,39 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 		}
 
 		clientCtx, clientCancel := context.WithCancel(r.evictCtx)
+		if r.newClient != nil {
+			// Run the cold client dial decoupled from any individual caller's
+			// context so canceling or timing out the opener never aborts a
+			// shared dial while coalesced healthy waiters remain. The dial is
+			// canceled only when the last active waiter leaves or on Router
+			// close. The first client serves slot 0 only, so slotCtx can end
+			// without ending the destination's lifetime context.
+			slotCtx, slotCancel := context.WithCancel(clientCtx)
+			entry := &routerEntry{
+				key:          dest,
+				clientCtx:    clientCtx,
+				clientCancel: clientCancel,
+				dialCancel:   slotCancel,
+				dialDone:     make(chan struct{}),
+				dialing:      true,
+				ready:        make(chan struct{}),
+				lastUsed:     now,
+				inFlight:     1,
+			}
+			entry.elem = r.lru.PushFront(entry)
+			r.entries[dest] = entry
+			r.liveWriters++
+			liveAfter := r.liveWriters
+			gov := r.governorForLocked(dest)
+			r.activeLeases.Add(1)
+			r.closeWG.Add(1)
+			releaseOpenerLocked()
+			unlockMu()
+
+			go r.runColdDial(slotCtx, entry, dest, slotCancel, gov, liveAfter)
+			return r.waitForEntry(ctx, entry, true, waitedForCapacity, capacityWaitErr)
+		}
+
 		entry := &routerEntry{
 			key:          dest,
 			clientCtx:    clientCtx,
@@ -575,23 +599,14 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 		unlockMu()
 
 		var (
-			createdClient  *managedwriter.Client
-			clientOwned    bool
-			readyClosed    bool
-			entrySettled   bool
-			stopDialCancel func() bool
+			readyClosed  bool
+			entrySettled bool
 		)
 		defer func() {
 			if entrySettled {
 				return
 			}
-			if stopDialCancel != nil {
-				stopDialCancel()
-			}
 			clientCancel()
-			if createdClient != nil && !clientOwned {
-				_ = createdClient.Close()
-			}
 			if !muHeld {
 				lockMu()
 			}
@@ -626,90 +641,13 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 			r.release(entry)
 		}()
 
-		wClient := r.client
-		ownedClient := false
-		var cancelSlotClient context.CancelFunc
-		if r.newClient != nil {
-			stopDialCancel = context.AfterFunc(ctx, clientCancel)
-			// The first client serves slot 0 only, so it gets a context of its
-			// own that can end without ending the destination's.
-			slotCtx, slotCancel := context.WithCancel(clientCtx)
-			cancelSlotClient = slotCancel
-			c, cErr := r.newClient(slotCtx, dest)
-			dialCtxFired := !stopDialCancel()
-			stopDialCancel = nil
-			if cErr == nil && dialCtxFired {
-				cErr = ctx.Err()
-				if cErr == nil {
-					cErr = context.Canceled
-				}
-			}
-			if cErr != nil {
-				clientCancel()
-				if c != nil {
-					_ = c.Close()
-				}
-				lockMu()
-				if !entry.closed {
-					if !entry.evicting {
-						entry.evicting = true
-						r.inFlightEvictions++
-					}
-					if !entry.closingReserved {
-						entry.closingReserved = true
-						r.closingCount[dest]++
-					}
-				}
-				if entry.elem != nil {
-					r.lru.Remove(entry.elem)
-					entry.elem = nil
-				}
-				if r.entries[dest] == entry {
-					delete(r.entries, dest)
-				}
-				entry.evicted = true
-				if entry.closeReason == "" {
-					entry.closeReason = "client_init_error"
-				}
-				entry.initErr = cErr
-				close(entry.ready)
-				readyClosed = true
-				r.notifyLocked()
-				hook := r.onBeforeInitFailRelease
-				unlockMu()
-				if hook != nil {
-					hook(dest)
-				}
-				entrySettled = true
-				r.release(entry)
-				return nil, cErr
-			}
-			createdClient = c
-			wClient = c
-			ownedClient = c != nil
-		}
-
 		wOpts := r.baseOpts
 		wOpts.Project = dest.Project
 		wOpts.Dataset = dest.Dataset
 		wOpts.Table = dest.Table
-		wOpts.OwnedClient = ownedClient
+		wOpts.OwnedClient = false
 		wOpts.recreate = gov
-		if ownedClient {
-			// Every slot of a simplex writer dials a client of its own, so a
-			// blocked send on one slot never costs the destination or its other
-			// slots. A multiplexed writer has one client for all of them, and
-			// can only be interrupted as a whole.
-			wOpts.cancelClient = cancelSlotClient
-			wOpts.dialSlotClient = func(dialCtx context.Context) (*managedwriter.Client, error) {
-				return r.newClient(dialCtx, dest)
-			}
-			wOpts.OnTransportInterrupt = func() {
-				r.interruptEntry(entry)
-			}
-		}
-		w := r.newWriter(clientCtx, wClient, wOpts)
-		clientOwned = ownedClient
+		w := r.newWriter(clientCtx, r.client, wOpts)
 
 		lockMu()
 		entry.writer = w
@@ -735,6 +673,283 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 	}
 }
 
+func (r *Router) waitForEntry(
+	ctx context.Context,
+	e *routerEntry,
+	isOpener bool,
+	waitedForCapacity bool,
+	capacityWaitErr func(error) error,
+) (*WriterLease, error) {
+	select {
+	case <-e.ready:
+		if e.initPanic != nil && isOpener {
+			r.release(e)
+			panic(e.initPanic)
+		}
+		if e.initErr != nil {
+			r.release(e)
+			return nil, e.initErr
+		}
+		return &WriterLease{router: r, entry: e}, nil
+	case <-ctx.Done():
+		_, dialReady := r.releaseDialWaiter(e)
+		if dialReady && e.initErr != nil {
+			if waitedForCapacity && isContextStoppedError(e.initErr) {
+				return nil, capacityWaitErr(ctx.Err())
+			}
+			return nil, e.initErr
+		}
+		if waitedForCapacity {
+			return nil, capacityWaitErr(ctx.Err())
+		}
+		return nil, ctx.Err()
+	}
+}
+
+func (r *Router) runColdDial(
+	slotCtx context.Context,
+	entry *routerEntry,
+	dest DestinationKey,
+	slotCancel context.CancelFunc,
+	gov *recreateGovernor,
+	liveAfter int,
+) {
+	defer r.closeWG.Done()
+	defer close(entry.dialDone)
+
+	var (
+		createdClient *managedwriter.Client
+		clientOwned   bool
+		readyClosed   bool
+		settled       bool
+	)
+	defer func() {
+		if settled {
+			return
+		}
+		rec := recover()
+		slotCancel()
+		entry.clientCancel()
+		if createdClient != nil && !clientOwned {
+			_ = createdClient.Close()
+		}
+		r.mu.Lock()
+		if !entry.closed {
+			if !entry.evicting && !r.closed {
+				entry.evicting = true
+				r.inFlightEvictions++
+			}
+			if !entry.closingReserved {
+				entry.closingReserved = true
+				r.closingCount[dest]++
+			}
+		}
+		if entry.elem != nil {
+			r.lru.Remove(entry.elem)
+			entry.elem = nil
+		}
+		if r.entries[dest] == entry {
+			delete(r.entries, dest)
+		}
+		entry.evicted = true
+		entry.dialing = false
+		if entry.closeReason == "" {
+			entry.closeReason = "client_init_error"
+		}
+		if !readyClosed {
+			entry.initErr = errors.New("router destination initialization panicked")
+			entry.initPanic = rec
+			close(entry.ready)
+			readyClosed = true
+		}
+		r.notifyLocked()
+		r.mu.Unlock()
+		r.finishAbandonedDialClose(entry, dest)
+	}()
+
+	c, cErr := r.newClient(slotCtx, dest)
+	if cErr != nil {
+		slotCancel()
+		entry.clientCancel()
+		if c != nil {
+			_ = c.Close()
+		}
+		r.failColdDial(entry, dest, cErr, true, &readyClosed)
+		settled = true
+		return
+	}
+	createdClient = c
+	ownedClient := c != nil
+
+	// Check before constructing a Writer whether the last waiter,
+	// CloseContext, or router lifetime context already abandoned this entry
+	// while NewClient was finishing.
+	r.mu.Lock()
+	abandoned := entry.evicted || r.closed || slotCtx.Err() != nil
+	wasClosed := r.closed
+	r.mu.Unlock()
+	if abandoned {
+		slotCancel()
+		entry.clientCancel()
+		if createdClient != nil {
+			_ = createdClient.Close()
+			createdClient = nil
+		}
+		err := context.Canceled
+		if wasClosed {
+			err = errRouterClosed
+		} else if slotErr := slotCtx.Err(); slotErr != nil {
+			err = slotErr
+		}
+		r.failColdDial(entry, dest, err, false, &readyClosed)
+		settled = true
+		return
+	}
+
+	wOpts := r.baseOpts
+	wOpts.Project = dest.Project
+	wOpts.Dataset = dest.Dataset
+	wOpts.Table = dest.Table
+	wOpts.OwnedClient = ownedClient
+	wOpts.recreate = gov
+	if ownedClient {
+		// Every slot of a simplex writer dials a client of its own, so a
+		// blocked send on one slot never costs the destination or its other
+		// slots. A multiplexed writer has one client for all of them, and
+		// can only be interrupted as a whole.
+		wOpts.cancelClient = slotCancel
+		wOpts.dialSlotClient = func(dialCtx context.Context) (*managedwriter.Client, error) {
+			return r.newClient(dialCtx, dest)
+		}
+		wOpts.OnTransportInterrupt = func() {
+			r.interruptEntry(entry)
+		}
+	}
+	w := r.newWriter(entry.clientCtx, c, wOpts)
+	clientOwned = ownedClient
+
+	r.mu.Lock()
+	entry.writer = w
+	entry.dialing = false
+	wasClosed = r.closed
+	evicted := entry.evicted
+	if wasClosed {
+		entry.initErr = errRouterClosed
+	} else if evicted {
+		entry.initErr = context.Canceled
+	}
+	close(entry.ready)
+	readyClosed = true
+	r.notifyLocked()
+	r.mu.Unlock()
+	settled = true
+
+	if wasClosed || evicted {
+		r.finishAbandonedDialClose(entry, dest)
+		return
+	}
+
+	if r.baseOpts.Logger != nil {
+		r.baseOpts.Logger.Info("activated routed destination writer",
+			zap.String("destination", dest.TableID()),
+			zap.Int("active_destinations", liveAfter),
+			zap.Int("max_destinations", r.maxDestinations),
+		)
+	}
+}
+
+func (r *Router) failColdDial(
+	entry *routerEntry,
+	dest DestinationKey,
+	initErr error,
+	runFailHook bool,
+	readyClosed *bool,
+) {
+	r.mu.Lock()
+	if !entry.closed {
+		if !entry.evicting && !r.closed {
+			entry.evicting = true
+			r.inFlightEvictions++
+		}
+		if !entry.closingReserved {
+			entry.closingReserved = true
+			r.closingCount[dest]++
+		}
+	}
+	if entry.elem != nil {
+		r.lru.Remove(entry.elem)
+		entry.elem = nil
+	}
+	if r.entries[dest] == entry {
+		delete(r.entries, dest)
+	}
+	entry.evicted = true
+	entry.dialing = false
+	if entry.closeReason == "" {
+		entry.closeReason = "client_init_error"
+	}
+	if r.closed && isContextStoppedError(initErr) {
+		initErr = errRouterClosed
+	}
+	entry.initErr = initErr
+	var hook func(DestinationKey)
+	if runFailHook {
+		hook = r.onBeforeInitFailRelease
+	}
+	r.notifyLocked()
+	r.mu.Unlock()
+
+	if hook != nil {
+		hook(dest)
+	}
+	close(entry.ready)
+	*readyClosed = true
+
+	r.finishAbandonedDialClose(entry, dest)
+}
+
+func (r *Router) finishAbandonedDialClose(entry *routerEntry, dest DestinationKey) {
+	r.mu.Lock()
+	var (
+		shouldClose bool
+		closeCtx    context.Context
+		reason      string
+	)
+	if entry.inFlight == 0 && entry.evicted && !entry.closed {
+		entry.closed = true
+		if !entry.closingReserved {
+			entry.closingReserved = true
+			r.closingCount[dest]++
+		}
+		r.closeWG.Add(1)
+		shouldClose = true
+		if r.closed {
+			closeCtx = r.shutdownCtx
+			reason = "shutdown"
+		} else {
+			closeCtx = r.evictCtx
+			reason = entry.closeReason
+			if reason == "" {
+				reason = "client_init_error"
+			}
+		}
+	}
+	r.mu.Unlock()
+	if !shouldClose {
+		return
+	}
+	if closeCtx == nil {
+		closeCtx = r.evictCtx
+	}
+	if err := r.closeOneErr(closeCtx, entry, reason); err != nil {
+		r.mu.Lock()
+		if r.closed {
+			r.shutdownCloseErrs = append(r.shutdownCloseErrs, err)
+		}
+		r.mu.Unlock()
+	}
+}
+
 func (r *Router) governorForLocked(dest DestinationKey) *recreateGovernor {
 	if gov, ok := r.governors[dest]; ok {
 		return gov
@@ -751,7 +966,7 @@ func (r *Router) governorForLocked(dest DestinationKey) *recreateGovernor {
 func (r *Router) pickIdleEvictionVictimLocked() *routerEntry {
 	for elem := r.lru.Back(); elem != nil; elem = elem.Prev() {
 		e := elem.Value.(*routerEntry)
-		if e.inFlight == 0 {
+		if e.inFlight == 0 && !e.dialing {
 			return e
 		}
 	}
@@ -793,7 +1008,7 @@ func (r *Router) interruptEntry(e *routerEntry) {
 			e.closingReserved = true
 			r.closingCount[e.key]++
 		}
-		if e.inFlight == 0 {
+		if e.inFlight == 0 && !e.dialing {
 			e.closed = true
 			r.closeWG.Add(1)
 			closeNow = true
@@ -812,6 +1027,14 @@ func (r *Router) interruptEntry(e *routerEntry) {
 }
 
 func (r *Router) release(e *routerEntry) {
+	_, _ = r.releaseEntry(e, false)
+}
+
+func (r *Router) releaseDialWaiter(e *routerEntry) (abortedDial, dialReady bool) {
+	return r.releaseEntry(e, true)
+}
+
+func (r *Router) releaseEntry(e *routerEntry, fromDialWait bool) (abortedDial, dialReady bool) {
 	defer r.activeLeases.Done()
 	r.mu.Lock()
 	e.inFlight--
@@ -821,9 +1044,37 @@ func (r *Router) release(e *routerEntry) {
 		asyncClose  bool
 		closeCtx    context.Context
 		reason      string
+		dialCancel  context.CancelFunc
+		dialDone    chan struct{}
 	)
 	if e.inFlight == 0 {
-		if e.evicted && !e.closed {
+		if fromDialWait && e.dialing {
+			if e.elem != nil {
+				r.lru.Remove(e.elem)
+				e.elem = nil
+			}
+			if r.entries[e.key] == e {
+				delete(r.entries, e.key)
+			}
+			e.evicted = true
+			if e.closeReason == "" {
+				e.closeReason = "client_init_canceled"
+			}
+			if !e.closed {
+				if !e.evicting && !r.closed {
+					e.evicting = true
+					r.inFlightEvictions++
+				}
+				if !e.closingReserved {
+					e.closingReserved = true
+					r.closingCount[e.key]++
+				}
+			}
+			dialCancel = e.dialCancel
+			dialDone = e.dialDone
+			abortedDial = true
+			dialReady = true
+		} else if e.evicted && !e.closed {
 			e.closed = true
 			if !e.closingReserved {
 				e.closingReserved = true
@@ -853,13 +1104,23 @@ func (r *Router) release(e *routerEntry) {
 	}
 	r.mu.Unlock()
 
+	if abortedDial {
+		if dialCancel != nil {
+			dialCancel()
+		}
+		if dialDone != nil {
+			<-dialDone
+		}
+		return true, true
+	}
+
 	if shouldClose {
 		if closeCtx == nil {
 			closeCtx = r.evictCtx
 		}
 		if asyncClose {
 			go r.closeOne(closeCtx, e, reason)
-			return
+			return false, false
 		}
 		if err := r.closeOneErr(closeCtx, e, reason); err != nil {
 			r.mu.Lock()
@@ -868,7 +1129,9 @@ func (r *Router) release(e *routerEntry) {
 			}
 			r.mu.Unlock()
 		}
+		return false, fromDialWait && e.dialDone != nil
 	}
+	return false, false
 }
 
 func (r *Router) closeOne(ctx context.Context, e *routerEntry, reason string) {
@@ -913,6 +1176,9 @@ func (r *Router) closeOneErr(ctx context.Context, e *routerEntry, reason string)
 		}
 	}()
 	<-e.ready
+	if e.dialCancel != nil {
+		e.dialCancel()
+	}
 	if e.clientCancel != nil {
 		e.clientCancel()
 	}
@@ -992,7 +1258,10 @@ func (r *Router) CloseContext(ctx context.Context) error {
 	r.closed = true
 	r.shutdownCtx = ctx
 	r.notifyLocked()
-	var toClose []*routerEntry
+	var (
+		toClose     []*routerEntry
+		dialCancels []context.CancelFunc
+	)
 	for elem := r.lru.Front(); elem != nil; {
 		next := elem.Next()
 		e := elem.Value.(*routerEntry)
@@ -1000,7 +1269,10 @@ func (r *Router) CloseContext(ctx context.Context) error {
 		delete(r.entries, e.key)
 		e.elem = nil
 		e.evicted = true
-		if e.inFlight == 0 && !e.closed {
+		if e.dialing && e.dialCancel != nil {
+			dialCancels = append(dialCancels, e.dialCancel)
+		}
+		if e.inFlight == 0 && !e.dialing && !e.closed {
 			e.closed = true
 			if !e.closingReserved {
 				e.closingReserved = true
@@ -1012,6 +1284,10 @@ func (r *Router) CloseContext(ctx context.Context) error {
 		elem = next
 	}
 	r.mu.Unlock()
+
+	for _, cancel := range dialCancels {
+		cancel()
+	}
 
 	var (
 		errMu     sync.Mutex

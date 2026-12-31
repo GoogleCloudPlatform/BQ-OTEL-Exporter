@@ -98,6 +98,7 @@ var knownFieldTokens = map[string]bool{
 	"instrumentation_scope": true, "version": true, "time": true,
 	"object_refs": true, "uri": true, "authorizer": true,
 	"details": true, "log_name": true, "insert_id": true,
+	"is_truncated": true,
 
 	// Columns of the opt-in quarantine table that the signal contracts do
 	// not already name.
