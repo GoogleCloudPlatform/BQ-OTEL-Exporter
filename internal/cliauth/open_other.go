@@ -5,10 +5,7 @@
 
 package cliauth
 
-import (
-	"io/fs"
-	"os"
-)
+import "os"
 
 // openRegularFile uses standard os.Open on non-Unix platforms because
 // O_NONBLOCK FIFO open semantics are Unix-only. Callers still validate that
@@ -19,6 +16,10 @@ func openRegularFileOS(path string) (*os.File, error) {
 	return os.Open(path)
 }
 
-func isProcessSubstitutionPipe(string, fs.FileInfo) bool {
+func inspectProcessSubstitutionPipe(string) (pipeFDIdentity, bool) {
+	return pipeFDIdentity{}, false
+}
+
+func fileMatchesPipeIdentity(*os.File, pipeFDIdentity) bool {
 	return false
 }

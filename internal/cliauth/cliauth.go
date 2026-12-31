@@ -22,7 +22,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -438,6 +437,11 @@ func (c *Config) resolveAndValidate(scopes []string) (*resolvedConfig, error) {
 
 const credentialsFlagReadErrPrefix = "reading -credentials-file"
 
+type pipeFDIdentity struct {
+	dev uint64
+	ino uint64
+}
+
 func readBoundedCredentialsReader(path string, r io.Reader, maxBytes int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
@@ -458,18 +462,14 @@ func readBoundedCredentialsFile(path string) ([]byte, error) {
 	if info.IsDir() {
 		return nil, fmt.Errorf("%s %q: path is a directory", credentialsFlagReadErrPrefix, path)
 	}
-	if isProcessSubstitutionPipe(path, info) {
+	if pipeID, ok := inspectProcessSubstitutionPipe(path); ok {
 		f, openErr := os.Open(path)
 		if openErr != nil {
 			return nil, googlehttp.WrapCredentialsReadError(credentialsFlagReadErrPrefix, path, openErr)
 		}
 		defer func() { _ = f.Close() }()
 
-		fInfo, statErr := f.Stat()
-		if statErr != nil {
-			return nil, googlehttp.WrapCredentialsReadError(credentialsFlagReadErrPrefix, path, statErr)
-		}
-		if fInfo.Mode()&fs.ModeNamedPipe == 0 || !os.SameFile(info, fInfo) {
+		if !fileMatchesPipeIdentity(f, pipeID) {
 			return nil, fmt.Errorf("%s %q: file changed while opening", credentialsFlagReadErrPrefix, path)
 		}
 		return readBoundedCredentialsReader(path, f, maxCredentialsFileBytes)
@@ -508,27 +508,6 @@ func readBoundedCredentialsFile(path string) ([]byte, error) {
 	if fInfo.Size() > maxCredentialsFileBytes {
 		return nil, fmt.Errorf("%s %q: file size %d exceeds maximum size of %d bytes",
 			credentialsFlagReadErrPrefix, path, fInfo.Size(), maxCredentialsFileBytes)
-	}
-	return readBoundedCredentialsReader(path, f, maxCredentialsFileBytes)
-}
-
-func readBoundedCredentialsFileWithOpen(path string, openFn func(string) (*os.File, error)) ([]byte, error) {
-	f, err := openFn(path)
-	if err != nil {
-		return nil, googlehttp.WrapCredentialsReadError(credentialsFlagReadErrPrefix, path, err)
-	}
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, googlehttp.WrapCredentialsReadError(credentialsFlagReadErrPrefix, path, err)
-	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("%s %q: path is a directory", credentialsFlagReadErrPrefix, path)
-	}
-	if info.Size() > maxCredentialsFileBytes {
-		return nil, fmt.Errorf("%s %q: file size %d exceeds maximum size of %d bytes",
-			credentialsFlagReadErrPrefix, path, info.Size(), maxCredentialsFileBytes)
 	}
 	return readBoundedCredentialsReader(path, f, maxCredentialsFileBytes)
 }
@@ -942,6 +921,10 @@ func newGDCHSafeCredentials(
 		return nil, nil, errors.New("default HTTP transport is not configurable")
 	}
 	baseTLS := googlehttp.CloneTLSConfigWithFloor(defaultTransport.TLSClientConfig)
+	// base.Protocols is pinned to HTTP/1.1 below; explicitly advertise only
+	// "http/1.1" via ALPN so neither direct GDCH dials nor HTTPS CONNECT proxy
+	// handshakes negotiate h2.
+	baseTLS.NextProtos = []string{"http/1.1"}
 	base := defaultTransport.Clone()
 	proxyFn := base.Proxy
 	base.Proxy = nil
@@ -1040,6 +1023,7 @@ func dialTLSThroughProxy(
 	if proxyScheme == "https" {
 		proxyTLS := googlehttp.CloneTLSConfigWithFloor(baseTLS)
 		proxyTLS.ServerName = proxyHost
+		proxyTLS.NextProtos = []string{"http/1.1"}
 		proxyConn, err = (&tls.Dialer{
 			NetDialer: netDialer,
 			Config:    proxyTLS,
@@ -1367,10 +1351,7 @@ func explicitOptionAudiences(opts []option.ClientOption) []string {
 }
 
 func explicitOptionScopes(opts []option.ClientOption) ([]string, bool) {
-	var (
-		scopes []string
-		found  bool
-	)
+	var scopes []string
 	for _, opt := range opts {
 		typ := reflect.TypeOf(opt)
 		if typ != nil && typ.PkgPath() == "google.golang.org/api/option" &&
@@ -1380,10 +1361,9 @@ func explicitOptionScopes(opts []option.ClientOption) ([]string, bool) {
 			for i := range v.Len() {
 				scopes[i] = v.Index(i).String()
 			}
-			found = true
 		}
 	}
-	return scopes, found
+	return scopes, len(scopes) > 0
 }
 
 func explicitOptionEndpoint(opts []option.ClientOption) string {
@@ -1445,6 +1425,9 @@ func (l *lazyAmbientCredentials) isClosed() bool {
 func (l *lazyAmbientCredentials) withLifetimeCancel(ctx context.Context) (context.Context, func()) {
 	opCtx, cancelOp := context.WithCancel(ctx)
 	stopCancel := context.AfterFunc(l.lifetimeCtx, cancelOp)
+	if l.lifetimeCtx.Err() != nil {
+		cancelOp()
+	}
 	return opCtx, func() {
 		stopCancel()
 		cancelOp()
@@ -1523,6 +1506,7 @@ func (l *lazyAmbientCredentials) load(ctx context.Context) (*auth.Credentials, f
 
 	loadCtx, stopLoad := l.withLifetimeCancel(ctx)
 	credUniverse, err := creds.UniverseDomain(loadCtx)
+	loadCtxErr := loadCtx.Err()
 	stopLoad()
 	if err != nil {
 		closeCreds()
@@ -1535,7 +1519,7 @@ func (l *lazyAmbientCredentials) load(ctx context.Context) (*auth.Credentials, f
 		if pErr != nil {
 			return l.storeLoadError(fmt.Errorf("loading credentials: %w", pErr))
 		}
-		if loadCtx.Err() != nil {
+		if loadCtxErr != nil {
 			return nil, nil, "", err
 		}
 		return l.storeLoadError(err)

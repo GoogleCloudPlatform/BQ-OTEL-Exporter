@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3240,11 +3241,26 @@ func TestCredentialsJSONRejectsWhitespaceUniverseDomain(t *testing.T) {
 	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 
 	for _, badUD := range []string{" googleapis.com", "googleapis.com ", "\tgoogleapis.com", "googleapis.com\n"} {
-		t.Run(fmt.Sprintf("top-level %q", badUD), func(t *testing.T) {
+		t.Run(fmt.Sprintf("top-level external_account %q", badUD), func(t *testing.T) {
 			credFile := writeJSONCredFile(t, "ws_ud_top.json", externalAccountPayload(t, "https://sts.googleapis.com/v1/token", badUD))
 			cfg := &Config{CredentialsFile: credFile}
-			if err := cfg.Validate(); err == nil {
-				t.Fatalf("Validate() accepted whitespace universe_domain %q, want error", badUD)
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), "invalid universe_domain") {
+				t.Fatalf("Validate() = %v, want invalid universe_domain error for %q", err, badUD)
+			}
+		})
+
+		t.Run(fmt.Sprintf("top-level impersonated_service_account %q", badUD), func(t *testing.T) {
+			topImp := wrapImpersonated(
+				"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+				badUD,
+				externalAccountPayload(t, "https://sts.googleapis.com/v1/token", ""),
+			)
+			credFile := writeJSONCredFile(t, "ws_ud_top_imp.json", topImp)
+			cfg := &Config{CredentialsFile: credFile}
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), "invalid universe_domain") {
+				t.Fatalf("Validate() = %v, want invalid universe_domain error for %q", err, badUD)
 			}
 		})
 
@@ -3256,9 +3272,597 @@ func TestCredentialsJSONRejectsWhitespaceUniverseDomain(t *testing.T) {
 			)
 			credFile := writeJSONCredFile(t, "ws_ud_nested.json", nested)
 			cfg := &Config{CredentialsFile: credFile}
-			if err := cfg.Validate(); err == nil {
-				t.Fatalf("Validate() accepted nested whitespace universe_domain %q, want error", badUD)
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), "invalid source_credentials universe_domain") {
+				t.Fatalf("Validate() = %v, want invalid source_credentials universe_domain error for %q", err, badUD)
 			}
 		})
 	}
+}
+
+func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	emptyDir := t.TempDir()
+	t.Setenv("HOME", emptyDir)
+	t.Setenv("XDG_CONFIG_HOME", emptyDir)
+	t.Setenv("CLOUDSDK_CONFIG", emptyDir)
+	t.Setenv("APPDATA", emptyDir)
+
+	t.Run("permanent_metadata_500_is_cached", func(t *testing.T) {
+		var udHits atomic.Int32
+		metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Metadata-Flavor", "Google")
+			if strings.Contains(r.URL.Path, "universe-domain") {
+				udHits.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, "metadata backend error")
+				return
+			}
+			_, _ = io.WriteString(w, "ok")
+		}))
+		defer metaSrv.Close()
+
+		t.Setenv("GCE_METADATA_HOST", strings.TrimPrefix(metaSrv.URL, "http://"))
+
+		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			[]string{bigqueryapi.BigqueryScope},
+			"",
+			"https://bigquery.googleapis.com",
+			"",
+		)
+		defer closeLazy()
+
+		_, err1 := creds.UniverseDomain(context.Background())
+		if err1 == nil {
+			t.Fatal("first UniverseDomain() = nil, want error on HTTP 500 metadata")
+		}
+		hitsAfterFirst := udHits.Load()
+		if hitsAfterFirst == 0 {
+			t.Fatal("expected at least one metadata universe-domain hit on first call")
+		}
+
+		_, err2 := creds.UniverseDomain(context.Background())
+		if err2 == nil {
+			t.Fatal("second UniverseDomain() = nil, want cached error")
+		}
+		hitsAfterSecond := udHits.Load()
+		if hitsAfterSecond != hitsAfterFirst {
+			t.Fatalf("metadata universe-domain hits grew from %d to %d on second call; permanent load error was not cached",
+				hitsAfterFirst, hitsAfterSecond)
+		}
+	})
+
+	t.Run("caller_canceled_is_not_cached", func(t *testing.T) {
+		var udHits atomic.Int32
+		firstInFlight := make(chan struct{}, 2)
+		metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Metadata-Flavor", "Google")
+			if strings.Contains(r.URL.Path, "universe-domain") {
+				if udHits.Add(1) == 1 {
+					select {
+					case firstInFlight <- struct{}{}:
+					default:
+					}
+					<-r.Context().Done()
+					return
+				}
+				_, _ = io.WriteString(w, "googleapis.com")
+				return
+			}
+			_, _ = io.WriteString(w, "ok")
+		}))
+		defer metaSrv.Close()
+
+		t.Setenv("GCE_METADATA_HOST", strings.TrimPrefix(metaSrv.URL, "http://"))
+
+		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			[]string{bigqueryapi.BigqueryScope},
+			"",
+			"https://bigquery.googleapis.com",
+			"",
+		)
+		defer closeLazy()
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := creds.UniverseDomain(ctx1)
+			errCh <- err
+		}()
+
+		select {
+		case <-firstInFlight:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first metadata request")
+		}
+		cancel1()
+
+		select {
+		case err1 := <-errCh:
+			if err1 == nil {
+				t.Fatal("first canceled UniverseDomain() = nil, want error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceled UniverseDomain() did not return promptly")
+		}
+
+		ud, err2 := creds.UniverseDomain(context.Background())
+		if err2 != nil || ud != "googleapis.com" {
+			t.Fatalf("second UniverseDomain() after caller cancel = %q, %v; want googleapis.com, nil", ud, err2)
+		}
+	})
+}
+
+func TestExplicitOptionScopesLastWinsAndEmpty(t *testing.T) {
+	t.Run("last_WithScopes_overwrites_earlier", func(t *testing.T) {
+		got, found := explicitOptionScopes([]option.ClientOption{
+			option.WithScopes("https://www.googleapis.com/auth/cloud-platform"),
+			option.WithScopes("https://www.googleapis.com/auth/bigquery.readonly", "https://www.googleapis.com/auth/devstorage.read_only"),
+		})
+		want := []string{
+			"https://www.googleapis.com/auth/bigquery.readonly",
+			"https://www.googleapis.com/auth/devstorage.read_only",
+		}
+		if !found || !slices.Equal(got, want) {
+			t.Fatalf("explicitOptionScopes() = (%v, %v), want (%v, true)", got, found, want)
+		}
+	})
+
+	t.Run("empty_WithScopes_resets_to_default_scopes", func(t *testing.T) {
+		gotEmpty, foundEmpty := explicitOptionScopes([]option.ClientOption{option.WithScopes()})
+		if foundEmpty || len(gotEmpty) != 0 {
+			t.Fatalf("explicitOptionScopes(empty) = (%v, %v), want (nil, false)", gotEmpty, foundEmpty)
+		}
+		gotReset, foundReset := explicitOptionScopes([]option.ClientOption{
+			option.WithScopes("https://www.googleapis.com/auth/bigquery.readonly"),
+			option.WithScopes(),
+		})
+		if foundReset || len(gotReset) != 0 {
+			t.Fatalf("explicitOptionScopes(trailing empty) = (%v, %v), want ([], false)", gotReset, foundReset)
+		}
+	})
+
+	t.Run("zeroFlagAmbientOptions_matches_option_WithScopes_last_wins_and_reset", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+		var gotIAMScopes []string
+		stsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"src-tok","token_type":"Bearer","expires_in":3600}`)
+		}))
+		defer stsSrv.Close()
+
+		iamSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			var req struct {
+				Scope []string `json:"scope"`
+			}
+			if json.Unmarshal(body, &req) == nil {
+				gotIAMScopes = req.Scope
+			}
+			w.Header().Set("Content-Type", "application/json")
+			exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+			_, _ = fmt.Fprintf(w, `{"accessToken":"imp-tok","expireTime":%q}`, exp)
+		}))
+		defer iamSrv.Close()
+
+		iamPool := x509.NewCertPool()
+		iamPool.AddCert(iamSrv.Certificate())
+		cloneDefaultTransportForTest(t, func(tr *http.Transport) {
+			tr.TLSClientConfig = &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    iamPool,
+			}
+		})
+
+		credFile := writeJSONCredFile(t, "imp_multi_scope.json", wrapImpersonated(
+			iamSrv.URL+"/v1/projects/-/serviceAccounts/target@test-proj.iam.gserviceaccount.com:generateAccessToken",
+			"",
+			externalAccountPayload(t, stsSrv.URL, ""),
+		))
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credFile)
+
+		extractCreds := func(opts []option.ClientOption) *auth.Credentials {
+			for _, opt := range opts {
+				if opt == nil {
+					continue
+				}
+				apply := reflect.ValueOf(opt).MethodByName("Apply")
+				if !apply.IsValid() {
+					continue
+				}
+				settings := reflect.New(apply.Type().In(0).Elem())
+				apply.Call([]reflect.Value{settings})
+				if ac := settings.Elem().FieldByName("AuthCredentials"); ac.IsValid() && !ac.IsNil() {
+					return ac.Interface().(*auth.Credentials)
+				}
+			}
+			t.Fatal("expected AuthCredentials")
+			return nil
+		}
+
+		cfg := &Config{}
+		// Empty option.WithScopes() keeps default BigQuery scope.
+		optsEmpty, cleanupEmpty, err := cfg.BigQueryRESTOptions(context.Background(), option.WithScopes())
+		if err != nil {
+			t.Fatalf("BigQueryRESTOptions(empty WithScopes): %v", err)
+		}
+		defer cleanupEmpty()
+		gotIAMScopes = nil
+		if _, err := extractCreds(optsEmpty).Token(context.Background()); err != nil {
+			t.Fatalf("Token(empty WithScopes): %v", err)
+		}
+		if !slices.Equal(gotIAMScopes, []string{bigqueryapi.BigqueryScope}) {
+			t.Fatalf("IAM scopes with empty WithScopes() = %v, want [%q]", gotIAMScopes, bigqueryapi.BigqueryScope)
+		}
+
+		// Later narrower option.WithScopes overwrites earlier broader scope (no over-scoping).
+		const broadScope = "https://www.googleapis.com/auth/cloud-platform"
+		const narrowScope = "https://www.googleapis.com/auth/bigquery.readonly"
+		optsNarrow, cleanupNarrow, err := cfg.BigQueryRESTOptions(
+			context.Background(),
+			option.WithScopes(broadScope),
+			option.WithScopes(narrowScope),
+		)
+		if err != nil {
+			t.Fatalf("BigQueryRESTOptions(scope downgrade): %v", err)
+		}
+		defer cleanupNarrow()
+		gotIAMScopes = nil
+		if _, err := extractCreds(optsNarrow).Token(context.Background()); err != nil {
+			t.Fatalf("Token(scope downgrade): %v", err)
+		}
+		if !slices.Equal(gotIAMScopes, []string{narrowScope}) {
+			t.Fatalf("IAM scopes after scope downgrade = %v, want [%q]", gotIAMScopes, narrowScope)
+		}
+
+		// Trailing empty option.WithScopes() clears prior scope override back to default scopes.
+		optsReset, cleanupReset, err := cfg.BigQueryRESTOptions(
+			context.Background(),
+			option.WithScopes(narrowScope),
+			option.WithScopes(),
+		)
+		if err != nil {
+			t.Fatalf("BigQueryRESTOptions(trailing empty WithScopes): %v", err)
+		}
+		defer cleanupReset()
+		gotIAMScopes = nil
+		if _, err := extractCreds(optsReset).Token(context.Background()); err != nil {
+			t.Fatalf("Token(trailing empty WithScopes): %v", err)
+		}
+		if !slices.Equal(gotIAMScopes, []string{bigqueryapi.BigqueryScope}) {
+			t.Fatalf("IAM scopes after trailing empty WithScopes() = %v, want [%q]", gotIAMScopes, bigqueryapi.BigqueryScope)
+		}
+	})
+}
+
+func TestLazyAmbientWithLifetimeCancelSynchronousWhenAlreadyClosed(t *testing.T) {
+	closedCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	l := &lazyAmbientCredentials{lifetimeCtx: closedCtx}
+
+	for i := range 200 {
+		opCtx, stop := l.withLifetimeCancel(context.Background())
+		err := opCtx.Err()
+		stop()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("iteration %d: opCtx.Err() = %v immediately after withLifetimeCancel on closed lifetimeCtx, want context.Canceled", i, err)
+		}
+	}
+}
+
+func TestGDCHSafeCredentialsNegotiatesHTTP11ALPN(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	t.Run("direct_http2_enabled_gdch_server", func(t *testing.T) {
+		var (
+			mu            sync.Mutex
+			offeredProtos []string
+			gotProtoMajor int
+			gotNegotiated string
+		)
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			gotProtoMajor = r.ProtoMajor
+			if r.TLS != nil {
+				gotNegotiated = r.TLS.NegotiatedProtocol
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"gdch-alpn-tok","token_type":"Bearer","expires_in":3600}`)
+		}))
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+		defer srv.Close()
+
+		baseServerTLS := srv.TLS.Clone()
+		baseServerTLS.NextProtos = []string{"h2", "http/1.1"}
+		srv.TLS.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			mu.Lock()
+			offeredProtos = slices.Clone(hello.SupportedProtos)
+			mu.Unlock()
+			return baseServerTLS, nil
+		}
+
+		cloneDefaultTransportForTest(t, func(tr *http.Transport) {
+			tr.TLSClientConfig = &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				NextProtos: []string{"h2"},
+			}
+		})
+
+		caPath := writeServerCACertPEM(t, srv)
+		p256PEM, _ := generateECDSAP256KeyAndCACert(t)
+		raw, err := json.Marshal(gdchPayload(caPath, p256PEM, srv.URL+"/authenticate"))
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		info, err := inspectCredentialsChain(raw, "test")
+		if err != nil {
+			t.Fatalf("inspectCredentialsChain: %v", err)
+		}
+
+		creds, cleanup, err := newGDCHSafeCredentials(
+			credentials.GDCHServiceAccount,
+			raw,
+			credentials.DetectOptions{
+				Scopes:      []string{bigqueryapi.BigqueryScope},
+				STSAudience: srv.URL,
+			},
+			info.gdchRoots,
+		)
+		if err != nil {
+			t.Fatalf("newGDCHSafeCredentials: %v", err)
+		}
+		defer cleanup()
+
+		tok, err := creds.Token(context.Background())
+		if err != nil {
+			t.Fatalf("creds.Token(): %v", err)
+		}
+		if tok.Value != "gdch-alpn-tok" {
+			t.Fatalf("token = %q, want gdch-alpn-tok", tok.Value)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.Equal(offeredProtos, []string{"http/1.1"}) {
+			t.Fatalf("ClientHello ALPN offered %v, want [http/1.1]", offeredProtos)
+		}
+		if gotProtoMajor != 1 {
+			t.Fatalf("server saw ProtoMajor = %d, want 1", gotProtoMajor)
+		}
+		if gotNegotiated != "http/1.1" {
+			t.Fatalf("server saw TLS NegotiatedProtocol = %q, want http/1.1", gotNegotiated)
+		}
+	})
+
+	t.Run("https_connect_proxy_and_target_both_advertise_h2", func(t *testing.T) {
+		var (
+			mu               sync.Mutex
+			targetOffered    []string
+			targetProtoMajor int
+			targetNegotiated string
+			proxyOffered     []string
+			proxyNegotiated  string
+			proxyConnects    atomic.Int32
+		)
+		targetSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			targetProtoMajor = r.ProtoMajor
+			if r.TLS != nil {
+				targetNegotiated = r.TLS.NegotiatedProtocol
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"gdch-proxy-alpn-tok","token_type":"Bearer","expires_in":3600}`)
+		}))
+		targetSrv.EnableHTTP2 = true
+		targetSrv.StartTLS()
+		defer targetSrv.Close()
+
+		targetBaseTLS := targetSrv.TLS.Clone()
+		targetBaseTLS.NextProtos = []string{"h2", "http/1.1"}
+		targetSrv.TLS.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			mu.Lock()
+			targetOffered = slices.Clone(hello.SupportedProtos)
+			mu.Unlock()
+			return targetBaseTLS, nil
+		}
+
+		// Dedicated TLS cert for the HTTPS CONNECT proxy, advertising h2 + http/1.1.
+		proxyCertHolder := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		proxyPool := x509.NewCertPool()
+		proxyPool.AddCert(proxyCertHolder.Certificate())
+		proxyTLSCert := proxyCertHolder.TLS.Certificates[0]
+		proxyCertHolder.Close()
+
+		proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = proxyLn.Close() }()
+
+		proxyServerTLS := &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{proxyTLSCert},
+			NextProtos:   []string{"h2", "http/1.1"},
+		}
+		proxyTLSListener := tls.NewListener(proxyLn, &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				mu.Lock()
+				proxyOffered = slices.Clone(hello.SupportedProtos)
+				mu.Unlock()
+				return proxyServerTLS, nil
+			},
+		})
+		go func() {
+			for {
+				conn, aErr := proxyTLSListener.Accept()
+				if aErr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer func() { _ = c.Close() }()
+					tc, ok := c.(*tls.Conn)
+					if !ok {
+						return
+					}
+					if err := tc.Handshake(); err != nil {
+						return
+					}
+					mu.Lock()
+					proxyNegotiated = tc.ConnectionState().NegotiatedProtocol
+					mu.Unlock()
+					br := bufio.NewReader(tc)
+					req, rErr := http.ReadRequest(br)
+					if rErr != nil || req.Method != http.MethodConnect {
+						return
+					}
+					proxyConnects.Add(1)
+					up, dErr := net.DialTimeout("tcp", req.Host, 5*time.Second)
+					if dErr != nil {
+						_, _ = io.WriteString(tc, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+						return
+					}
+					defer func() { _ = up.Close() }()
+					_, _ = io.WriteString(tc, "HTTP/1.1 200 Connection Established\r\n\r\n")
+					var wg sync.WaitGroup
+					wg.Add(2)
+					go func() {
+						defer wg.Done()
+						_, _ = io.Copy(up, br)
+					}()
+					go func() {
+						defer wg.Done()
+						_, _ = io.Copy(tc, up)
+					}()
+					wg.Wait()
+				}(conn)
+			}
+		}()
+
+		proxyURL, err := url.Parse("https://" + proxyLn.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cloneDefaultTransportForTest(t, func(tr *http.Transport) {
+			tr.Proxy = http.ProxyURL(proxyURL)
+			tr.TLSClientConfig = &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    proxyPool,
+				NextProtos: []string{"h2", "http/1.1"},
+			}
+		})
+
+		caPath := writeServerCACertPEM(t, targetSrv)
+		p256PEM, _ := generateECDSAP256KeyAndCACert(t)
+		raw, err := json.Marshal(gdchPayload(caPath, p256PEM, targetSrv.URL+"/authenticate"))
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		info, err := inspectCredentialsChain(raw, "test")
+		if err != nil {
+			t.Fatalf("inspectCredentialsChain: %v", err)
+		}
+
+		creds, cleanup, err := newGDCHSafeCredentials(
+			credentials.GDCHServiceAccount,
+			raw,
+			credentials.DetectOptions{
+				Scopes:      []string{bigqueryapi.BigqueryScope},
+				STSAudience: targetSrv.URL,
+			},
+			info.gdchRoots,
+		)
+		if err != nil {
+			t.Fatalf("newGDCHSafeCredentials: %v", err)
+		}
+		defer cleanup()
+
+		tok, err := creds.Token(context.Background())
+		if err != nil {
+			t.Fatalf("creds.Token() via HTTPS CONNECT proxy: %v", err)
+		}
+		if tok.Value != "gdch-proxy-alpn-tok" {
+			t.Fatalf("token = %q, want gdch-proxy-alpn-tok", tok.Value)
+		}
+
+		mu.Lock()
+		gotProxyOffered := slices.Clone(proxyOffered)
+		gotProxyNegotiated := proxyNegotiated
+		gotTargetOffered := slices.Clone(targetOffered)
+		gotTargetProtoMajor := targetProtoMajor
+		gotTargetNegotiated := targetNegotiated
+		mu.Unlock()
+
+		if proxyConnects.Load() != 1 {
+			t.Fatalf("proxyConnects = %d, want 1", proxyConnects.Load())
+		}
+		if !slices.Equal(gotProxyOffered, []string{"http/1.1"}) {
+			t.Fatalf("proxy ClientHello ALPN = %v, want [http/1.1]", gotProxyOffered)
+		}
+		if gotProxyNegotiated != "http/1.1" {
+			t.Fatalf("proxy TLS NegotiatedProtocol = %q, want http/1.1", gotProxyNegotiated)
+		}
+		if !slices.Equal(gotTargetOffered, []string{"http/1.1"}) {
+			t.Fatalf("target ClientHello ALPN = %v, want [http/1.1]", gotTargetOffered)
+		}
+		if gotTargetProtoMajor != 1 {
+			t.Fatalf("target ProtoMajor = %d, want 1", gotTargetProtoMajor)
+		}
+		if gotTargetNegotiated != "http/1.1" {
+			t.Fatalf("target TLS NegotiatedProtocol = %q, want http/1.1", gotTargetNegotiated)
+		}
+
+		// Direct dialTLSThroughProxy call with an unscrubbed baseTLS advertising h2
+		// must still pin proxyTLS.NextProtos to ["http/1.1"].
+		mu.Lock()
+		proxyOffered = nil
+		proxyNegotiated = ""
+		mu.Unlock()
+		targetURL, err := url.Parse(targetSrv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		targetPool := x509.NewCertPool()
+		targetPool.AddCert(targetSrv.Certificate())
+		conn, err := dialTLSThroughProxy(
+			context.Background(),
+			&net.Dialer{Timeout: 5 * time.Second},
+			proxyURL,
+			"tcp",
+			targetURL.Host,
+			&tls.Config{
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    proxyPool,
+				NextProtos: []string{"h2", "http/1.1"},
+			},
+			&tls.Config{
+				MinVersion: tls.VersionTLS12,
+				ServerName: targetURL.Hostname(),
+				RootCAs:    targetPool,
+				NextProtos: []string{"http/1.1"},
+			},
+		)
+		if err != nil {
+			t.Fatalf("direct dialTLSThroughProxy: %v", err)
+		}
+		_ = conn.Close()
+		mu.Lock()
+		directProxyOffered := slices.Clone(proxyOffered)
+		directProxyNegotiated := proxyNegotiated
+		mu.Unlock()
+		if !slices.Equal(directProxyOffered, []string{"http/1.1"}) {
+			t.Fatalf("direct dialTLSThroughProxy ALPN = %v, want [http/1.1]", directProxyOffered)
+		}
+		if directProxyNegotiated != "http/1.1" {
+			t.Fatalf("direct dialTLSThroughProxy NegotiatedProtocol = %q, want http/1.1", directProxyNegotiated)
+		}
+	})
 }
