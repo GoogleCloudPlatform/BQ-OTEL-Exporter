@@ -4,9 +4,12 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -216,4 +219,390 @@ func TestRunStageLibraryVersionPrereleaseAndBuildMetadata(t *testing.T) {
 	modBytes, err := os.ReadFile(filepath.Join(out, filepath.FromSlash(contribcheck.ComponentDir), "go.mod"))
 	require.NoError(t, err)
 	assert.Contains(t, string(modBytes), contribcheck.LibraryPath+" v0.2.3-rc.1+build.4")
+}
+
+func TestRewriteGoModQuotesLocalRepoWithSpaces(t *testing.T) {
+	baseMod := "module github.com/open-telemetry/opentelemetry-collector-contrib/exporter/bigqueryexporter\n\ngo 1.24.0\n\nrequire " + contribcheck.LibraryPath + " " + contribcheck.LibraryVersion + "\n"
+
+	for _, dirName := range []string{
+		"dir with spaces",
+		"ws-[1]",
+		"ws-{canary}",
+		"[matrix-go1.26]",
+	} {
+		t.Run(dirName, func(t *testing.T) {
+			localDir := filepath.Join(t.TempDir(), dirName, "BQ-OTEL-Exporter")
+			require.NoError(t, os.MkdirAll(localDir, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(localDir, "go.mod"), []byte("module "+contribcheck.LibraryPath+"\n\ngo 1.24.0\n"), 0o600))
+
+			updated, err := rewriteGoMod(baseMod, contribcheck.LibraryVersion, localDir)
+			require.NoError(t, err)
+
+			modFile := filepath.Join(t.TempDir(), "go.mod")
+			require.NoError(t, os.WriteFile(modFile, []byte(updated), 0o600))
+
+			cmd := exec.Command("go", "mod", "edit", "-json", modFile)
+			out, err := cmd.CombinedOutput()
+			require.NoErrorf(t, err, "go mod edit -json failed on generated go.mod:\n%s\noutput:\n%s", updated, string(out))
+
+			var parsed struct {
+				Replace []struct {
+					Old struct{ Path string }
+					New struct{ Path string }
+				}
+			}
+			require.NoError(t, json.Unmarshal(out, &parsed))
+			require.Len(t, parsed.Replace, 1)
+			assert.Equal(t, contribcheck.LibraryPath, parsed.Replace[0].Old.Path)
+			assert.Equal(t, filepath.ToSlash(localDir), filepath.ToSlash(parsed.Replace[0].New.Path))
+		})
+	}
+}
+
+func TestRunStageRemovesStaleComponentFilesAndGuardsSymlinks(t *testing.T) {
+	repoRoot := repoRootForTest(t)
+
+	t.Run("removes stale files across restaging", func(t *testing.T) {
+		out := t.TempDir()
+		compDir := filepath.Join(out, filepath.FromSlash(contribcheck.ComponentDir))
+		staleFile := filepath.Join(compDir, "internal", "metadata", "generated_telemetry.go")
+		staleGoSum := filepath.Join(compDir, "go.sum")
+		require.NoError(t, os.MkdirAll(filepath.Dir(staleFile), 0o755))
+		require.NoError(t, os.WriteFile(staleFile, []byte("package metadata\n"), 0o600))
+		require.NoError(t, os.WriteFile(staleGoSum, []byte("// stale go.sum\n"), 0o600))
+
+		// Also place a sibling file outside compDir to verify cleanup stays
+		// strictly scoped to exporter/bigqueryexporter.
+		sibling := filepath.Join(out, "exporter", "otherexporter", "keep.txt")
+		require.NoError(t, os.MkdirAll(filepath.Dir(sibling), 0o755))
+		require.NoError(t, os.WriteFile(sibling, []byte("keep\n"), 0o600))
+
+		err := runStage(stageOptions{
+			repoDir:        repoRoot,
+			pr:             1,
+			outDir:         out,
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.NoError(t, err)
+
+		_, err = os.Stat(staleFile)
+		assert.ErrorIs(t, err, os.ErrNotExist, "stale generated file must be removed")
+		_, err = os.Stat(staleGoSum)
+		assert.ErrorIs(t, err, os.ErrNotExist, "stale go.sum must be removed")
+
+		kept, err := os.ReadFile(sibling)
+		require.NoError(t, err)
+		assert.Equal(t, "keep\n", string(kept))
+
+		_, err = os.Stat(filepath.Join(compDir, "factory.go"))
+		require.NoError(t, err)
+	})
+
+	t.Run("refuses symlinked component path", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privileges on Windows")
+		}
+		out := t.TempDir()
+		victim := t.TempDir()
+		victimFile := filepath.Join(victim, "precious.txt")
+		require.NoError(t, os.WriteFile(victimFile, []byte("do not delete"), 0o600))
+
+		exporterParent := filepath.Join(out, "exporter")
+		require.NoError(t, os.MkdirAll(exporterParent, 0o755))
+		require.NoError(t, os.Symlink(victim, filepath.Join(exporterParent, "bigqueryexporter")))
+
+		err := runStage(stageOptions{
+			repoDir:        repoRoot,
+			pr:             1,
+			outDir:         out,
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "symlink")
+
+		got, readErr := os.ReadFile(victimFile)
+		require.NoError(t, readErr)
+		assert.Equal(t, "do not delete", string(got))
+	})
+
+	t.Run("refuses symlinked parent directory under out", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privileges on Windows")
+		}
+		out := t.TempDir()
+		victimRoot := t.TempDir()
+		victimComp := filepath.Join(victimRoot, "bigqueryexporter")
+		require.NoError(t, os.MkdirAll(victimComp, 0o755))
+		victimFile := filepath.Join(victimComp, "precious.txt")
+		require.NoError(t, os.WriteFile(victimFile, []byte("do not delete"), 0o600))
+
+		require.NoError(t, os.Symlink(victimRoot, filepath.Join(out, "exporter")))
+
+		err := runStage(stageOptions{
+			repoDir:        repoRoot,
+			pr:             1,
+			outDir:         out,
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "symlink")
+
+		got, readErr := os.ReadFile(victimFile)
+		require.NoError(t, readErr)
+		assert.Equal(t, "do not delete", string(got))
+	})
+
+	t.Run("refuses cleaning when repoDir is inside component directory", func(t *testing.T) {
+		out := t.TempDir()
+		compDir := filepath.Join(out, filepath.FromSlash(contribcheck.ComponentDir))
+		nestedRepo := filepath.Join(compDir, "repo")
+		for _, doc := range stagedDocs {
+			src, err := os.ReadFile(filepath.Join(repoRoot, doc.relPath))
+			require.NoError(t, err)
+			dst := filepath.Join(nestedRepo, doc.relPath)
+			require.NoError(t, os.MkdirAll(filepath.Dir(dst), 0o755))
+			require.NoError(t, os.WriteFile(dst, src, 0o600))
+		}
+
+		err := runStage(stageOptions{
+			repoDir:        nestedRepo,
+			pr:             1,
+			outDir:         out,
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "inside")
+
+		_, statErr := os.Stat(filepath.Join(nestedRepo, stagedDocs[0].relPath))
+		require.NoError(t, statErr, "nested repo must not be deleted")
+	})
+
+	copyStagedDocs := func(t *testing.T, dstRepo string) {
+		t.Helper()
+		for _, doc := range stagedDocs {
+			src, err := os.ReadFile(filepath.Join(repoRoot, doc.relPath))
+			require.NoError(t, err)
+			dst := filepath.Join(dstRepo, doc.relPath)
+			require.NoError(t, os.MkdirAll(filepath.Dir(dst), 0o755))
+			require.NoError(t, os.WriteFile(dst, src, 0o600))
+		}
+	}
+
+	t.Run("refuses out equal to repo", func(t *testing.T) {
+		fakeRepo := t.TempDir()
+		copyStagedDocs(t, fakeRepo)
+		compDir := filepath.Join(fakeRepo, filepath.FromSlash(contribcheck.ComponentDir))
+
+		// First run: component directory does not exist yet.
+		err := runStage(stageOptions{
+			repoDir:        fakeRepo,
+			pr:             1,
+			outDir:         fakeRepo,
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "inside")
+		_, statErr := os.Stat(compDir)
+		assert.ErrorIs(t, statErr, os.ErrNotExist, "component dir must not be created inside repo")
+
+		// Pre-existing component directory inside repo must also not be deleted.
+		marker := filepath.Join(compDir, "keep.txt")
+		require.NoError(t, os.MkdirAll(compDir, 0o755))
+		require.NoError(t, os.WriteFile(marker, []byte("keep"), 0o600))
+		err = runStage(stageOptions{
+			repoDir:        fakeRepo,
+			pr:             1,
+			outDir:         fakeRepo,
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "inside")
+		got, readErr := os.ReadFile(marker)
+		require.NoError(t, readErr)
+		assert.Equal(t, "keep", string(got))
+	})
+
+	t.Run("refuses out inside repo", func(t *testing.T) {
+		fakeRepo := t.TempDir()
+		copyStagedDocs(t, fakeRepo)
+		nestedOut := filepath.Join(fakeRepo, "nested", "out")
+
+		err := runStage(stageOptions{
+			repoDir:        fakeRepo,
+			pr:             1,
+			outDir:         nestedOut,
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "inside")
+		_, statErr := os.Stat(nestedOut)
+		assert.ErrorIs(t, statErr, os.ErrNotExist, "nested out dir must not be created inside repo")
+	})
+
+	t.Run("refuses out equal to or inside local-repo", func(t *testing.T) {
+		localRepo := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(localRepo, "go.mod"), []byte("module "+contribcheck.LibraryPath+"\n\ngo 1.24.0\n"), 0o600))
+
+		for _, tc := range []struct {
+			name   string
+			outDir string
+		}{
+			{name: "same_dir", outDir: localRepo},
+			{name: "nested_dir", outDir: filepath.Join(localRepo, "staged")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := runStage(stageOptions{
+					repoDir:        repoRoot,
+					pr:             1,
+					outDir:         tc.outDir,
+					libraryVersion: contribcheck.LibraryVersion,
+					localRepoDir:   localRepo,
+				})
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "inside")
+				_, statErr := os.Stat(filepath.Join(tc.outDir, filepath.FromSlash(contribcheck.ComponentDir)))
+				assert.ErrorIs(t, statErr, os.ErrNotExist, "component dir must not be created inside local-repo")
+			})
+		}
+	})
+
+	t.Run("refuses symlinked out pointing to repo or local-repo", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privileges on Windows")
+		}
+		fakeRepo := t.TempDir()
+		copyStagedDocs(t, fakeRepo)
+		linkDir := t.TempDir()
+		repoLink := filepath.Join(linkDir, "out-to-repo")
+		require.NoError(t, os.Symlink(fakeRepo, repoLink))
+
+		compDir := filepath.Join(fakeRepo, filepath.FromSlash(contribcheck.ComponentDir))
+
+		// Case 1: component dir does not exist yet on first run.
+		err := runStage(stageOptions{
+			repoDir:        fakeRepo,
+			pr:             1,
+			outDir:         repoLink,
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "inside")
+		_, statErr := os.Stat(compDir)
+		assert.ErrorIs(t, statErr, os.ErrNotExist, "symlinked out must not create component dir inside repo")
+
+		// Case 2: nonexistent subdir under symlinked out pointing into repo.
+		nestedViaLink := filepath.Join(repoLink, "new-sub")
+		err = runStage(stageOptions{
+			repoDir:        fakeRepo,
+			pr:             1,
+			outDir:         nestedViaLink,
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "inside")
+		_, statErr = os.Stat(filepath.Join(fakeRepo, "new-sub"))
+		assert.ErrorIs(t, statErr, os.ErrNotExist, "nonexistent subdir under symlinked out must not be created inside repo")
+
+		// Case 3: component dir already exists inside repo.
+		marker := filepath.Join(compDir, "keep.txt")
+		require.NoError(t, os.MkdirAll(compDir, 0o755))
+		require.NoError(t, os.WriteFile(marker, []byte("keep"), 0o600))
+		err = runStage(stageOptions{
+			repoDir:        fakeRepo,
+			pr:             1,
+			outDir:         repoLink,
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "inside")
+		got, readErr := os.ReadFile(marker)
+		require.NoError(t, readErr)
+		assert.Equal(t, "keep", string(got))
+
+		// Case 4: symlinked out pointing to local-repo before component dir exists.
+		localRepo := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(localRepo, "go.mod"), []byte("module "+contribcheck.LibraryPath+"\n\ngo 1.24.0\n"), 0o600))
+		localLink := filepath.Join(linkDir, "out-to-local")
+		require.NoError(t, os.Symlink(localRepo, localLink))
+		err = runStage(stageOptions{
+			repoDir:        repoRoot,
+			pr:             1,
+			outDir:         localLink,
+			libraryVersion: contribcheck.LibraryVersion,
+			localRepoDir:   localRepo,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "inside")
+		_, statErr = os.Stat(filepath.Join(localRepo, filepath.FromSlash(contribcheck.ComponentDir)))
+		assert.ErrorIs(t, statErr, os.ErrNotExist, "symlinked out must not create component dir inside local-repo")
+	})
+}
+
+func TestExtractChangelogEntryHeadingBoundaryAndCommonMarkFences(t *testing.T) {
+	t.Run("PR 1 does not prefix-match PR 10", func(t *testing.T) {
+		md := strings.Join([]string{
+			"## Pull request 10: unrelated",
+			"",
+			"### Changelog entry",
+			"",
+			"```yaml",
+			"component: wrong_pr10",
+			"```",
+			"",
+			"## Pull request 1: initial scaffold",
+			"",
+			"### Changelog entry",
+			"",
+			"```yaml",
+			"component: right_pr1",
+			"issues: [<donation-issue>]",
+			"```",
+		}, "\n")
+
+		got, err := extractChangelogEntry(md, 1, "4242")
+		require.NoError(t, err)
+		assert.Equal(t, "component: right_pr1\nissues: [4242]\n", got)
+	})
+
+	t.Run("accepts 1 to 3 space indented CommonMark yaml fences", func(t *testing.T) {
+		md := strings.Join([]string{
+			"## Pull request 1",
+			"",
+			"### Changelog entry",
+			"",
+			"   ```yaml",
+			"   change_type: new_component",
+			"   issues: [<donation-issue>]",
+			"   ```",
+		}, "\n")
+
+		got, err := extractChangelogEntry(md, 1, "777")
+		require.NoError(t, err)
+		assert.Equal(t, "change_type: new_component\nissues: [777]\n", got)
+	})
+
+	t.Run("ignores non-yaml yamlfoo fence and 4-space indented code block", func(t *testing.T) {
+		md := strings.Join([]string{
+			"## Pull request 1",
+			"",
+			"### Changelog entry",
+			"",
+			"    ```yaml",
+			"    component: indented_code_block",
+			"    ```",
+			"",
+			"```yamlfoo",
+			"component: wrong_info",
+			"```",
+			"",
+			"  ~~~yml",
+			"  component: right_yml",
+			"  issues: [<donation-issue>]",
+			"  ~~~~",
+		}, "\n")
+
+		got, err := extractChangelogEntry(md, 1, "888")
+		require.NoError(t, err)
+		assert.Equal(t, "component: right_yml\nissues: [888]\n", got)
+	})
 }

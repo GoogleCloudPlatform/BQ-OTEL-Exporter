@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"os"
 	"path"
 	"regexp"
@@ -75,9 +76,49 @@ type pkgArg struct {
 type options struct {
 	profile string
 	min     float64
+	minRat  *big.Rat
 	summary string
 	goMod   string
 	pkgs    []pkgArg
+}
+
+type minFlag struct {
+	raw string
+	val float64
+}
+
+func (m *minFlag) String() string {
+	return m.raw
+}
+
+func (m *minFlag) Set(s string) error {
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return err
+	}
+	m.raw = s
+	m.val = v
+	return nil
+}
+
+func parseMinRatio(raw string, fallback float64) (*big.Rat, bool) {
+	if !strings.ContainsRune(raw, '/') {
+		if r, ok := new(big.Rat).SetString(raw); ok {
+			return r.Quo(r, big.NewRat(100, 1)), true
+		}
+	}
+	if r := new(big.Rat).SetFloat64(fallback); r != nil {
+		return r.Quo(r, big.NewRat(100, 1)), true
+	}
+	return nil, false
+}
+
+func (o options) minRatio() *big.Rat {
+	if o.minRat != nil {
+		return o.minRat
+	}
+	r, _ := parseMinRatio(strconv.FormatFloat(o.min, 'f', -1, 64), o.min)
+	return r
 }
 
 // coverage counts the statements of one package.
@@ -200,8 +241,9 @@ func parseArgs(args []string, stderr io.Writer) (options, error) {
 		_, _ = fmt.Fprint(fs.Output(), usageText, "\nFlags:\n")
 		fs.PrintDefaults()
 	}
+	minArg := minFlag{raw: "80", val: 80}
 	fs.StringVar(&opts.profile, "profile", "", "coverage profile written by go test -coverprofile (required)")
-	fs.Float64Var(&opts.min, "min", 80, "minimum statement coverage percent for each package, in (0, 100]")
+	fs.Var(&minArg, "min", "minimum statement coverage percent for each package, in (0, 100]")
 	fs.StringVar(&opts.summary, "summary", "", "optional file to append a Markdown summary to, such as $GITHUB_STEP_SUMMARY")
 	fs.StringVar(&opts.goMod, "gomod", "go.mod", "go.mod file that names the module the packages belong to")
 	if err := fs.Parse(args); err != nil {
@@ -213,9 +255,15 @@ func parseArgs(args []string, stderr io.Writer) (options, error) {
 	if opts.profile == "" {
 		return opts, errors.New("-profile is required")
 	}
-	if math.IsNaN(opts.min) || opts.min <= 0 || opts.min > 100 {
+	opts.min = minArg.val
+	if math.IsNaN(opts.min) || math.IsInf(opts.min, 0) || opts.min <= 0 || opts.min > 100 {
 		return opts, fmt.Errorf("-min=%v must be greater than 0 and at most 100", opts.min)
 	}
+	minRat, ok := parseMinRatio(minArg.raw, opts.min)
+	if !ok || minRat.Sign() <= 0 || minRat.Cmp(big.NewRat(1, 1)) > 0 {
+		return opts, fmt.Errorf("-min=%s must be greater than 0 and at most 100", minArg.raw)
+	}
+	opts.minRat = minRat
 	if opts.goMod == "" {
 		return opts, errors.New("-gomod must not be empty")
 	}
@@ -370,10 +418,11 @@ func parseProfile(text, name string) (map[string]coverage, error) {
 	return byPkg, nil
 }
 
-// evaluate compares each requested package against the floor. A package
-// passes when covered/total >= min/100, compared without division so that a
-// package sitting exactly on the floor passes.
+// evaluate compares each requested package against the floor using exact
+// rational arithmetic so that a package sitting exactly on the floor passes
+// without IEEE-754 binary64 rounding error.
 func evaluate(opts options, modulePath string, byPkg map[string]coverage) []result {
+	minRat := opts.minRatio()
 	results := make([]result, 0, len(opts.pkgs))
 	for _, p := range opts.pkgs {
 		importPath := modulePath
@@ -388,7 +437,7 @@ func evaluate(opts options, modulePath string, byPkg map[string]coverage) []resu
 			r.status = statusMissing
 		case cov.total == 0:
 			r.status = statusNoStatements
-		case float64(cov.covered)*100 < opts.min*float64(cov.total):
+		case new(big.Rat).SetFrac64(cov.covered, cov.total).Cmp(minRat) < 0:
 			r.status = statusBelowFloor
 		default:
 			r.status = statusOK

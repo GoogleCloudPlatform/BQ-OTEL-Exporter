@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/tools/internal/contribcheck"
 )
@@ -118,6 +120,9 @@ func runStage(opts stageOptions) error {
 	}
 
 	compDir := filepath.Join(outAbs, filepath.FromSlash(contribcheck.ComponentDir))
+	if err := cleanComponentDir(outAbs, compDir, repoAbs, opts.localRepoDir); err != nil {
+		return err
+	}
 	if err := contribcheck.WriteTree(compDir, tree); err != nil {
 		return fmt.Errorf("write tree to %s: %w", compDir, err)
 	}
@@ -167,9 +172,163 @@ func rewriteGoMod(raw, libraryVersion, localRepoDir string) (string, error) {
 		if !strings.HasSuffix(out, "\n") {
 			out += "\n"
 		}
-		out += fmt.Sprintf("\nreplace %s => %s\n", contribcheck.LibraryPath, absLocal)
+		out += fmt.Sprintf("\nreplace %s => %s\n", contribcheck.LibraryPath, formatGoModPath(absLocal))
 	}
 	return out, nil
+}
+
+func formatGoModPath(p string) string {
+	if needsGoModQuote(p) {
+		return strconv.Quote(p)
+	}
+	return p
+}
+
+func needsGoModQuote(s string) bool {
+	if s == "" || strings.Contains(s, "//") || strings.Contains(s, "/*") {
+		return true
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) || !unicode.IsPrint(r) {
+			return true
+		}
+		switch r {
+		case '"', '\'', '`', '(', ')', '[', ']', '{', '}', ',', ';':
+			return true
+		}
+	}
+	return false
+}
+
+func cleanComponentDir(outAbs, compDir, repoAbs, localRepoDir string) error {
+	rel, err := filepath.Rel(outAbs, compDir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("component directory %s is not strictly inside out directory %s", compDir, outAbs)
+	}
+	if err := checkNoOverlap(compDir, repoAbs, "repo"); err != nil {
+		return err
+	}
+	var absLocal string
+	if strings.TrimSpace(localRepoDir) != "" {
+		absLocal, err = filepath.Abs(localRepoDir)
+		if err != nil {
+			return fmt.Errorf("resolve local-repo path: %w", err)
+		}
+		if err := checkNoOverlap(compDir, absLocal, "local-repo"); err != nil {
+			return err
+		}
+	}
+
+	evalRepo, repoEvalErr := evalPathOrAncestor(repoAbs)
+	var evalLocal string
+	var localEvalErr error
+	if absLocal != "" {
+		evalLocal, localEvalErr = evalPathOrAncestor(absLocal)
+	}
+
+	// Resolve symlinks on outAbs (or its nearest existing ancestor) before the
+	// os.ErrNotExist early return below so a symlinked --out pointing into
+	// --repo or --local-repo is rejected on first run before WriteTree runs.
+	if evalOut, outEvalErr := evalPathOrAncestor(outAbs); outEvalErr == nil {
+		evalComp := filepath.Join(evalOut, rel)
+		if repoEvalErr == nil {
+			if err := checkNoResolvedOverlap(compDir, evalComp, repoAbs, evalRepo, "repo"); err != nil {
+				return err
+			}
+		}
+		if absLocal != "" && localEvalErr == nil {
+			if err := checkNoResolvedOverlap(compDir, evalComp, absLocal, evalLocal, "local-repo"); err != nil {
+				return err
+			}
+		}
+	}
+
+	cur := outAbs
+	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+		cur = filepath.Join(cur, seg)
+		info, lstatErr := os.Lstat(cur)
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			return nil
+		}
+		if lstatErr != nil {
+			return fmt.Errorf("stat %s: %w", cur, lstatErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to clean symlinked component path %s", cur)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("refusing to clean non-directory component path %s", cur)
+		}
+	}
+
+	if evalComp, evalErr := filepath.EvalSymlinks(compDir); evalErr == nil {
+		if repoEvalErr == nil {
+			if err := checkNoResolvedOverlap(compDir, evalComp, repoAbs, evalRepo, "repo"); err != nil {
+				return err
+			}
+		}
+		if absLocal != "" && localEvalErr == nil {
+			if err := checkNoResolvedOverlap(compDir, evalComp, absLocal, evalLocal, "local-repo"); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := os.RemoveAll(compDir); err != nil {
+		return fmt.Errorf("clean %s: %w", compDir, err)
+	}
+	return nil
+}
+
+func checkNoOverlap(compDir, target, label string) error {
+	if isSameOrWithin(target, compDir) {
+		return fmt.Errorf("refusing to clean %s because %s directory %s is inside it", compDir, label, target)
+	}
+	if isSameOrWithin(compDir, target) {
+		return fmt.Errorf("refusing to stage into %s because it is inside %s directory %s", compDir, label, target)
+	}
+	return nil
+}
+
+func checkNoResolvedOverlap(compDir, evalComp, target, evalTarget, label string) error {
+	if isSameOrWithin(evalTarget, evalComp) {
+		return fmt.Errorf("refusing to clean %s because %s directory %s resolves inside it", compDir, label, target)
+	}
+	if isSameOrWithin(evalComp, evalTarget) {
+		return fmt.Errorf("refusing to stage into %s because it resolves inside %s directory %s", compDir, label, target)
+	}
+	return nil
+}
+
+func evalPathOrAncestor(path string) (string, error) {
+	cur := filepath.Clean(path)
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isSameOrWithin(target, parent string) bool {
+	rel, err := filepath.Rel(parent, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 func extractChangelogEntry(markdown string, pr int, issue string) (string, error) {
@@ -182,11 +341,11 @@ func extractChangelogEntry(markdown string, pr int, issue string) (string, error
 	heading := fmt.Sprintf("## Pull request %d", pr)
 	startIdx := -1
 	for i := 0; i < len(lines); {
-		if fChar, fLen, ok := parseFenceOpen(lines[i]); ok {
+		if fChar, fLen, _, _, ok := parseFenceOpen(lines[i]); ok {
 			i = findFenceClose(lines, i+1, fChar, fLen) + 1
 			continue
 		}
-		if strings.HasPrefix(lines[i], heading) {
+		if matchesPRHeading(lines[i], pr) {
 			startIdx = i
 			break
 		}
@@ -198,16 +357,18 @@ func extractChangelogEntry(markdown string, pr int, issue string) (string, error
 
 	chlogHeader := -1
 	for i := startIdx + 1; i < len(lines); {
-		if fChar, fLen, ok := parseFenceOpen(lines[i]); ok {
+		if fChar, fLen, _, _, ok := parseFenceOpen(lines[i]); ok {
 			i = findFenceClose(lines, i+1, fChar, fLen) + 1
 			continue
 		}
-		if strings.HasPrefix(lines[i], "## ") {
-			break
-		}
-		if strings.TrimSpace(lines[i]) == "### Changelog entry" {
-			chlogHeader = i
-			break
+		if rest, ok := stripCommonMarkIndent(lines[i]); ok {
+			if strings.HasPrefix(rest, "## ") {
+				break
+			}
+			if strings.TrimSpace(rest) == "### Changelog entry" {
+				chlogHeader = i
+				break
+			}
 		}
 		i++
 	}
@@ -217,17 +378,19 @@ func extractChangelogEntry(markdown string, pr int, issue string) (string, error
 
 	fenceStart := -1
 	fenceEnd := -1
+	fenceIndent := 0
 	for i := chlogHeader + 1; i < len(lines); i++ {
-		trimmed := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(trimmed, "## ") || strings.HasPrefix(trimmed, "### ") {
-			break
+		if rest, ok := stripCommonMarkIndent(lines[i]); ok {
+			if strings.HasPrefix(rest, "## ") || strings.HasPrefix(rest, "### ") {
+				break
+			}
 		}
-		if fChar, fLen, ok := parseFenceOpen(lines[i]); ok {
-			info := strings.TrimSpace(lines[i][fLen:])
+		if fChar, fLen, indent, info, ok := parseFenceOpen(lines[i]); ok {
 			closeIdx := findFenceClose(lines, i+1, fChar, fLen)
-			if strings.HasPrefix(info, "yaml") {
+			if isYAMLFenceInfo(info) {
 				fenceStart = i + 1
 				fenceEnd = closeIdx
+				fenceIndent = indent
 				break
 			}
 			i = closeIdx
@@ -240,35 +403,93 @@ func extractChangelogEntry(markdown string, pr int, issue string) (string, error
 		return "", fmt.Errorf("unclosed yaml code fence in PR %d changelog section", pr)
 	}
 
-	body := strings.Join(lines[fenceStart:fenceEnd], "\n") + "\n"
+	bodyLines := make([]string, 0, fenceEnd-fenceStart)
+	for _, line := range lines[fenceStart:fenceEnd] {
+		bodyLines = append(bodyLines, trimLeadingSpaces(line, fenceIndent))
+	}
+	body := strings.Join(bodyLines, "\n") + "\n"
 	body = strings.ReplaceAll(body, "<donation-issue>", issue)
 	return body, nil
 }
 
-func parseFenceOpen(line string) (byte, int, bool) {
-	if len(line) < 3 {
-		return 0, 0, false
+func stripCommonMarkIndent(line string) (string, bool) {
+	spaces := 0
+	for spaces < len(line) && line[spaces] == ' ' {
+		spaces++
+		if spaces > 3 {
+			return "", false
+		}
 	}
-	ch := line[0]
+	return line[spaces:], true
+}
+
+func trimLeadingSpaces(line string, maxSpaces int) string {
+	n := 0
+	for n < maxSpaces && n < len(line) && line[n] == ' ' {
+		n++
+	}
+	return line[n:]
+}
+
+func matchesPRHeading(line string, pr int) bool {
+	rest, ok := stripCommonMarkIndent(line)
+	if !ok {
+		return false
+	}
+	heading := fmt.Sprintf("## Pull request %d", pr)
+	suffix, ok := strings.CutPrefix(rest, heading)
+	if !ok {
+		return false
+	}
+	if suffix == "" {
+		return true
+	}
+	return !isHeadingWordByte(suffix[0])
+}
+
+func isHeadingWordByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isYAMLFenceInfo(info string) bool {
+	fields := strings.Fields(info)
+	if len(fields) == 0 {
+		return false
+	}
+	return strings.EqualFold(fields[0], "yaml") || strings.EqualFold(fields[0], "yml")
+}
+
+func parseFenceOpen(line string) (byte, int, int, string, bool) {
+	rest, ok := stripCommonMarkIndent(line)
+	if !ok || len(rest) < 3 {
+		return 0, 0, 0, "", false
+	}
+	indent := len(line) - len(rest)
+	ch := rest[0]
 	if ch != '`' && ch != '~' {
-		return 0, 0, false
+		return 0, 0, 0, "", false
 	}
 	n := 0
-	for n < len(line) && line[n] == ch {
+	for n < len(rest) && rest[n] == ch {
 		n++
 	}
 	if n < 3 {
-		return 0, 0, false
+		return 0, 0, 0, "", false
 	}
-	if ch == '`' && strings.ContainsRune(line[n:], '`') {
-		return 0, 0, false
+	info := rest[n:]
+	if ch == '`' && strings.ContainsRune(info, '`') {
+		return 0, 0, 0, "", false
 	}
-	return ch, n, true
+	return ch, n, indent, strings.TrimSpace(info), true
 }
 
 func findFenceClose(lines []string, start int, ch byte, minLen int) int {
 	for i := start; i < len(lines); i++ {
-		trimmed := strings.TrimRight(lines[i], " \t")
+		rest, ok := stripCommonMarkIndent(lines[i])
+		if !ok {
+			continue
+		}
+		trimmed := strings.TrimRight(rest, " \t")
 		if len(trimmed) < minLen {
 			continue
 		}

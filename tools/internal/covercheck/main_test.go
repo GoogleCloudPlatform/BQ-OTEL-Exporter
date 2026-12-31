@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,6 +73,61 @@ func TestRunHonorsFractionalAndLoweredFloors(t *testing.T) {
 	code, stdout, stderr := runCheck(t, mixedProfile, "-min=75", ".", "./internal/a")
 	assert.Equal(t, exitOK, code, stderr)
 	assert.Contains(t, stdout, "covercheck: all 2 packages meet the 75.00% coverage floor")
+}
+
+func TestRunExactRationalFloorComparison(t *testing.T) {
+	// These exact rational ratios suffer IEEE-754 binary64 upward rounding when
+	// multiplied by float64(total) (e.g., float64(80.4)*750 == 60300.00000000001).
+	for _, tc := range []struct {
+		name    string
+		minFlag string
+		covered int64
+		total   int64
+		want    int
+	}{
+		{name: "exact 80.40 percent (603/750)", minFlag: "80.4", covered: 603, total: 750, want: exitOK},
+		{name: "just below 80.40 percent (602/750)", minFlag: "80.4", covered: 602, total: 750, want: exitBelowFloor},
+		{name: "exact 70.40 percent (264/375)", minFlag: "70.4", covered: 264, total: 375, want: exitOK},
+		{name: "exact 86.40 percent (324/375)", minFlag: "86.4", covered: 324, total: 375, want: exitOK},
+		{name: "exact 90.40 percent (1243/1375)", minFlag: "90.4", covered: 1243, total: 1375, want: exitOK},
+		{name: "scientific notation exact 80.4 (8.04e1)", minFlag: "8.04e1", covered: 603, total: 750, want: exitOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uncovered := tc.total - tc.covered
+			profile := "mode: atomic\n" +
+				"example.com/m/root.go:1.1,10.2 " + strings.TrimSpace(strconvFormatInt(tc.covered)) + " 1\n" +
+				"example.com/m/root.go:11.1,20.2 " + strings.TrimSpace(strconvFormatInt(uncovered)) + " 0\n"
+			code, stdout, stderr := runCheck(t, profile, "-min="+tc.minFlag, ".")
+			assert.Equal(t, tc.want, code, "stdout:\n%s\nstderr:\n%s", stdout, stderr)
+			if tc.want == exitOK {
+				assert.Empty(t, stderr)
+				assert.Regexp(t, `(?m)^\.\s+.*ok$`, stdout)
+			} else {
+				assert.Contains(t, stderr, "below the")
+			}
+		})
+	}
+
+	t.Run("rejects Inf whitespace and high-precision value above 100", func(t *testing.T) {
+		for _, tc := range []struct {
+			minFlag string
+			wantErr string
+		}{
+			{minFlag: "+Inf", wantErr: "must be greater than 0 and at most 100"},
+			{minFlag: "-Inf", wantErr: "must be greater than 0 and at most 100"},
+			{minFlag: " 80.4 ", wantErr: "invalid value"},
+			{minFlag: "100.0000000000000001", wantErr: "must be greater than 0 and at most 100"},
+		} {
+			code, stdout, stderr := runCheck(t, mixedProfile, "-min="+tc.minFlag, ".")
+			assert.Equal(t, exitUsage, code, "min=%q stderr=%q", tc.minFlag, stderr)
+			assert.Empty(t, stdout)
+			assert.Contains(t, stderr, tc.wantErr)
+		}
+	})
+}
+
+func strconvFormatInt(n int64) string {
+	return fmt.Sprintf("%d", n)
 }
 
 func TestRunFailsMissingAndEmptyPackages(t *testing.T) {

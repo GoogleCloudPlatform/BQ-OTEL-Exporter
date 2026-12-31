@@ -104,9 +104,40 @@ func FormatReadFileError(path, fallbackPrefix string, err error) error {
 	if err == nil {
 		return nil
 	}
-	var pathErr *fs.PathError
-	if errors.As(err, &pathErr) && pathErr.Path == path {
+	if hasMatchingPathError(err, path) {
 		return err
 	}
 	return fmt.Errorf("%s%s: %w", fallbackPrefix, path, err)
+}
+
+func hasMatchingPathError(err error, path string) bool {
+	for err != nil {
+		if pathErr, ok := err.(*fs.PathError); ok { //nolint:errorlint // inspects current node while walking the full error tree
+			if pathErr == nil {
+				return false
+			}
+			if pathErr.Path == path {
+				return true
+			}
+		} else if x, ok := err.(interface{ As(any) bool }); ok {
+			var pathErr *fs.PathError
+			if x.As(&pathErr) && pathErr != nil && pathErr.Path == path {
+				return true
+			}
+		}
+		switch x := err.(type) { //nolint:errorlint // explicit unwrap traversal for multi-error trees
+		case interface{ Unwrap() error }:
+			err = x.Unwrap()
+		case interface{ Unwrap() []error }:
+			for _, child := range x.Unwrap() {
+				if hasMatchingPathError(child, path) {
+					return true
+				}
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
 }
