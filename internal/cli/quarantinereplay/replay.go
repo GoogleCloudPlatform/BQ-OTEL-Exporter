@@ -174,17 +174,17 @@ func (r Record) ParsedIngestTime() (time.Time, bool) {
 			return microsOrSecondsToTime(iv), true
 		}
 		if fv, err := strconv.ParseFloat(s, 64); err == nil {
-			return floatToTime(fv), true
+			return floatToTime(fv)
 		}
 	case json.Number:
 		if iv, err := v.Int64(); err == nil {
 			return microsOrSecondsToTime(iv), true
 		}
 		if fv, err := v.Float64(); err == nil {
-			return floatToTime(fv), true
+			return floatToTime(fv)
 		}
 	case float64:
-		return floatToTime(v), true
+		return floatToTime(v)
 	case int64:
 		return microsOrSecondsToTime(v), true
 	}
@@ -199,13 +199,16 @@ func microsOrSecondsToTime(v int64) time.Time {
 	return time.Unix(v, 0).UTC()
 }
 
-func floatToTime(v float64) time.Time {
+func floatToTime(v float64) (time.Time, bool) {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < -0x1p63 || v >= 0x1p63 {
+		return time.Time{}, false
+	}
 	if v >= 1e12 {
-		return time.UnixMicro(int64(v)).UTC()
+		return time.UnixMicro(int64(v)).UTC(), true
 	}
 	sec := int64(v)
 	nsec := int64((v - float64(sec)) * 1e9)
-	return time.Unix(sec, nsec).UTC()
+	return time.Unix(sec, nsec).UTC(), true
 }
 
 // Filter selects which quarantine records should be replayed.
@@ -379,11 +382,9 @@ func Replay(ctx context.Context, r io.Reader, sink Sink, opts Options) (Summary,
 		if len(line) == 0 {
 			continue
 		}
-		dec := json.NewDecoder(bytes.NewReader(line))
-		dec.UseNumber()
-		var rec Record
-		if err := dec.Decode(&rec); err != nil {
-			return rp.flushAndStop(fmt.Errorf("decoding quarantine JSONL record %d: %w", recordIdx, err))
+		rec, err := decodeJSONLRecord(line, recordIdx)
+		if err != nil {
+			return rp.flushAndStop(err)
 		}
 		if err := rp.process(recordIdx, recordPosition{index: int64(recordIdx)}, rec); err != nil {
 			return rp.sum, rp.stop(err)
@@ -464,7 +465,7 @@ func replayJSONArray(ctx context.Context, br *bufio.Reader, rp *replayer, maxEle
 		if !dec.More() {
 			break
 		}
-		var rec Record
+		var rec *Record
 		if err := dec.Decode(&rec); err != nil {
 			if errors.Is(err, errJSONArrayElementTooLarge) || lr.exceeded {
 				return rp.flushAndStop(fmt.Errorf(
@@ -483,7 +484,13 @@ func replayJSONArray(ctx context.Context, br *bufio.Reader, rp *replayer, maxEle
 				recordIdx, errJSONArrayElementTooLarge, elemBytes, limit,
 			))
 		}
-		if err := rp.process(recordIdx, recordPosition{index: int64(recordIdx)}, rec); err != nil {
+		if rec == nil {
+			return rp.flushAndStop(fmt.Errorf(
+				"decoding JSON array of quarantine records (record %d): unexpected null record",
+				recordIdx,
+			))
+		}
+		if err := rp.process(recordIdx, recordPosition{index: int64(recordIdx)}, *rec); err != nil {
 			return rp.sum, rp.stop(err)
 		}
 		recordIdx++
@@ -1879,6 +1886,25 @@ func hasGenerationParam(uri string) bool {
 	return err == nil && strings.TrimSpace(vals.Get("generation")) != ""
 }
 
+func decodeJSONLRecord(line []byte, recordIdx int) (Record, error) {
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.UseNumber()
+	var rec *Record
+	if err := dec.Decode(&rec); err != nil {
+		return Record{}, fmt.Errorf("decoding quarantine JSONL record %d: %w", recordIdx, err)
+	}
+	if rec == nil {
+		return Record{}, fmt.Errorf("decoding quarantine JSONL record %d: unexpected null record", recordIdx)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return Record{}, fmt.Errorf("decoding quarantine JSONL record %d: unexpected trailing data after JSON record", recordIdx)
+		}
+		return Record{}, fmt.Errorf("decoding quarantine JSONL record %d: unexpected trailing data after JSON record: %w", recordIdx, err)
+	}
+	return *rec, nil
+}
+
 // ReadRecords parses quarantine records from either a JSON array (such as
 // `bq query --format=json`) or newline-delimited JSON (`bq extract`).
 func ReadRecords(r io.Reader) ([]Record, error) {
@@ -1891,27 +1917,45 @@ func ReadRecords(r io.Reader) ([]Record, error) {
 		return nil, fmt.Errorf("reading quarantine input: %w", err)
 	}
 
-	dec := json.NewDecoder(br)
-	dec.UseNumber()
-
 	if first == '[' {
-		var records []Record
-		if err := dec.Decode(&records); err != nil {
+		dec := json.NewDecoder(br)
+		dec.UseNumber()
+		var rawRecords []*Record
+		if err := dec.Decode(&rawRecords); err != nil {
 			return nil, fmt.Errorf("decoding JSON array of quarantine records: %w", err)
+		}
+		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+			if err == nil {
+				return nil, errors.New("decoding JSON array of quarantine records: unexpected trailing data after JSON array")
+			}
+			return nil, fmt.Errorf("decoding JSON array of quarantine records: unexpected trailing data after JSON array: %w", err)
+		}
+		records := make([]Record, len(rawRecords))
+		for i, rec := range rawRecords {
+			if rec == nil {
+				return nil, fmt.Errorf("decoding JSON array of quarantine records (record %d): unexpected null record", i)
+			}
+			records[i] = *rec
 		}
 		return records, nil
 	}
 
+	scanner := bufio.NewScanner(br)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxJSONLLineBytes)
 	var records []Record
-	for {
-		var rec Record
-		if err := dec.Decode(&rec); err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return nil, fmt.Errorf("decoding quarantine JSONL record %d: %w", len(records), err)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		rec, err := decodeJSONLRecord(line, len(records))
+		if err != nil {
+			return nil, err
 		}
 		records = append(records, rec)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("reading quarantine JSONL input: %w", err)
 	}
 	return records, nil
 }
@@ -1998,12 +2042,11 @@ func truncateWriter(tr fileTruncater, w io.Writer, size int64) error {
 	if statErr != nil || !origFI.Mode().IsRegular() {
 		return err
 	}
-	wf, openErr := os.OpenFile(named.Name(), os.O_WRONLY, 0)
+	wf, wfFI, openErr := openOutputWriteOnly(named.Name())
 	if openErr != nil {
 		return err
 	}
-	wfFI, wfStatErr := wf.Stat()
-	if wfStatErr != nil || !os.SameFile(origFI, wfFI) {
+	if !wfFI.Mode().IsRegular() || !os.SameFile(origFI, wfFI) {
 		_ = wf.Close()
 		return err
 	}
@@ -2160,16 +2203,11 @@ func (s *JSONWriterSink) newOutputReaderAt(statInfo fs.FileInfo, hasStat bool, u
 			if !hasName || !hasStat {
 				return fmt.Errorf("%w: reading quarantine output at offset %d: %w", errOutputNotReadable, offset, err)
 			}
-			ro, openErr := os.Open(named.Name())
+			ro, roInfo, openErr := openOutputReadOnly(named.Name())
 			if openErr != nil {
 				return fmt.Errorf("%w: reopening quarantine output %q failed (%w) after direct read error (%w)", errOutputNotReadable, named.Name(), openErr, err)
 			}
-			roInfo, roStatErr := ro.Stat()
-			if roStatErr != nil {
-				_ = ro.Close()
-				return fmt.Errorf("%w: stat reopened quarantine output %q failed (%w) after direct read error (%w)", errOutputNotReadable, named.Name(), roStatErr, err)
-			}
-			if !os.SameFile(statInfo, roInfo) {
+			if !roInfo.Mode().IsRegular() || !os.SameFile(statInfo, roInfo) {
 				_ = ro.Close()
 				return fmt.Errorf("%w: quarantine output %q does not match open handle (%w)", errOutputNotReadable, named.Name(), err)
 			}
