@@ -5,14 +5,20 @@ package googlehttp
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,6 +27,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -87,6 +94,9 @@ func runIsolatedSubprocessTest(t *testing.T, testPattern, guardEnv string, extra
 			upper == "GOOGLE_API_CERTIFICATE_CONFIG" ||
 			upper == "GOOGLE_API_USE_MTLS_ENDPOINT" ||
 			upper == "GOOGLE_API_USE_MTLS" ||
+			upper == "EXPERIMENTAL_GOOGLE_API_USE_S2A" ||
+			upper == "GOOGLE_API_GO_EXPERIMENTAL_DISABLE_NEW_AUTH_LIB" ||
+			upper == "GOOGLE_AUTH_TRUST_BOUNDARY_ENABLED" ||
 			upper == "GOOGLE_CLOUD_UNIVERSE_DOMAIN" ||
 			upper == "GOOGLE_APPLICATION_CREDENTIALS" ||
 			upper == "GCE_METADATA_HOST" ||
@@ -928,26 +938,46 @@ func TestWellKnownRelativeHomeAndDetectOptionsBounds(t *testing.T) {
 func TestImpersonatedCredentialsNilSourceAndNilLifetime(t *testing.T) {
 	resetAmbientAuthEnv(t)
 
-	t.Run("nil_source_universe_domain_does_not_panic", func(t *testing.T) {
+	t.Run("nil_source_with_client_fails_closed_without_panic_or_network", func(t *testing.T) {
 		defer func() {
 			if r := recover(); r != nil {
 				t.Fatalf("ImpersonatedCredentials with nil source panicked: %v", r)
 			}
 		}()
-		creds := ImpersonatedCredentials(
-			context.Background(),
-			nil,
-			&http.Client{},
-			"target@example.iam.gserviceaccount.com",
-			nil,
-			[]string{"https://www.googleapis.com/auth/bigquery"},
-		)
-		got, err := creds.UniverseDomain(context.Background())
-		if err != nil {
-			t.Fatalf("UniverseDomain() error = %v", err)
+		var hits atomic.Int32
+		sovereignClient := &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				hits.Add(1)
+				return nil, errors.New("unexpected network call from nil-source ImpersonatedCredentials")
+			}),
 		}
-		if got != "googleapis.com" {
-			t.Fatalf("UniverseDomain() = %q, want %q", got, "googleapis.com")
+		for _, tc := range []struct {
+			name   string
+			client *http.Client
+		}{
+			{name: "plain_http_client", client: &http.Client{}},
+			{name: "sovereign_preauth_client", client: sovereignClient},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				creds := ImpersonatedCredentials(
+					context.Background(),
+					nil,
+					tc.client,
+					"target@example.iam.gserviceaccount.com",
+					nil,
+					[]string{"https://www.googleapis.com/auth/bigquery"},
+				)
+				const wantErr = "source credentials are required"
+				if _, err := creds.UniverseDomain(context.Background()); err == nil || !strings.Contains(err.Error(), wantErr) {
+					t.Fatalf("UniverseDomain(nil source, %s) = %v, want error containing %q", tc.name, err, wantErr)
+				}
+				if _, err := creds.Token(context.Background()); err == nil || !strings.Contains(err.Error(), wantErr) {
+					t.Fatalf("Token(nil source, %s) = %v, want error containing %q", tc.name, err, wantErr)
+				}
+			})
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("sovereign client received %d HTTP requests with nil source, want 0", hits.Load())
 		}
 	})
 
@@ -1060,7 +1090,7 @@ func TestImpersonatedCredentialsNilSourceAndNilLifetime(t *testing.T) {
 			nil,
 			[]string{"https://www.googleapis.com/auth/bigquery"},
 		)
-		const wantErr = "source credentials or HTTP client is required"
+		const wantErr = "source credentials are required"
 		if _, err := creds.UniverseDomain(context.Background()); err == nil || !strings.Contains(err.Error(), wantErr) {
 			t.Fatalf("UniverseDomain(nil source, nil client) = %v, want error containing %q", err, wantErr)
 		}
@@ -1887,6 +1917,14 @@ func withTestRootCA(t *testing.T, pool *x509.CertPool) {
 }
 
 func TestSovereignExplicitClientCertSourceEndToEnd(t *testing.T) {
+	if !runIsolatedSubprocessTest(
+		t,
+		"^TestSovereignExplicitClientCertSourceEndToEnd$",
+		"BQ_TEST_SOVEREIGN_EXPLICIT_CERT_SUBPROCESS",
+		nil,
+	) {
+		return
+	}
 	pki := newTestPKI(t)
 	ambientCertCfg := writeWorkloadCertConfigFromPair(t, pki.clientCert)
 	const sovereignUniverse = "sovereign.example"
@@ -2068,22 +2106,34 @@ func TestNestedImpersonatedDefaultExternalCertPresentsAmbientClientCertToIAM(t *
 	}))
 	t.Cleanup(stsSrv.Close)
 
-	startIAMServer := func(t *testing.T, clientAuth tls.ClientAuthType) (*httptest.Server, *atomic.Int32, *atomic.Value, *atomic.Value) {
+	type iamCall struct {
+		path   string
+		peerCN string
+		scopes string
+	}
+	startIAMServer := func(t *testing.T, clientAuth tls.ClientAuthType) (*httptest.Server, *atomic.Int32, func() []iamCall) {
 		t.Helper()
 		var hits atomic.Int32
-		var peerCN atomic.Value
-		var lastScopes atomic.Value
+		var mu sync.Mutex
+		var calls []iamCall
 		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
+			cn := ""
 			if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
-				peerCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+				cn = r.TLS.PeerCertificates[0].Subject.CommonName
 			}
 			var reqBody struct {
 				Scope     []string `json:"scope"`
 				Delegates []string `json:"delegates"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&reqBody)
-			lastScopes.Store(strings.Join(reqBody.Scope, ","))
+			mu.Lock()
+			calls = append(calls, iamCall{
+				path:   r.URL.Path,
+				peerCN: cn,
+				scopes: strings.Join(reqBody.Scope, ","),
+			})
+			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 			_, _ = fmt.Fprintf(w, `{"accessToken":"iam-tok-%d","expireTime":%q}`, hits.Load(), exp)
@@ -2096,7 +2146,14 @@ func TestNestedImpersonatedDefaultExternalCertPresentsAmbientClientCertToIAM(t *
 		}
 		srv.StartTLS()
 		t.Cleanup(srv.Close)
-		return srv, &hits, &peerCN, &lastScopes
+		getCalls := func() []iamCall {
+			mu.Lock()
+			defer mu.Unlock()
+			out := make([]iamCall, len(calls))
+			copy(out, calls)
+			return out
+		}
+		return srv, &hits, getCalls
 	}
 
 	leafExternal := fmt.Sprintf(
@@ -2121,7 +2178,7 @@ func TestNestedImpersonatedDefaultExternalCertPresentsAmbientClientCertToIAM(t *
 			} else {
 				unsetEnvForTest(t, "GOOGLE_API_USE_CLIENT_CERTIFICATE")
 			}
-			iamSrv, iamHits, peerCN, lastScopes := startIAMServer(t, tls.RequireAndVerifyClientCert)
+			iamSrv, iamHits, getCalls := startIAMServer(t, tls.RequireAndVerifyClientCert)
 			nestedJSON := fmt.Sprintf(
 				`{"type":"impersonated_service_account","service_account_impersonation_url":%q,"source_credentials":%s}`,
 				iamSrv.URL+"/v1/projects/-/serviceAccounts/target@p.iam.gserviceaccount.com:generateAccessToken",
@@ -2148,11 +2205,15 @@ func TestNestedImpersonatedDefaultExternalCertPresentsAmbientClientCertToIAM(t *
 			if got, _ := stsSubjectToken.Load().(string); got == "" {
 				t.Fatal("STS did not receive X.509 subject_token from default workload certificate config")
 			}
-			if got, _ := peerCN.Load().(string); got != pki.clientCN {
-				t.Fatalf("IAM saw client CN %q, want %q", got, pki.clientCN)
+			calls := getCalls()
+			if len(calls) != 1 {
+				t.Fatalf("recorded IAM calls = %d, want 1", len(calls))
 			}
-			if got, _ := lastScopes.Load().(string); got != "https://www.googleapis.com/auth/bigquery" {
-				t.Fatalf("IAM saw scopes %q, want bigquery scope", got)
+			if calls[0].peerCN != pki.clientCN {
+				t.Fatalf("IAM saw client CN %q, want %q", calls[0].peerCN, pki.clientCN)
+			}
+			if calls[0].scopes != "https://www.googleapis.com/auth/bigquery" {
+				t.Fatalf("IAM saw scopes %q, want bigquery scope", calls[0].scopes)
 			}
 		})
 	}
@@ -2162,7 +2223,7 @@ func TestNestedImpersonatedDefaultExternalCertPresentsAmbientClientCertToIAM(t *
 		stsHits.Store(0)
 		t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", certCfgPath)
 		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
-		iamSrv, iamHits, peerCN, lastScopes := startIAMServer(t, tls.RequireAndVerifyClientCert)
+		iamSrv, iamHits, getCalls := startIAMServer(t, tls.RequireAndVerifyClientCert)
 		mid := fmt.Sprintf(
 			`{"type":"impersonated_service_account","service_account_impersonation_url":%q,"source_credentials":%s}`,
 			iamSrv.URL+"/v1/projects/-/serviceAccounts/mid@p.iam.gserviceaccount.com:generateAccessToken",
@@ -2188,11 +2249,20 @@ func TestNestedImpersonatedDefaultExternalCertPresentsAmbientClientCertToIAM(t *
 		if tok.Value != "iam-tok-2" || stsHits.Load() != 1 || iamHits.Load() != 2 {
 			t.Fatalf("tok=%q sts=%d iam=%d, want iam-tok-2, 1, 2", tok.Value, stsHits.Load(), iamHits.Load())
 		}
-		if got, _ := peerCN.Load().(string); got != pki.clientCN {
-			t.Fatalf("IAM saw client CN %q, want %q", got, pki.clientCN)
+		calls := getCalls()
+		if len(calls) != 2 {
+			t.Fatalf("recorded IAM calls = %d, want 2", len(calls))
 		}
-		if got, _ := lastScopes.Load().(string); got != "https://www.googleapis.com/auth/bigquery" {
-			t.Fatalf("outer IAM scope = %q, want bigquery scope", got)
+		for i, c := range calls {
+			if c.peerCN != pki.clientCN {
+				t.Fatalf("IAM hop %d saw client CN %q, want %q", i, c.peerCN, pki.clientCN)
+			}
+		}
+		if calls[0].scopes != "https://www.googleapis.com/auth/cloud-platform" {
+			t.Fatalf("intermediate IAM hop scopes = %q, want cloud-platform", calls[0].scopes)
+		}
+		if calls[1].scopes != "https://www.googleapis.com/auth/bigquery" {
+			t.Fatalf("outer IAM hop scopes = %q, want bigquery", calls[1].scopes)
 		}
 	})
 
@@ -2200,7 +2270,7 @@ func TestNestedImpersonatedDefaultExternalCertPresentsAmbientClientCertToIAM(t *
 		resetAmbientAuthEnv(t)
 		t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", certCfgPath)
 		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
-		iamSrv, _, peerCN, _ := startIAMServer(t, tls.RequireAndVerifyClientCert)
+		iamSrv, _, getCalls := startIAMServer(t, tls.RequireAndVerifyClientCert)
 		nestedJSON := fmt.Sprintf(
 			`{"type":"impersonated_service_account","service_account_impersonation_url":%q,"source_credentials":%s}`,
 			iamSrv.URL+"/v1/projects/-/serviceAccounts/target@p.iam.gserviceaccount.com:generateAccessToken",
@@ -2217,8 +2287,8 @@ func TestNestedImpersonatedDefaultExternalCertPresentsAmbientClientCertToIAM(t *
 		if _, err := creds.Token(context.Background()); err == nil {
 			t.Fatal("creds.Token() succeeded with ambient client cert opted out, want mTLS handshake failure")
 		}
-		if got, _ := peerCN.Load().(string); got != "" {
-			t.Fatalf("IAM unexpectedly saw client CN %q after opt-out", got)
+		if calls := getCalls(); len(calls) != 0 {
+			t.Fatalf("IAM unexpectedly accepted %d calls after opt-out: %+v", len(calls), calls)
 		}
 	})
 
@@ -2226,7 +2296,7 @@ func TestNestedImpersonatedDefaultExternalCertPresentsAmbientClientCertToIAM(t *
 		resetAmbientAuthEnv(t)
 		unsetEnvForTest(t, "GOOGLE_API_USE_CLIENT_CERTIFICATE")
 		t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", certCfgPath)
-		iamSrv, iamHits, peerCN, _ := startIAMServer(t, tls.RequestClientCert)
+		iamSrv, iamHits, getCalls := startIAMServer(t, tls.RequestClientCert)
 		nestedJSON := fmt.Sprintf(
 			`{"type":"impersonated_service_account","universe_domain":"sovereign.example","service_account_impersonation_url":%q,"source_credentials":%s}`,
 			iamSrv.URL+"/v1/projects/-/serviceAccounts/target@p.iam.gserviceaccount.com:generateAccessToken",
@@ -2246,8 +2316,9 @@ func TestNestedImpersonatedDefaultExternalCertPresentsAmbientClientCertToIAM(t *
 		if iamHits.Load() != 1 {
 			t.Fatalf("iamHits = %d, want 1", iamHits.Load())
 		}
-		if got, _ := peerCN.Load().(string); got != "" {
-			t.Fatalf("sovereign IAM hop unexpectedly received client cert CN %q", got)
+		calls := getCalls()
+		if len(calls) != 1 || calls[0].peerCN != "" {
+			t.Fatalf("sovereign IAM hop unexpectedly received client cert: %+v", calls)
 		}
 		ud, err := creds.UniverseDomain(context.Background())
 		if err != nil || ud != "sovereign.example" {
@@ -2378,7 +2449,7 @@ func TestNestedImpersonatedDefaultExternalCertPresentsAmbientClientCertToIAM(t *
 	t.Run("inner_external_account_uses_default_x509_client_not_outer_client", func(t *testing.T) {
 		resetAmbientAuthEnv(t)
 		t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", certCfgPath)
-		iamSrv, iamHits, _, _ := startIAMServer(t, tls.RequestClientCert)
+		iamSrv, iamHits, _ := startIAMServer(t, tls.RequestClientCert)
 
 		var outerSawSTS atomic.Bool
 		var outerSawIAM atomic.Bool
@@ -2417,4 +2488,1010 @@ func TestNestedImpersonatedDefaultExternalCertPresentsAmbientClientCertToIAM(t *
 			t.Fatal("inner external_account reused outer detect.Client instead of default X.509 client")
 		}
 	})
+}
+
+func newTestPKIWithHosts(t *testing.T, dnsNames ...string) testPKI {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "googlehttp-trust-boundary-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
+
+	makeLeaf := func(serial int64, cn string, usage x509.ExtKeyUsage, hosts []string) tls.Certificate {
+		leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leafTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			NotBefore:    caTmpl.NotBefore,
+			NotAfter:     caTmpl.NotAfter,
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{usage},
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+			DNSNames:     append([]string{"localhost"}, hosts...),
+		}
+		der, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyDER, err := x509.MarshalPKCS8PrivateKey(leafKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+		pair, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pair
+	}
+
+	const clientCN = "googlehttp-trust-boundary-client"
+	return testPKI{
+		caPool:     caPool,
+		serverCert: makeLeaf(2, "iamcredentials.googleapis.com", x509.ExtKeyUsageServerAuth, dnsNames),
+		clientCert: makeLeaf(3, clientCN, x509.ExtKeyUsageClientAuth, nil),
+		clientCN:   clientCN,
+	}
+}
+
+func withTestRootCAAndDialRedirects(t *testing.T, pool *x509.CertPool, hostMap map[string]string) {
+	t.Helper()
+	orig := http.DefaultTransport
+	base, ok := orig.(*http.Transport)
+	if !ok {
+		t.Fatalf("http.DefaultTransport is %T, want *http.Transport", orig)
+	}
+	cloned := base.Clone()
+	cloned.TLSClientConfig = CloneTLSConfigWithFloor(cloned.TLSClientConfig)
+	cloned.TLSClientConfig.RootCAs = pool
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	cloned.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if target, ok := hostMap[addr]; ok {
+			addr = target
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+	http.DefaultTransport = cloned
+	t.Cleanup(func() {
+		cloned.CloseIdleConnections()
+		http.DefaultTransport = orig
+	})
+}
+
+func TestNestedImpersonatedDefaultExternalCertTrustBoundaryEndToEnd(t *testing.T) {
+	if !runIsolatedSubprocessTest(
+		t,
+		"^TestNestedImpersonatedDefaultExternalCertTrustBoundaryEndToEnd$",
+		"BQ_TEST_TRUST_BOUNDARY_IMPERSONATED_SUBPROCESS",
+		[]string{"GOOGLE_AUTH_TRUST_BOUNDARY_ENABLED=true"},
+	) {
+		return
+	}
+
+	pki := newTestPKIWithHosts(t, "iamcredentials.googleapis.com")
+	certCfgPath := writeWorkloadCertConfigFromPair(t, pki.clientCert)
+
+	var stsHits atomic.Int32
+	stsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stsHits.Add(1)
+		if err := r.ParseForm(); err != nil || r.Form.Get("subject_token") == "" {
+			http.Error(w, "missing subject_token", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"sts-source-tok","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`)
+	}))
+	t.Cleanup(stsSrv.Close)
+
+	const wantEncodedLocations = "0x01020304"
+	const targetSA = "target@p.iam.gserviceaccount.com"
+	const midSA = "mid@p.iam.gserviceaccount.com"
+
+	var generateHits atomic.Int32
+	var targetAllowedHits atomic.Int32
+	var unexpectedAllowedHits atomic.Int32
+	var iamPeerCN atomic.Value
+	var allowedLocationsDone chan struct{}
+
+	iamSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			iamPeerCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":generateAccessToken"):
+			generateHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+			_, _ = fmt.Fprintf(w, `{"accessToken":"iam-tb-tok-%d","expireTime":%q}`, generateHits.Load(), exp)
+		case r.URL.Path == "/v1/projects/-/serviceAccounts/"+targetSA+"/allowedLocations":
+			targetAllowedHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"locations":["us"],"encodedLocations":%q}`, wantEncodedLocations)
+			if ch := allowedLocationsDone; ch != nil {
+				select {
+				case ch <- struct{}{}:
+				default:
+				}
+			}
+		case strings.HasSuffix(r.URL.Path, "/allowedLocations"):
+			unexpectedAllowedHits.Add(1)
+			http.Error(w, "unexpected allowedLocations target: "+r.URL.Path, http.StatusBadRequest)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	iamSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    pki.caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS12,
+	}
+	iamSrv.StartTLS()
+	t.Cleanup(iamSrv.Close)
+
+	withTestRootCAAndDialRedirects(t, pki.caPool, map[string]string{
+		"iamcredentials.googleapis.com:443": iamSrv.Listener.Addr().String(),
+	})
+
+	var lastAllowedHeader atomic.Value
+	var lastAuthHeader atomic.Value
+	apiSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastAuthHeader.Store(r.Header.Get("Authorization"))
+		lastAllowedHeader.Store(r.Header.Get("x-allowed-locations"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	apiSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		MinVersion:   tls.VersionTLS12,
+	}
+	apiSrv.StartTLS()
+	t.Cleanup(apiSrv.Close)
+
+	leafDefaultCert := fmt.Sprintf(
+		`{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr","subject_token_type":"urn:ietf:params:oauth:token-type:mtls","token_url":%q,"credential_source":{"certificate":{"use_default_certificate_config":true}}}`,
+		stsSrv.URL,
+	)
+	leafExplicitCert := fmt.Sprintf(
+		`{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr","subject_token_type":"urn:ietf:params:oauth:token-type:mtls","token_url":%q,"credential_source":{"certificate":{"certificate_config_location":%q}}}`,
+		stsSrv.URL,
+		filepath.ToSlash(certCfgPath),
+	)
+	targetURL := "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/" + targetSA + ":generateAccessToken"
+	midURL := "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/" + midSA + ":generateAccessToken"
+
+	cases := []struct {
+		name               string
+		jsonBody           string
+		wantGenerateHits   int32
+		expectDefaultField bool
+	}{
+		{
+			name:               "default_cert_config_single_hop",
+			jsonBody:           fmt.Sprintf(`{"type":"impersonated_service_account","service_account_impersonation_url":%q,"source_credentials":%s}`, targetURL, leafDefaultCert),
+			wantGenerateHits:   1,
+			expectDefaultField: true,
+		},
+		{
+			name: "default_cert_config_multi_hop",
+			jsonBody: fmt.Sprintf(
+				`{"type":"impersonated_service_account","service_account_impersonation_url":%q,"source_credentials":{"type":"impersonated_service_account","service_account_impersonation_url":%q,"source_credentials":%s}}`,
+				targetURL, midURL, leafDefaultCert,
+			),
+			wantGenerateHits:   2,
+			expectDefaultField: true,
+		},
+		{
+			name:               "explicit_cert_config_location_single_hop",
+			jsonBody:           fmt.Sprintf(`{"type":"impersonated_service_account","service_account_impersonation_url":%q,"source_credentials":%s}`, targetURL, leafExplicitCert),
+			wantGenerateHits:   1,
+			expectDefaultField: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetAmbientAuthEnv(t)
+			t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", certCfgPath)
+			t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+			stsHits.Store(0)
+			generateHits.Store(0)
+			targetAllowedHits.Store(0)
+			unexpectedAllowedHits.Store(0)
+			iamPeerCN.Store("")
+			lastAllowedHeader.Store("")
+			lastAuthHeader.Store("")
+			allowedLocationsDone = make(chan struct{}, 4)
+
+			creds, closeCreds, err := CredentialsForUniverse(
+				credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+				[]byte(tc.jsonBody), nil, "",
+			)
+			if err != nil {
+				t.Fatalf("CredentialsForUniverse() error = %v", err)
+			}
+			defer closeCreds()
+
+			if string(creds.JSON()) != tc.jsonBody {
+				t.Fatalf("creds.JSON() mutated; got %s, want %s", creds.JSON(), tc.jsonBody)
+			}
+			if tc.expectDefaultField && strings.Contains(string(creds.JSON()), "certificate_config_location") {
+				t.Fatalf("creds.JSON() leaked rewritten certificate_config_location: %s", creds.JSON())
+			}
+
+			// Verify inner lazyCredentials.load() also preserves original JSON bytes.
+			lazyCheck := &lazyCredentials{
+				detect: credentials.DetectOptions{
+					Scopes: []string{"https://www.googleapis.com/auth/bigquery"},
+					Client: &http.Client{Transport: http.DefaultTransport, Timeout: 30 * time.Second, CheckRedirect: refuseRedirects},
+				},
+				data: []byte(tc.jsonBody),
+			}
+			loadedCreds, err := lazyCheck.load()
+			if err != nil {
+				t.Fatalf("lazyCheck.load() error = %v", err)
+			}
+			if string(loadedCreds.JSON()) != tc.jsonBody {
+				t.Fatalf("loadedCreds.JSON() mutated; got %s, want %s", loadedCreds.JSON(), tc.jsonBody)
+			}
+
+			client, endpoint, cleanup, err := NewClient(
+				context.Background(),
+				[]string{"https://www.googleapis.com/auth/bigquery"},
+				option.WithAuthCredentials(creds),
+				option.WithEndpoint(apiSrv.URL),
+				WithoutAmbientClientCert(),
+			)
+			if err != nil {
+				t.Fatalf("NewClient() error = %v", err)
+			}
+			defer cleanup()
+
+			// First API request triggers the async target allowedLocations fetch.
+			resp1, err := client.Get(endpoint)
+			if err != nil {
+				t.Fatalf("first client.Get() error = %v", err)
+			}
+			_ = resp1.Body.Close()
+
+			select {
+			case <-allowedLocationsDone:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for target %s allowedLocations lookup (hits=%d unexpected=%d)",
+					targetSA, targetAllowedHits.Load(), unexpectedAllowedHits.Load())
+			}
+
+			// Poll briefly until fetchAsync finishes storing cached data after writing the HTTP response.
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				resp, err := client.Get(endpoint)
+				if err != nil {
+					t.Fatalf("follow-up client.Get() error = %v", err)
+				}
+				_ = resp.Body.Close()
+				if got, _ := lastAllowedHeader.Load().(string); got == wantEncodedLocations {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			if got, _ := lastAllowedHeader.Load().(string); got != wantEncodedLocations {
+				t.Fatalf("x-allowed-locations = %q, want %q", got, wantEncodedLocations)
+			}
+			if got, _ := lastAuthHeader.Load().(string); !strings.HasPrefix(got, "Bearer iam-tb-tok-") {
+				t.Fatalf("Authorization = %q, want Bearer iam-tb-tok-*", got)
+			}
+			if targetAllowedHits.Load() != 1 {
+				t.Fatalf("target allowedLocations hits = %d, want 1", targetAllowedHits.Load())
+			}
+			if unexpectedAllowedHits.Load() != 0 {
+				t.Fatalf("unexpected non-target allowedLocations hits = %d, want 0", unexpectedAllowedHits.Load())
+			}
+			if stsHits.Load() != 1 {
+				t.Fatalf("stsHits = %d, want 1", stsHits.Load())
+			}
+			if generateHits.Load() != tc.wantGenerateHits {
+				t.Fatalf("IAM generateAccessToken hits = %d, want %d", generateHits.Load(), tc.wantGenerateHits)
+			}
+			if got, _ := iamPeerCN.Load().(string); got != pki.clientCN {
+				t.Fatalf("IAM saw client CN %q, want %q", got, pki.clientCN)
+			}
+		})
+	}
+}
+
+func TestImpersonatedChainUniverseDomainPropagationAndConflicts(t *testing.T) {
+	resetAmbientAuthEnv(t)
+
+	t.Run("conflicting_universe_domain_across_hops_fails_closed", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			outerUD   string
+			innerUD   string
+			wantError bool
+		}{
+			{name: "gdu_outer_sovereign_inner", outerUD: "googleapis.com", innerUD: "sovereign.example", wantError: true},
+			{name: "sovereign_outer_gdu_inner", outerUD: "sovereign.example", innerUD: "googleapis.com", wantError: true},
+			{name: "distinct_sovereign_hops", outerUD: "sovereign-a.example", innerUD: "sovereign-b.example", wantError: true},
+			{name: "matching_gdu_different_case", outerUD: "GOOGLEAPIS.COM", innerUD: "googleapis.com", wantError: false},
+			{name: "matching_sovereign_hops", outerUD: "sovereign.example", innerUD: "sovereign.example", wantError: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				nestedJSON := fmt.Sprintf(
+					`{"type":"impersonated_service_account","universe_domain":%q,"service_account_impersonation_url":"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com:generateAccessToken","source_credentials":{"type":"authorized_user","client_id":"id","client_secret":"secret","refresh_token":"tok","universe_domain":%q}}`,
+					tc.outerUD, tc.innerUD,
+				)
+				_, err := embeddedUniverseDomain([]byte(nestedJSON))
+				if tc.wantError {
+					if err == nil || !strings.Contains(err.Error(), "conflicting universe_domain") {
+						t.Fatalf("embeddedUniverseDomain() = %v, want conflicting universe_domain error", err)
+					}
+					creds, cleanup, cerr := CredentialsForUniverse(
+						credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+						[]byte(nestedJSON), nil, "",
+					)
+					if cerr != nil {
+						t.Fatalf("CredentialsForUniverse() = %v", cerr)
+					}
+					defer cleanup()
+					if _, uerr := creds.UniverseDomain(context.Background()); uerr == nil || !strings.Contains(uerr.Error(), "conflicting universe_domain") {
+						t.Fatalf("creds.UniverseDomain() = %v, want conflicting universe_domain error", uerr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("embeddedUniverseDomain() unexpected error = %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("omitted_outer_universe_domain_inherits_inner_sovereign_and_blocks_gdu_transport", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		subjectTokenFile := filepath.Join(t.TempDir(), "subject-token.txt")
+		if err := os.WriteFile(subjectTokenFile, []byte("subject-jwt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"sov-sts-tok","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`)
+		}))
+		t.Cleanup(tokenSrv.Close)
+
+		iamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+			_, _ = fmt.Fprintf(w, `{"accessToken":"sov-iam-tok","expireTime":%q}`, exp)
+		}))
+		t.Cleanup(iamSrv.Close)
+
+		var gduAPIHits atomic.Int32
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			gduAPIHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(apiSrv.Close)
+
+		const sovereignUniverse = "sovereign.example"
+		nestedJSON := fmt.Sprintf(
+			`{"type":"impersonated_service_account","service_account_impersonation_url":%q,"source_credentials":{"type":"external_account","audience":"//iam.sovereign.example/projects/1/locations/global/workloadIdentityPools/p/providers/pr","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":%q,"universe_domain":%q,"credential_source":{"file":%q}}}`,
+			iamSrv.URL+"/v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com:generateAccessToken",
+			tokenSrv.URL, sovereignUniverse, filepath.ToSlash(subjectTokenFile),
+		)
+		adcPath := filepath.Join(t.TempDir(), "nested_sovereign_adc.json")
+		if err := os.WriteFile(adcPath, []byte(nestedJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+
+		creds, closeCreds, err := CredentialsForUniverse(
+			credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+			[]byte(nestedJSON), nil, "",
+		)
+		if err != nil {
+			t.Fatalf("CredentialsForUniverse() error = %v", err)
+		}
+		defer closeCreds()
+
+		ud, err := creds.UniverseDomain(context.Background())
+		if err != nil {
+			t.Fatalf("creds.UniverseDomain() error = %v", err)
+		}
+		if ud != sovereignUniverse {
+			t.Fatalf("creds.UniverseDomain() = %q, want %q", ud, sovereignUniverse)
+		}
+
+		// Default-GDU NewClient MUST fail closed on RoundTrip without hitting the API server.
+		gduClient, gduEndpoint, closeGDU, err := NewClient(
+			context.Background(),
+			[]string{"https://www.googleapis.com/auth/bigquery"},
+			option.WithEndpoint(apiSrv.URL),
+		)
+		if err != nil {
+			t.Fatalf("NewClient(GDU) error = %v", err)
+		}
+		defer closeGDU()
+		resp, reqErr := gduClient.Get(gduEndpoint)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if reqErr == nil || !strings.Contains(reqErr.Error(), sovereignUniverse) {
+			t.Fatalf("GDU client.Get() = %v, want universe mismatch error mentioning %q", reqErr, sovereignUniverse)
+		}
+		if gduAPIHits.Load() != 0 {
+			t.Fatalf("GDU API server received %d hits, want 0", gduAPIHits.Load())
+		}
+
+		// Matching sovereign NewClient succeeds cleanly.
+		sovClient, sovEndpoint, closeSov, err := NewClient(
+			context.Background(),
+			[]string{"https://www.googleapis.com/auth/bigquery"},
+			option.WithUniverseDomain(sovereignUniverse),
+			option.WithEndpoint(apiSrv.URL),
+		)
+		if err != nil {
+			t.Fatalf("NewClient(sovereign) error = %v", err)
+		}
+		defer closeSov()
+		resp2, err := sovClient.Get(sovEndpoint)
+		if err != nil {
+			t.Fatalf("sovereign client.Get() error = %v", err)
+		}
+		_ = resp2.Body.Close()
+		if resp2.StatusCode != http.StatusOK || gduAPIHits.Load() != 1 {
+			t.Fatalf("sovereign status=%d hits=%d, want 200 and 1", resp2.StatusCode, gduAPIHits.Load())
+		}
+	})
+}
+
+func TestNewClientCanonicalizesGDUAuthCredentialsJSONAndFile(t *testing.T) {
+	resetAmbientAuthEnv(t)
+
+	subjectTokenFile := filepath.Join(t.TempDir(), "subject-token.txt")
+	if err := os.WriteFile(subjectTokenFile, []byte("subject-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"gdu-json-file-tok","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`)
+	}))
+	t.Cleanup(tokenSrv.Close)
+
+	var apiHits atomic.Int32
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		apiHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(apiSrv.Close)
+
+	makeExtJSON := func(universe string) []byte {
+		return []byte(fmt.Sprintf(
+			`{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":%q,"universe_domain":%q,"credential_source":{"file":%q}}`,
+			tokenSrv.URL, universe, filepath.ToSlash(subjectTokenFile),
+		))
+	}
+
+	upperGDUJSON := makeExtJSON("GOOGLEAPIS.COM")
+	sovereignJSON := makeExtJSON("sovereign.example")
+
+	upperGDUFile := filepath.Join(t.TempDir(), "upper_gdu.json")
+	sovereignFile := filepath.Join(t.TempDir(), "sovereign.json")
+	if err := os.WriteFile(upperGDUFile, upperGDUJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sovereignFile, sovereignJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name      string
+		authOpt   option.ClientOption
+		wantError bool
+	}{
+		{
+			name:    "WithAuthCredentialsJSON_upper_GDU_succeeds",
+			authOpt: option.WithAuthCredentialsJSON(option.ExternalAccount, upperGDUJSON),
+		},
+		{
+			name:    "WithAuthCredentialsFile_upper_GDU_succeeds",
+			authOpt: option.WithAuthCredentialsFile(option.ExternalAccount, upperGDUFile),
+		},
+		{
+			name:      "WithAuthCredentialsJSON_sovereign_fails_closed",
+			authOpt:   option.WithAuthCredentialsJSON(option.ExternalAccount, sovereignJSON),
+			wantError: true,
+		},
+		{
+			name:      "WithAuthCredentialsFile_sovereign_fails_closed",
+			authOpt:   option.WithAuthCredentialsFile(option.ExternalAccount, sovereignFile),
+			wantError: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			apiHits.Store(0)
+			client, endpoint, cleanup, err := NewClient(
+				context.Background(),
+				[]string{"https://www.googleapis.com/auth/bigquery"},
+				option.WithUniverseDomain("GOOGLEAPIS.COM"),
+				option.WithEndpoint(apiSrv.URL),
+				tc.authOpt,
+			)
+			if err != nil {
+				t.Fatalf("NewClient() error = %v", err)
+			}
+			defer cleanup()
+
+			resp, reqErr := client.Get(endpoint)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if tc.wantError {
+				if reqErr == nil {
+					t.Fatal("client.Get() succeeded with mismatched sovereign credential, want error")
+				}
+				if apiHits.Load() != 0 {
+					t.Fatalf("API server received %d hits on mismatched sovereign credential, want 0", apiHits.Load())
+				}
+				return
+			}
+			if reqErr != nil {
+				t.Fatalf("client.Get() error = %v, want success", reqErr)
+			}
+			if resp.StatusCode != http.StatusOK || apiHits.Load() != 1 {
+				t.Fatalf("status=%d hits=%d, want 200 and 1", resp.StatusCode, apiHits.Load())
+			}
+		})
+	}
+}
+
+func TestNewClientPreservesDefaultEndpointTemplateWhenDefaultMTLSEmpty(t *testing.T) {
+	if !runIsolatedSubprocessTest(
+		t,
+		"^TestNewClientPreservesDefaultEndpointTemplateWhenDefaultMTLSEmpty$",
+		"BQ_TEST_PRESERVE_DEFAULT_TEMPLATE_EMPTY_MTLS_SUBPROCESS",
+		nil,
+	) {
+		return
+	}
+
+	pki := newTestPKI(t)
+	certCfgPath := writeWorkloadCertConfigFromPair(t, pki.clientCert)
+	explicitCertFn := func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		cert := pki.clientCert
+		return &cert, nil
+	}
+
+	const wantStorageEndpoint = "https://storage.googleapis.com/storage/v1/"
+	const wantStorageMTLS = "https://storage.mtls.googleapis.com/storage/v1/"
+
+	cases := []struct {
+		name     string
+		mtlsMode string
+		extraOpt []option.ClientOption
+		wantEP   string
+	}{
+		{
+			name:     "ambient_workload_cert_auto_mtls_without_default_mtls_endpoint",
+			mtlsMode: "auto",
+			wantEP:   wantStorageEndpoint,
+		},
+		{
+			name:     "ambient_workload_cert_always_mtls_without_default_mtls_endpoint",
+			mtlsMode: "always",
+			wantEP:   wantStorageEndpoint,
+		},
+		{
+			name:     "explicit_client_cert_source_auto_mtls_without_default_mtls_endpoint",
+			mtlsMode: "auto",
+			extraOpt: []option.ClientOption{option.WithClientCertSource(explicitCertFn)},
+			wantEP:   wantStorageEndpoint,
+		},
+		{
+			name:     "ambient_workload_cert_auto_mtls_with_default_mtls_endpoint_uses_mtls",
+			mtlsMode: "auto",
+			extraOpt: []option.ClientOption{internaloption.WithDefaultMTLSEndpoint(wantStorageMTLS)},
+			wantEP:   wantStorageMTLS,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetAmbientAuthEnv(t)
+			t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", certCfgPath)
+			t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+			t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", tc.mtlsMode)
+
+			opts := []option.ClientOption{
+				option.WithoutAuthentication(),
+				internaloption.WithDefaultEndpointTemplate("https://storage.UNIVERSE_DOMAIN/storage/v1/"),
+			}
+			opts = append(opts, tc.extraOpt...)
+
+			client, endpoint, cleanup, err := NewClient(context.Background(), nil, opts...)
+			if err != nil {
+				t.Fatalf("NewClient() error = %v", err)
+			}
+			defer cleanup()
+			if client == nil {
+				t.Fatal("NewClient() returned nil client")
+			}
+			if endpoint != tc.wantEP {
+				t.Fatalf("endpoint = %q, want %q", endpoint, tc.wantEP)
+			}
+		})
+	}
+}
+
+func TestNewClientSovereignRawCredentialOptionsIsolateTokenTransport(t *testing.T) {
+	if !runIsolatedSubprocessTest(
+		t,
+		"^TestNewClientSovereignRawCredentialOptionsIsolateTokenTransport$",
+		"BQ_TEST_SOVEREIGN_RAW_CRED_ISOLATE_SUBPROCESS",
+		nil,
+	) {
+		return
+	}
+
+	pki := newTestPKIWithHosts(t, "oauth2.googleapis.com", "oauth2.mtls.googleapis.com")
+	ambientCertCfg := writeWorkloadCertConfigFromPair(t, pki.clientCert)
+	const sovereignUniverse = "sovereign.example"
+
+	explicitCertFn := func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		cert := pki.clientCert
+		return &cert, nil
+	}
+
+	sovereignUserJSON := []byte(fmt.Sprintf(
+		`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok","universe_domain":%q}`,
+		sovereignUniverse,
+	))
+
+	subjectTokenFile := filepath.Join(t.TempDir(), "subject-token.txt")
+	if err := os.WriteFile(subjectTokenFile, []byte("subject-jwt-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var tokenSawCert atomic.Bool
+	var tokenHits atomic.Int32
+	tokenSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokenHits.Add(1)
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			tokenSawCert.Store(true)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"sovereign-sts-token","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`)
+	}))
+	tokenSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    pki.caPool,
+		ClientAuth:   tls.RequestClientCert,
+		MinVersion:   tls.VersionTLS12,
+	}
+	tokenSrv.StartTLS()
+	t.Cleanup(tokenSrv.Close)
+
+	sovereignExtJSON := []byte(fmt.Sprintf(
+		`{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":%q,"universe_domain":%q,"credential_source":{"file":%q}}`,
+		tokenSrv.URL, sovereignUniverse, filepath.ToSlash(subjectTokenFile),
+	))
+	sovereignExtFile := filepath.Join(t.TempDir(), "sovereign_ext.json")
+	if err := os.WriteFile(sovereignExtFile, sovereignExtJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("authorized_user_json_with_client_cert_source_and_tls_config_avoids_mtls_token_url", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			certOpt  option.ClientOption
+			certMode string
+		}{
+			{
+				name:     "WithClientCertSource_cert_env_true",
+				certOpt:  option.WithClientCertSource(explicitCertFn),
+				certMode: "true",
+			},
+			{
+				name: "WithTLSConfig_explicit_cert_env_true",
+				certOpt: WithTLSConfig(&tls.Config{
+					RootCAs:      pki.caPool,
+					Certificates: []tls.Certificate{pki.clientCert},
+					MinVersion:   tls.VersionTLS12,
+				}),
+				certMode: "true",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				resetAmbientAuthEnv(t)
+				t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", ambientCertCfg)
+				t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", tc.certMode)
+				t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "auto")
+
+				var oauthHost atomic.Value
+				var oauthSawCert atomic.Bool
+				var oauthHits atomic.Int32
+				oauthSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					oauthHits.Add(1)
+					oauthHost.Store(r.Host)
+					if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+						oauthSawCert.Store(true)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"access_token":"sovereign-user-token","token_type":"Bearer","expires_in":3600}`)
+				}))
+				oauthSrv.TLS = &tls.Config{
+					Certificates: []tls.Certificate{pki.serverCert},
+					ClientCAs:    pki.caPool,
+					ClientAuth:   tls.RequestClientCert,
+					MinVersion:   tls.VersionTLS12,
+				}
+				oauthSrv.StartTLS()
+				t.Cleanup(oauthSrv.Close)
+
+				withTestRootCAAndDialRedirects(t, pki.caPool, map[string]string{
+					"oauth2.googleapis.com:443":      oauthSrv.Listener.Addr().String(),
+					"oauth2.mtls.googleapis.com:443": oauthSrv.Listener.Addr().String(),
+				})
+
+				var gatewayCN atomic.Value
+				var gatewayAuth atomic.Value
+				gatewaySrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+						gatewayCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+					}
+					gatewayAuth.Store(r.Header.Get("Authorization"))
+					w.WriteHeader(http.StatusOK)
+				}))
+				gatewaySrv.TLS = &tls.Config{
+					Certificates: []tls.Certificate{pki.serverCert},
+					ClientCAs:    pki.caPool,
+					ClientAuth:   tls.RequireAndVerifyClientCert,
+					MinVersion:   tls.VersionTLS12,
+				}
+				gatewaySrv.StartTLS()
+				t.Cleanup(gatewaySrv.Close)
+
+				client, endpoint, cleanup, err := NewClient(
+					context.Background(),
+					[]string{"https://www.googleapis.com/auth/bigquery"},
+					option.WithUniverseDomain(sovereignUniverse),
+					option.WithEndpoint(gatewaySrv.URL),
+					option.WithAuthCredentialsJSON(option.AuthorizedUser, sovereignUserJSON),
+					tc.certOpt,
+				)
+				if err != nil {
+					t.Fatalf("NewClient() error = %v", err)
+				}
+				defer cleanup()
+
+				resp, reqErr := client.Get(endpoint)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				if reqErr != nil {
+					t.Fatalf("client.Get() error = %v", reqErr)
+				}
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status = %d, want 200", resp.StatusCode)
+				}
+				if oauthHits.Load() != 1 {
+					t.Fatalf("oauth token endpoint hits = %d, want 1", oauthHits.Load())
+				}
+				if gotHost, _ := oauthHost.Load().(string); gotHost != "oauth2.googleapis.com" {
+					t.Fatalf("oauth token request Host = %q, want oauth2.googleapis.com (must not target oauth2.mtls.googleapis.com)", gotHost)
+				}
+				if oauthSawCert.Load() {
+					t.Fatal("sovereign oauth token endpoint unexpectedly received a client certificate")
+				}
+				if got, _ := gatewayCN.Load().(string); got != pki.clientCN {
+					t.Fatalf("API gateway saw client CN %q, want %q", got, pki.clientCN)
+				}
+				if got, _ := gatewayAuth.Load().(string); got != "Bearer sovereign-user-token" {
+					t.Fatalf("API gateway Authorization = %q, want Bearer sovereign-user-token", got)
+				}
+			})
+		}
+	})
+
+	t.Run("external_account_file_and_deprecated_json_isolate_token_cert_end_to_end", func(t *testing.T) {
+		withTestRootCA(t, pki.caPool)
+		for _, tc := range []struct {
+			name    string
+			authOpt option.ClientOption
+			certOpt option.ClientOption
+		}{
+			{
+				name:    "WithAuthCredentialsFile_and_WithClientCertSource",
+				authOpt: option.WithAuthCredentialsFile(option.ExternalAccount, sovereignExtFile),
+				certOpt: option.WithClientCertSource(explicitCertFn),
+			},
+			{
+				name:    "WithAuthCredentialsFile_and_WithTLSConfig_explicit_cert",
+				authOpt: option.WithAuthCredentialsFile(option.ExternalAccount, sovereignExtFile),
+				certOpt: WithTLSConfig(&tls.Config{
+					RootCAs:      pki.caPool,
+					Certificates: []tls.Certificate{pki.clientCert},
+					MinVersion:   tls.VersionTLS12,
+				}),
+			},
+			{
+				name: "deprecated_WithCredentialsJSON_and_WithClientCertSource",
+				//nolint:staticcheck // SA1019: testing legacy credential option isolation.
+				authOpt: option.WithCredentialsJSON(sovereignExtJSON),
+				certOpt: option.WithClientCertSource(explicitCertFn),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				resetAmbientAuthEnv(t)
+				tokenSawCert.Store(false)
+				tokenHits.Store(0)
+				t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", ambientCertCfg)
+				t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+				t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "auto")
+
+				var gatewayCN atomic.Value
+				var gatewayAuth atomic.Value
+				gatewaySrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+						gatewayCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+					}
+					gatewayAuth.Store(r.Header.Get("Authorization"))
+					w.WriteHeader(http.StatusOK)
+				}))
+				gatewaySrv.TLS = &tls.Config{
+					Certificates: []tls.Certificate{pki.serverCert},
+					ClientCAs:    pki.caPool,
+					ClientAuth:   tls.RequireAndVerifyClientCert,
+					MinVersion:   tls.VersionTLS12,
+				}
+				gatewaySrv.StartTLS()
+				t.Cleanup(gatewaySrv.Close)
+
+				client, endpoint, cleanup, err := NewClient(
+					context.Background(),
+					[]string{"https://www.googleapis.com/auth/bigquery"},
+					option.WithUniverseDomain(sovereignUniverse),
+					option.WithEndpoint(gatewaySrv.URL),
+					tc.authOpt,
+					tc.certOpt,
+				)
+				if err != nil {
+					t.Fatalf("NewClient() error = %v", err)
+				}
+				defer cleanup()
+
+				resp, err := client.Get(endpoint)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				if err != nil {
+					t.Fatalf("client.Get() error = %v", err)
+				}
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status = %d, want 200", resp.StatusCode)
+				}
+				if tokenHits.Load() != 1 {
+					t.Fatalf("token endpoint hits = %d, want 1", tokenHits.Load())
+				}
+				if tokenSawCert.Load() {
+					t.Fatal("sovereign STS token endpoint unexpectedly received a client certificate")
+				}
+				if got, _ := gatewayCN.Load().(string); got != pki.clientCN {
+					t.Fatalf("API gateway saw client CN %q, want %q", got, pki.clientCN)
+				}
+				if got, _ := gatewayAuth.Load().(string); got != "Bearer sovereign-sts-token" {
+					t.Fatalf("API gateway Authorization = %q, want Bearer sovereign-sts-token", got)
+				}
+			})
+		}
+	})
+
+	t.Run("type_mismatch_and_conflicting_auth_options_fail_closed", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		if _, _, _, err := NewClient(
+			context.Background(),
+			[]string{"https://www.googleapis.com/auth/bigquery"},
+			option.WithAuthCredentialsJSON(option.ServiceAccount, sovereignUserJSON),
+		); err == nil || !strings.Contains(err.Error(), "credential type mismatch") {
+			t.Fatalf("NewClient(type mismatch) error = %v, want credential type mismatch", err)
+		}
+
+		if _, _, _, err := NewClient(
+			context.Background(),
+			[]string{"https://www.googleapis.com/auth/bigquery"},
+			option.WithoutAuthentication(),
+			option.WithAuthCredentialsJSON(option.AuthorizedUser, sovereignUserJSON),
+		); err == nil || !strings.Contains(err.Error(), "WithoutAuthentication") {
+			t.Fatalf("NewClient(WithoutAuthentication + JSON) error = %v, want incompatible error", err)
+		}
+
+		if _, _, _, err := NewClient(
+			context.Background(),
+			[]string{"https://www.googleapis.com/auth/bigquery"},
+			option.WithAuthCredentialsJSON(option.AuthorizedUser, sovereignUserJSON),
+			option.WithAuthCredentialsFile(option.ExternalAccount, sovereignExtFile),
+		); err == nil || !strings.Contains(err.Error(), "multiple credential options") {
+			t.Fatalf("NewClient(JSON + File) error = %v, want multiple credential options error", err)
+		}
+	})
+}
+
+func TestNewClientSovereignAlwaysMTLSFailsClosedWithRelativeHome(t *testing.T) {
+	if !runIsolatedSubprocessTest(
+		t,
+		"^TestNewClientSovereignAlwaysMTLSFailsClosedWithRelativeHome$",
+		"BQ_TEST_SOVEREIGN_ALWAYS_MTLS_REL_HOME_SUBPROCESS",
+		nil,
+	) {
+		return
+	}
+
+	const sovereignUniverse = "sovereign.example"
+	for _, tc := range []struct {
+		name     string
+		certEnv  string
+		setCert  bool
+		useOptUD bool
+	}{
+		{name: "cert_env_unset_opt_universe", setCert: false, useOptUD: true},
+		{name: "cert_env_unset_env_universe", setCert: false, useOptUD: false},
+		{name: "cert_env_false_opt_universe", setCert: true, certEnv: "false", useOptUD: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetAmbientAuthEnv(t)
+			t.Setenv("HOME", ".")
+			t.Setenv("APPDATA", ".")
+			t.Setenv("USERPROFILE", ".")
+			t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", "")
+			t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "always")
+			if tc.setCert {
+				t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", tc.certEnv)
+			} else {
+				unsetEnvForTest(t, "GOOGLE_API_USE_CLIENT_CERTIFICATE")
+			}
+
+			opts := []option.ClientOption{
+				option.WithoutAuthentication(),
+				internaloption.WithDefaultEndpointTemplate("https://bigquery.UNIVERSE_DOMAIN/"),
+			}
+			if tc.useOptUD {
+				opts = append(opts, option.WithUniverseDomain(sovereignUniverse))
+			} else {
+				t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", sovereignUniverse)
+			}
+
+			if _, err := ResolveClientCertProvider(opts); err == nil || !strings.Contains(err.Error(), "mTLS") {
+				t.Fatalf("ResolveClientCertProvider(sovereign, always mTLS, relative HOME) = %v, want mTLS error", err)
+			}
+
+			_, _, _, err := NewClient(context.Background(), nil, opts...)
+			if err == nil || !strings.Contains(err.Error(), "mTLS") {
+				t.Fatalf("NewClient(sovereign, always mTLS, relative HOME) error = %v, want mTLS error", err)
+			}
+		})
+	}
 }

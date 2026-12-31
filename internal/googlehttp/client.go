@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -216,15 +217,19 @@ func shouldSuppressAmbientDefaultCert(universe string) (bool, error) {
 	return true, nil
 }
 
-//nolint:staticcheck // Clearing deprecated upstream fields when copying DetectOptions for a leaf credential.
-func clearDetectCredentialsSource(detect *credentials.DetectOptions) {
-	detect.CredentialsFile = ""
-	detect.CredentialsJSON = nil
-}
-
 //nolint:staticcheck // Inspecting deprecated upstream field to resolve embedded universe_domain before ambient cert discovery.
 func peekDetectCredentialsJSON(detect *credentials.DetectOptions) []byte {
 	return detect.CredentialsJSON
+}
+
+func topLevelUniverseDomain(data []byte) string {
+	var doc struct {
+		UniverseDomain string `json:"universe_domain"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return ""
+	}
+	return doc.UniverseDomain
 }
 
 func embeddedUniverseDomain(data []byte) (string, error) {
@@ -232,7 +237,7 @@ func embeddedUniverseDomain(data []byte) (string, error) {
 		return "", nil
 	}
 	cur := data
-	foundGDU := false
+	var resolved string
 	for depth := 0; ; depth++ {
 		if depth > maxImpersonationChainDepth {
 			return "", fmt.Errorf("impersonated_service_account source_credentials nesting depth exceeds maximum of %d", maxImpersonationChainDepth)
@@ -246,23 +251,17 @@ func embeddedUniverseDomain(data []byte) (string, error) {
 			return "", err
 		}
 		if u := canonicalUniverseDomain(doc.UniverseDomain); u != "" {
-			if u != "googleapis.com" {
-				return u, nil
+			if resolved != "" && resolved != u {
+				return "", fmt.Errorf("impersonated_service_account chain has conflicting universe_domain values %q and %q", resolved, u)
 			}
-			foundGDU = true
+			resolved = u
 		}
 		if doc.Type != credentials.ImpersonatedServiceAccount {
-			if foundGDU {
-				return "googleapis.com", nil
-			}
-			return "", nil
+			return resolved, nil
 		}
 		src := bytes.TrimSpace(doc.Source)
 		if len(src) == 0 || string(src) == "null" {
-			if foundGDU {
-				return "googleapis.com", nil
-			}
-			return "", nil
+			return resolved, nil
 		}
 		cur = src
 	}
@@ -503,6 +502,8 @@ func (l *lazyCredentials) load() (*auth.Credentials, error) {
 				l.err = err
 				return
 			}
+			loadData := data
+			rewroteLeafCert := false
 			if certInfo.hasCertificate {
 				if certInfo.usesDefaultConfig && os.Getenv("GOOGLE_API_CERTIFICATE_CONFIG") == "" && WellKnownCredentialsFile() == "" {
 					l.err = credentialsPathError("open", rawWellKnownCertificateConfigFile(), errRelativeWellKnownCertificateConfig)
@@ -510,17 +511,41 @@ func (l *lazyCredentials) load() (*auth.Credentials, error) {
 				}
 				l.closeTokenConnections = true
 				if certInfo.clearsCustomClient {
-					if header.Type == credentials.ImpersonatedServiceAccount {
-						l.creds, l.err = buildImpersonatedChainWithDefaultExternalCert(data, l.detect)
-						return
+					if header.Type == credentials.ImpersonatedServiceAccount && certInfo.usesDefaultConfig {
+						resolvedCertPath, err := resolveDefaultCertificateConfigPath()
+						if err != nil {
+							l.err = err
+							return
+						}
+						patchedData, err := rewriteNestedDefaultCertificateConfig(data, resolvedCertPath, 0)
+						if err != nil {
+							l.err = err
+							return
+						}
+						loadData = patchedData
+						rewroteLeafCert = true
+					} else {
+						// A custom client suppresses default workload certificate selection.
+						// Clear detect.Client for top-level external_account credentials or
+						// malformed certificate objects so upstream validation runs.
+						l.detect.Client = nil
 					}
-					// A custom client suppresses default workload certificate selection.
-					// Only clear detect.Client when certificate_config_location is empty
-					// on a top-level external_account.
-					l.detect.Client = nil
 				}
 			}
-			l.creds, l.err = credentials.NewCredentialsFromJSON(header.Type, data, &l.detect)
+			loadDetect := l.detect
+			if header.Type == credentials.ImpersonatedServiceAccount &&
+				loadDetect.UniverseDomain == "" && loadedUniverse != "" && topLevelUniverseDomain(data) == "" {
+				loadDetect.UniverseDomain = loadedUniverse
+			}
+			creds, err := credentials.NewCredentialsFromJSON(header.Type, loadData, &loadDetect)
+			if err != nil {
+				l.err = err
+				return
+			}
+			if rewroteLeafCert {
+				creds = wrapCredentialsWithJSON(creds, data)
+			}
+			l.creds = creds
 		case "":
 			// Preserve the startup diagnostic for an ADC file that can be read
 			// but is not a credential, including an empty JSON placeholder.
@@ -599,6 +624,103 @@ func inspectExternalAccountCertificateSource(credType credentials.CredType, data
 			return externalAccountCertInfo{}, nil
 		}
 	}
+}
+
+func resolveDefaultCertificateConfigPath() (string, error) {
+	if envPath := os.Getenv("GOOGLE_API_CERTIFICATE_CONFIG"); envPath != "" {
+		if absPath, err := filepath.Abs(envPath); err == nil {
+			return absPath, nil
+		}
+		return envPath, nil
+	}
+	if WellKnownCredentialsFile() == "" {
+		return "", credentialsPathError("open", rawWellKnownCertificateConfigFile(), errRelativeWellKnownCertificateConfig)
+	}
+	return rawWellKnownCertificateConfigFile(), nil
+}
+
+// rewriteNestedDefaultCertificateConfig returns a private copy of data where
+// the leaf external_account's credential_source.certificate uses explicit
+// certificate_config_location instead of use_default_certificate_config so
+// upstream credentials.NewCredentialsFromJSON uses the leaf workload X.509
+// client while preserving the hardened outer HTTP client and trust-boundary
+// provider across impersonation hops.
+func rewriteNestedDefaultCertificateConfig(data []byte, resolvedPath string, depth int) ([]byte, error) {
+	if depth > maxImpersonationChainDepth {
+		return nil, fmt.Errorf("impersonated_service_account source_credentials nesting depth exceeds maximum of %d", maxImpersonationChainDepth)
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return nil, fmt.Errorf("parsing credentials JSON: %w", err)
+	}
+	var credType credentials.CredType
+	if rawType, ok := obj["type"]; ok {
+		if err := json.Unmarshal(rawType, &credType); err != nil {
+			return nil, fmt.Errorf("parsing credentials JSON: %w", err)
+		}
+	}
+	switch credType {
+	case credentials.ImpersonatedServiceAccount:
+		rawSrc, ok := obj["source_credentials"]
+		if !ok {
+			return nil, errors.New("missing 'source_credentials' field in credentials")
+		}
+		patchedSrc, err := rewriteNestedDefaultCertificateConfig(rawSrc, resolvedPath, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		obj["source_credentials"] = json.RawMessage(patchedSrc)
+		return json.Marshal(obj)
+	case credentials.ExternalAccount:
+		rawCS, ok := obj["credential_source"]
+		if !ok {
+			return nil, errors.New("missing 'credential_source' field in external_account credentials")
+		}
+		var csMap map[string]json.RawMessage
+		if err := json.Unmarshal(rawCS, &csMap); err != nil {
+			return nil, fmt.Errorf("parsing credential_source JSON: %w", err)
+		}
+		rawCert, ok := csMap["certificate"]
+		if !ok {
+			return nil, errors.New("missing 'certificate' field in credential_source")
+		}
+		var certMap map[string]json.RawMessage
+		if err := json.Unmarshal(rawCert, &certMap); err != nil {
+			return nil, fmt.Errorf("parsing certificate JSON: %w", err)
+		}
+		pathJSON, err := json.Marshal(resolvedPath)
+		if err != nil {
+			return nil, err
+		}
+		delete(certMap, "use_default_certificate_config")
+		certMap["certificate_config_location"] = json.RawMessage(pathJSON)
+		patchedCert, err := json.Marshal(certMap)
+		if err != nil {
+			return nil, err
+		}
+		csMap["certificate"] = json.RawMessage(patchedCert)
+		patchedCS, err := json.Marshal(csMap)
+		if err != nil {
+			return nil, err
+		}
+		obj["credential_source"] = json.RawMessage(patchedCS)
+		return json.Marshal(obj)
+	default:
+		return nil, fmt.Errorf("unexpected leaf credentials type %q in impersonation chain", credType)
+	}
+}
+
+func wrapCredentialsWithJSON(creds *auth.Credentials, rawJSON []byte) *auth.Credentials {
+	if creds == nil {
+		return nil
+	}
+	return auth.NewCredentials(&auth.CredentialsOptions{
+		TokenProvider:          creds.TokenProvider,
+		JSON:                   rawJSON,
+		ProjectIDProvider:      auth.CredentialsPropertyFunc(creds.ProjectID),
+		QuotaProjectIDProvider: auth.CredentialsPropertyFunc(creds.QuotaProjectID),
+		UniverseDomainProvider: auth.CredentialsPropertyFunc(creds.UniverseDomain),
+	})
 }
 
 func rawWellKnownGcloudDir() string {
@@ -1077,6 +1199,15 @@ func newClientWithOptions(
 		}
 		closeAuth = cleanup
 		opts = append([]option.ClientOption{option.WithAuthCredentials(creds)}, opts...)
+	} else if hasCredentialDetectOption(opts) {
+		resolvedOpts, cleanup, err := resolveRawCredentialOptions(scopes, opts)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		if cleanup != nil {
+			closeAuth = cleanup
+		}
+		opts = resolvedOpts
 	}
 	base, err := newBase()
 	if err != nil {
@@ -1159,11 +1290,14 @@ func newClientWithOptions(
 		if !hasExplicitClientCertSourceOption(allOpts) {
 			endpointOpts = append(endpointOpts, option.WithClientCertSource(resolvedCertSrc))
 		}
-		endpoint, _, defaultMTLS, universe := parseEndpointDialSettings(allOpts)
+		endpoint, resolvedDefault, defaultMTLS, universe := parseEndpointDialSettings(allOpts)
 		mode := mtlsEndpointMode()
-		if endpoint == "" && universe == "googleapis.com" && defaultMTLS != "" &&
-			(mode == "always" || mode == "auto") {
-			endpointOpts = append(endpointOpts, option.WithEndpoint(defaultMTLS))
+		if endpoint == "" && universe == "googleapis.com" {
+			if defaultMTLS != "" && (mode == "always" || mode == "auto") {
+				endpointOpts = append(endpointOpts, option.WithEndpoint(defaultMTLS))
+			} else if defaultMTLS == "" && resolvedDefault != "" {
+				endpointOpts = append(endpointOpts, option.WithEndpoint(resolvedDefault))
+			}
 		}
 	}
 	endpointOpts = append(endpointOpts, option.WithHTTPClient(client), internaloption.SkipDialSettingsValidation())
@@ -1302,17 +1436,205 @@ func HasCredentialDetectOption(opts []option.ClientOption) bool {
 	return hasCredentialDetectOption(opts)
 }
 
-func hasCredentialDetectOption(opts []option.ClientOption) bool {
-	for _, opt := range opts {
-		if typ := reflect.TypeOf(opt); typ != nil {
-			switch typ.Name() {
-			case "withCredFile", "withAuthCredentialsFile",
-				"withCredentialsJSON", "withAuthCredentialsJSON":
-				return true
-			}
+func isCredentialDetectOption(opt option.ClientOption) bool {
+	if typ := reflect.TypeOf(opt); typ != nil {
+		switch typ.Name() {
+		case "withCredFile", "withAuthCredentialsFile",
+			"withCredentialsJSON", "withAuthCredentialsJSON":
+			return true
 		}
 	}
 	return false
+}
+
+func hasCredentialDetectOption(opts []option.ClientOption) bool {
+	for _, opt := range opts {
+		if isCredentialDetectOption(opt) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkDeclaredCredentialType(data []byte, expected credentials.CredType) error {
+	var header struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(data, &header); err != nil {
+		return fmt.Errorf("unable to parse credential type: %w", err)
+	}
+	if header.Type == "" {
+		return errors.New("missing `type` field in credential")
+	}
+	if credentials.CredType(header.Type) != expected {
+		return fmt.Errorf("credential type mismatch: got %q, expected %q", header.Type, expected)
+	}
+	return nil
+}
+
+// resolveRawCredentialOptions resolves raw JSON/file credential options
+// (WithAuthCredentialsJSON/File and deprecated WithCredentialsJSON/File)
+// through credentialsForUniverse and replaces them with
+// option.WithAuthCredentials so httptransport.NewClient never invokes
+// resolveDetectOptions or attaches client certificates to sovereign token
+// exchanges. Conflicting or multi-credential option combinations are left
+// untouched so DialSettings.Validate produces its standard error.
+func resolveRawCredentialOptions(scopes []string, opts []option.ClientOption) ([]option.ClientOption, func(), error) {
+	applyRef := reflect.ValueOf(internaloption.SkipDialSettingsValidation()).MethodByName("Apply")
+	if !applyRef.IsValid() || applyRef.Type().NumIn() != 1 || applyRef.Type().In(0).Kind() != reflect.Pointer {
+		return opts, nil, nil
+	}
+	dsPtr := reflect.New(applyRef.Type().In(0).Elem())
+	if len(scopes) > 0 {
+		if m := reflect.ValueOf(option.WithScopes(scopes...)).MethodByName("Apply"); m.IsValid() && m.Type().NumIn() == 1 && m.Type().In(0) == dsPtr.Type() {
+			m.Call([]reflect.Value{dsPtr})
+		}
+	}
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		if m := reflect.ValueOf(opt).MethodByName("Apply"); m.IsValid() && m.Type().NumIn() == 1 && m.Type().In(0) == dsPtr.Type() {
+			m.Call([]reflect.Value{dsPtr})
+		}
+	}
+	dsVal := dsPtr.Elem()
+	boolField := func(name string) bool {
+		f := dsVal.FieldByName(name)
+		return f.IsValid() && f.Kind() == reflect.Bool && f.Bool()
+	}
+	strField := func(name string) string {
+		f := dsVal.FieldByName(name)
+		if f.IsValid() && f.Kind() == reflect.String {
+			return f.String()
+		}
+		return ""
+	}
+	bytesField := func(name string) []byte {
+		f := dsVal.FieldByName(name)
+		if f.IsValid() && f.Kind() == reflect.Slice && f.Type().Elem().Kind() == reflect.Uint8 {
+			return f.Bytes()
+		}
+		return nil
+	}
+	strSliceField := func(name string) []string {
+		f := dsVal.FieldByName(name)
+		if f.IsValid() && f.CanInterface() {
+			s, _ := f.Interface().([]string)
+			return s
+		}
+		return nil
+	}
+	nonNilField := func(name string) bool {
+		f := dsVal.FieldByName(name)
+		return f.IsValid() && !f.IsNil()
+	}
+	// Preserve upstream validation and precedence when any other auth option is set.
+	if boolField("NoAuth") || strField("APIKey") != "" ||
+		nonNilField("TokenSource") || nonNilField("Credentials") ||
+		nonNilField("InternalCredentials") || nonNilField("AuthCredentials") ||
+		nonNilField("ImpersonationConfig") {
+		return opts, nil, nil
+	}
+	authJSON := bytesField("AuthCredentialsJSON")
+	authFile := strField("AuthCredentialsFile")
+	credJSON := bytesField("CredentialsJSON")
+	credFile := strField("CredentialsFile")
+	rawCount := 0
+	if len(authJSON) > 0 {
+		rawCount++
+	}
+	if authFile != "" {
+		rawCount++
+	}
+	if len(credJSON) > 0 {
+		rawCount++
+	}
+	if credFile != "" {
+		rawCount++
+	}
+	if rawCount != 1 {
+		return opts, nil, nil
+	}
+	effectiveScopes := slices.Clone(strSliceField("Scopes"))
+	audiences := strSliceField("Audiences")
+	if !boolField("SkipValidation") && len(effectiveScopes) > 0 && len(audiences) > 0 {
+		return opts, nil, nil
+	}
+
+	var (
+		rawJSON   []byte
+		checkType bool
+		expected  credentials.CredType
+		err       error
+	)
+	switch {
+	case len(authJSON) > 0:
+		rawJSON = slices.Clone(authJSON)
+		checkType = true
+		expected = credentials.CredType(strField("AuthCredentialsType"))
+	case authFile != "":
+		rawJSON, err = readBoundedCredentialsFile(authFile)
+		if err != nil {
+			return nil, nil, fmt.Errorf("cannot read credentials file: %w", err)
+		}
+		checkType = true
+		expected = credentials.CredType(strField("AuthCredentialsType"))
+	case len(credJSON) > 0:
+		rawJSON = slices.Clone(credJSON)
+	case credFile != "":
+		rawJSON, err = readBoundedCredentialsFile(credFile)
+		if err != nil {
+			return nil, nil, fmt.Errorf("cannot read credentials file: %w", err)
+		}
+	}
+	if checkType {
+		if err := checkDeclaredCredentialType(rawJSON, expected); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	var aud string
+	if len(audiences) > 0 {
+		aud = audiences[0]
+	}
+	if len(effectiveScopes) == 0 && aud == "" {
+		if defScopes := strSliceField("DefaultScopes"); len(defScopes) > 0 {
+			effectiveScopes = slices.Clone(defScopes)
+		}
+	}
+	if len(effectiveScopes) == 0 && aud == "" {
+		aud = strField("DefaultAudience")
+	}
+	var logger *slog.Logger
+	if f := dsVal.FieldByName("Logger"); f.IsValid() && f.CanInterface() {
+		logger, _ = f.Interface().(*slog.Logger)
+	}
+	clientUniverse := configuredUniverseDomain(opts)
+	canonUniverse := canonicalUniverseDomain(clientUniverse)
+	useSelfSignedJWT := boolField("EnableJwtWithScope") || aud != "" ||
+		(canonUniverse != "" && canonUniverse != "googleapis.com")
+	detect := credentials.DetectOptions{
+		Scopes:           effectiveScopes,
+		Audience:         aud,
+		UseSelfSignedJWT: useSelfSignedJWT,
+		Logger:           logger,
+	}
+	resolveAmbientCert := explicitClientCertSource(opts) == nil &&
+		!hasWithoutAmbientClientCert(opts) && !hasExplicitClientCertSourceOption(opts)
+	creds, cleanup, err := credentialsForUniverse(detect, rawJSON, nil, clientUniverse, resolveAmbientCert)
+	if err != nil {
+		return nil, nil, err
+	}
+	filtered := make([]option.ClientOption, 0, len(opts)+1)
+	filtered = append(filtered, option.WithAuthCredentials(creds))
+	for _, opt := range opts {
+		if isCredentialDetectOption(opt) {
+			continue
+		}
+		filtered = append(filtered, opt)
+	}
+	return filtered, cleanup, nil
 }
 
 // HasExplicitClientCert reports whether opts includes a WithTLSConfig option
@@ -1501,6 +1823,9 @@ func configureAPICertificateSource(base *http.Transport, opts []option.ClientOpt
 		config.UniverseDomain = os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN")
 	}
 	config.UniverseDomain = canonicalUniverseDomain(config.UniverseDomain)
+	if config.Endpoint == "" && config.UniverseDomain != "" && config.UniverseDomain != "googleapis.com" && IsMTLSAlwaysMode() {
+		return nil, fmt.Errorf("mTLS is not supported for universe domain %q", config.UniverseDomain)
+	}
 	if explicitCertSource {
 		if set, enabled := ambientClientCertEnvState(); set && !enabled {
 			return nil, nil
