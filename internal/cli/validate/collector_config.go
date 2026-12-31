@@ -578,9 +578,10 @@ func (s *ExporterSettings) LimitsOnOversize() (value string, ok bool, err error)
 // KMSKeys returns the unique effective Cloud KMS key resource names used across
 // the checked signals, enabled quarantine, and (when auto_create.dataset is
 // true) dataset default encryption. Unchecked signals and disabled quarantine
-// sections are not read.
+// sections are not read, and auto_create.dataset is only resolved when the
+// top-level kms_key_name is not already present in the effective key set.
 func (s *ExporterSettings) KMSKeys(signals []Signal, includeQuarantine bool) ([]string, error) {
-	sigKeys, qKeys, err := s.ScopedKMSKeys(signals, includeQuarantine)
+	sigKeys, qKeys, defaultKey, hasDefault, err := s.resolveExplicitKMSKeys(signals, includeQuarantine)
 	if err != nil {
 		return nil, err
 	}
@@ -588,6 +589,15 @@ func (s *ExporterSettings) KMSKeys(signals []Signal, includeQuarantine bool) ([]
 	for _, k := range qKeys {
 		if !slices.Contains(keys, k) {
 			keys = append(keys, k)
+		}
+	}
+	if hasDefault && (len(signals) > 0 || includeQuarantine) && !slices.Contains(keys, defaultKey) {
+		autoCreateDataset, err := s.boolean("auto_create", "dataset")
+		if err != nil {
+			return nil, err
+		}
+		if autoCreateDataset {
+			keys = append([]string{defaultKey}, keys...)
 		}
 	}
 	return keys, nil
@@ -605,27 +615,45 @@ func (s *ExporterSettings) validateKMSKeyField(val string, path ...string) error
 // kms_key_name override, or the exporter's default kms_key_name when unset),
 // and quarantineKeys holds quarantine's effective key when includeQuarantine is
 // true. When auto_create.dataset is true, the top-level kms_key_name is also
-// retained because dataset creation configures DefaultEncryptionConfig with it.
+// retained because dataset creation configures DefaultEncryptionConfig with it;
+// auto_create.dataset is only resolved when it could add the default key to
+// signalKeys or quarantineKeys.
 func (s *ExporterSettings) ScopedKMSKeys(signals []Signal, includeQuarantine bool) (signalKeys, quarantineKeys []string, err error) {
-	defaultKey, hasDefault, err := s.optional("kms_key_name")
+	var (
+		defaultKey string
+		hasDefault bool
+	)
+	signalKeys, quarantineKeys, defaultKey, hasDefault, err = s.resolveExplicitKMSKeys(signals, includeQuarantine)
 	if err != nil {
 		return nil, nil, err
 	}
-	if hasDefault {
-		if err := s.validateKMSKeyField(defaultKey, "kms_key_name"); err != nil {
-			return nil, nil, err
-		}
+	needForSignals := len(signals) > 0 && !slices.Contains(signalKeys, defaultKey)
+	needForQuarantine := includeQuarantine && !slices.Contains(quarantineKeys, defaultKey)
+	if hasDefault && (needForSignals || needForQuarantine) {
 		autoCreateDataset, err := s.boolean("auto_create", "dataset")
 		if err != nil {
 			return nil, nil, err
 		}
 		if autoCreateDataset {
-			if len(signals) > 0 {
-				signalKeys = append(signalKeys, defaultKey)
+			if needForSignals {
+				signalKeys = append([]string{defaultKey}, signalKeys...)
 			}
-			if includeQuarantine {
-				quarantineKeys = append(quarantineKeys, defaultKey)
+			if needForQuarantine {
+				quarantineKeys = append([]string{defaultKey}, quarantineKeys...)
 			}
+		}
+	}
+	return signalKeys, quarantineKeys, nil
+}
+
+func (s *ExporterSettings) resolveExplicitKMSKeys(signals []Signal, includeQuarantine bool) (signalKeys, quarantineKeys []string, defaultKey string, hasDefault bool, err error) {
+	defaultKey, hasDefault, err = s.optional("kms_key_name")
+	if err != nil {
+		return nil, nil, "", false, err
+	}
+	if hasDefault {
+		if err := s.validateKMSKeyField(defaultKey, "kms_key_name"); err != nil {
+			return nil, nil, "", false, err
 		}
 	}
 	for _, sig := range []Signal{SignalTraces, SignalLogs, SignalMetrics} {
@@ -634,11 +662,11 @@ func (s *ExporterSettings) ScopedKMSKeys(signals []Signal, includeQuarantine boo
 		}
 		val, ok, err := s.optional(string(sig), "kms_key_name")
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, "", false, err
 		}
 		if ok {
 			if err := s.validateKMSKeyField(val, string(sig), "kms_key_name"); err != nil {
-				return nil, nil, err
+				return nil, nil, "", false, err
 			}
 		}
 		key := val
@@ -652,11 +680,11 @@ func (s *ExporterSettings) ScopedKMSKeys(signals []Signal, includeQuarantine boo
 	if includeQuarantine {
 		val, ok, err := s.optional("quarantine", "kms_key_name")
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, "", false, err
 		}
 		if ok {
 			if err := s.validateKMSKeyField(val, "quarantine", "kms_key_name"); err != nil {
-				return nil, nil, err
+				return nil, nil, "", false, err
 			}
 		}
 		key := val
@@ -667,7 +695,7 @@ func (s *ExporterSettings) ScopedKMSKeys(signals []Signal, includeQuarantine boo
 			quarantineKeys = append(quarantineKeys, key)
 		}
 	}
-	return signalKeys, quarantineKeys, nil
+	return signalKeys, quarantineKeys, defaultKey, hasDefault, nil
 }
 
 // AutoCreatePermissions returns the BigQuery IAM permissions required by the
