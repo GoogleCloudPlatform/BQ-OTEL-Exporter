@@ -219,6 +219,19 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 	}
 	stagingWhere := stagingQuery.branches[0].clauses["WHERE"]
 	stagingQualify := stagingQuery.branches[0].clauses["QUALIFY"]
+	stagingDelStmt := stagingRun.find("delete")
+	if stagingDelStmt == nil {
+		t.Fatalf("missing delete statement in %s pre_operations", dfxStaging)
+	}
+	stagingDelAlias, stagingDelIdx := "", 3
+	if stagingDelIdx+1 < len(stagingDelStmt.toks) && stagingDelStmt.toks[stagingDelIdx].up == "AS" {
+		stagingDelAlias = strings.ToLower(stagingDelStmt.toks[stagingDelIdx+1].text)
+		stagingDelIdx += 2
+	}
+	if stagingDelIdx >= len(stagingDelStmt.toks) || stagingDelStmt.toks[stagingDelIdx].up != "WHERE" {
+		t.Fatalf("missing WHERE clause in %s delete statement: %q", dfxStaging, dashJoin(stagingDelStmt.toks))
+	}
+	stagingDeleteWhere := stagingDelStmt.toks[stagingDelIdx+1:]
 
 	orphansAction := pkg.byName["assert_no_orphan_tokens"]
 	orphansRun, err := dfxRender(orphansAction, true)
@@ -294,14 +307,37 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 		t.Fatalf("post_operations assert no_orphan_tokens: %v", err)
 	}
 
-	// stageSpansStep evaluates stg_spans_dedup.sqlx's incremental DELETE +
-	// INSERT SELECT ... WHERE ... QUALIFY ... AST against existing staged rows
-	// and incoming raw v_gen_ai_spans rows.
-	stageSpansStep := func(tb testing.TB, win time.Time, existingStaged, rawSpans []dfxSpanRow) []dfxSpanRow {
+	// stageSpansStepWithDelete evaluates an incremental DELETE predicate +
+	// stg_spans_dedup.sqlx's INSERT SELECT ... WHERE ... QUALIFY ... AST
+	// against existing staged rows and incoming raw v_gen_ai_spans rows.
+	stageSpansStepWithDelete := func(tb testing.TB, delAlias string, delWhere []dashTok, win time.Time, existingStaged, rawSpans []dfxSpanRow) []dfxSpanRow {
 		tb.Helper()
 		kept := make([]dfxSpanRow, 0, len(existingStaged))
 		for _, r := range existingStaged {
-			if r.startTime.Before(win) {
+			if r.notInStaged {
+				continue
+			}
+			delEnv := map[string]any{
+				"window_start":       win,
+				"__staged_rows__":    existingStaged,
+				"__self_is_staged__": true,
+			}
+			if delAlias != "" {
+				delEnv[delAlias+".start_time"] = r.startTime
+				delEnv[delAlias+".trace_id"] = r.traceID
+				delEnv[delAlias+".service_name"] = r.serviceName
+				delEnv[delAlias+".span_id"] = r.spanID
+			} else {
+				delEnv["start_time"] = r.startTime
+				delEnv["trace_id"] = r.traceID
+				delEnv["service_name"] = r.serviceName
+				delEnv["span_id"] = r.spanID
+			}
+			del, err := dfxEvalBoolToks(delWhere, delEnv)
+			if err != nil {
+				tb.Fatalf("evaluating stg_spans_dedup DELETE WHERE: %v", err)
+			}
+			if !del {
 				kept = append(kept, r)
 			}
 		}
@@ -333,6 +369,14 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 			tb.Fatalf("evaluating stg_spans_dedup QUALIFY: %v", err)
 		}
 		return append(kept, deduped...)
+	}
+
+	// stageSpansStep evaluates stg_spans_dedup.sqlx's live incremental DELETE +
+	// INSERT SELECT ... WHERE ... QUALIFY ... AST against existing staged rows
+	// and incoming raw v_gen_ai_spans rows.
+	stageSpansStep := func(tb testing.TB, win time.Time, existingStaged, rawSpans []dfxSpanRow) []dfxSpanRow {
+		tb.Helper()
+		return stageSpansStepWithDelete(tb, stagingDelAlias, stagingDeleteWhere, win, existingStaged, rawSpans)
 	}
 
 	// evalTrajectoryPostOps executes a slice of m_gen_ai_agent_trajectory
@@ -1887,6 +1931,160 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 			fullState, resFull := runDAGStep(t, run2TS, false, nil, true, rows, false)
 			if !resFull.windowStart.Equal(epoch) || !resFull.committed || resFull.materializedCnt != 1 || resFull.violatingSpanCnt != 0 || !fullState[0].inMart {
 				t.Fatalf("full refresh DAG step = (res=%+v, inMart=%v), want window=epoch committed=true mat=1 viol=0 inMart=true", resFull, fullState[0].inMart)
+			}
+		})
+		// Pre-existing >7-day staging-duplicate upgrade-repair timeline:
+		// Before upgrade, both stg_spans_dedup and m_gen_ai_agent_trajectory hold two
+		// copies of the same span (trace_id, service_name, span_id) 7d 12h apart:
+		//   - Copy A at 2026-12-01 00:30:00Z (100 input tokens)
+		//   - Copy B at 2026-12-08 12:30:00Z (100 input tokens, inside [C1, W1))
+		// plus a non-dominated sibling span s2 at 2026-12-08 12:45:00Z (50 tokens)
+		// whose raw history has already expired from v_gen_ai_spans (rawSpans=nil).
+		//   Run 1 (2026-12-08 18:30:00Z -> W1 = 15:00Z, C1 = Dec 07 15:00Z):
+		//     stg_spans_dedup purges dominated Copy B from [W1 - 24h, W1) while
+		//     preserving Copy A and non-dominated s2, and m_gen_ai_agent_trajectory
+		//     purges Copy B from the mart via prior_candidates's FROM ${self()} branch.
+		//   Run 2 (2026-12-09 04:30:00Z -> W2 = 01:00Z, C2 = Dec 08 01:00Z):
+		//     Copy A (Dec 01 00:30Z) has aged past C2 - 7d (Dec 01 01:00Z), leaving
+		//     prior_dominated_spans empty while Copy B's timestamp (Dec 08 12:30Z)
+		//     still sits inside [C2, W2). Because stg_spans_dedup purged Copy B on
+		//     Run 1, touched_traces's missing-span branch does NOT reinsert Copy B,
+		//     preserving global mart uniqueness and exact recorded leaf tokens
+		//     (100 for t_up_solo, 150 for t_up_sib) across all later runs.
+		t.Run("pre_existing_7d12h_staging_duplicate_self_heals_without_resurrection_or_token_doubling", func(t *testing.T) {
+			tCopyA := time.Date(2026, 12, 1, 0, 30, 0, 0, time.UTC)
+			tCopyB := time.Date(2026, 12, 8, 12, 30, 0, 0, time.UTC) // 7d 12h after Copy A
+			tSib := time.Date(2026, 12, 8, 12, 45, 0, 0, time.UTC)
+			r1Now := time.Date(2026, 12, 8, 18, 30, 0, 0, time.UTC) // W1 = Dec 08 15:00Z, C1 = Dec 07 15:00Z
+			r2Now := time.Date(2026, 12, 9, 4, 30, 0, 0, time.UTC)  // W2 = Dec 09 01:00Z, C2 = Dec 08 01:00Z
+			w1 := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+			w2 := time.Date(2026, 12, 9, 1, 0, 0, 0, time.UTC)
+
+			carryMart := func(staged, prevState []dfxSpanRow) []dfxSpanRow {
+				out := slices.Clone(staged)
+				for _, prev := range prevState {
+					if !prev.inMart {
+						continue
+					}
+					matched := false
+					for i := range out {
+						if !out[i].notInStaged &&
+							out[i].traceID == prev.traceID &&
+							out[i].serviceName == prev.serviceName &&
+							out[i].spanID == prev.spanID &&
+							out[i].startTime.Equal(prev.startTime) {
+							out[i].inMart = true
+							out[i].isTokenLeaf = prev.isTokenLeaf
+							out[i].inputTokens = prev.inputTokens
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						martOnly := prev
+						martOnly.notInStaged = true
+						out = append(out, martOnly)
+					}
+				}
+				return out
+			}
+			sumLeafInputTokens := func(rows []dfxSpanRow, traceID string) int64 {
+				var sum int64
+				for _, r := range rows {
+					if r.inMart && r.isTokenLeaf && r.traceID == traceID && r.inputTokens != nil {
+						sum += *r.inputTokens
+					}
+				}
+				return sum
+			}
+			countStagedRows := func(rows []dfxSpanRow, traceID, spanID string) int {
+				cnt := 0
+				for _, r := range rows {
+					if !r.notInStaged && r.traceID == traceID && r.spanID == spanID {
+						cnt++
+					}
+				}
+				return cnt
+			}
+
+			preUpgrade := []dfxSpanRow{
+				{traceID: "t_up_solo", serviceName: "svc", spanID: "s1", startTime: tCopyA, inMart: true, isTokenLeaf: true, inputTokens: dfxInt64(100), rawInput: dfxInt64(100)},
+				{traceID: "t_up_solo", serviceName: "svc", spanID: "s1", startTime: tCopyB, inMart: true, isTokenLeaf: true, inputTokens: dfxInt64(100), rawInput: dfxInt64(100)},
+				{traceID: "t_up_sib", serviceName: "svc", spanID: "s1", startTime: tCopyA, inMart: true, isTokenLeaf: true, inputTokens: dfxInt64(100), rawInput: dfxInt64(100)},
+				{traceID: "t_up_sib", serviceName: "svc", spanID: "s1", startTime: tCopyB, inMart: true, isTokenLeaf: true, inputTokens: dfxInt64(100), rawInput: dfxInt64(100)},
+				{traceID: "t_up_sib", serviceName: "svc", spanID: "s2", startTime: tSib, inMart: true, isTokenLeaf: true, inputTokens: dfxInt64(50), rawInput: dfxInt64(50)},
+			}
+
+			// Run 1 (W1): rawSpans is nil (simulating 26h raw span expiration so s2 in
+			// [W1 - 24h, W1) cannot be re-read from v_gen_ai_spans). stg_spans_dedup
+			// must purge dominated Copy B while preserving Copy A and non-dominated s2,
+			// and m_gen_ai_agent_trajectory must purge Copy B from the mart.
+			staged1 := carryMart(stageSpansStep(t, w1, preUpgrade, nil), preUpgrade)
+			if got := countStagedRows(staged1, "t_up_solo", "s1"); got != 1 {
+				t.Fatalf("Run 1 staged count for t_up_solo/s1 = %d, want 1 (Copy B purged from stg_spans_dedup)", got)
+			}
+			if got := countStagedRows(staged1, "t_up_sib", "s2"); got != 1 {
+				t.Fatalf("Run 1 staged count for non-dominated context sibling t_up_sib/s2 = %d, want 1", got)
+			}
+			state1, res1 := runDAGStep(t, r1Now, true, nil, true, staged1, false)
+			if !res1.windowStart.Equal(w1) || !res1.committed || res1.violatingSpanCnt != 0 || res1.touchedTraceCnt != 2 {
+				t.Fatalf("Run 1 (W1) = %+v, want window=%v committed=true viol=0 touched=2", res1, w1)
+			}
+			if gotSolo, gotSib := sumLeafInputTokens(state1, "t_up_solo"), sumLeafInputTokens(state1, "t_up_sib"); gotSolo != 100 || gotSib != 150 {
+				t.Fatalf("Run 1 leaf tokens = (solo=%d, sib=%d), want (100, 150)", gotSolo, gotSib)
+			}
+
+			// Run 2 (W2, +10h): Copy A is now >7d before C2 (prior_dominated_spans is
+			// empty), while tCopyB is still >= C2. Neither trace may resurrect Copy B
+			// or double tokens.
+			staged2 := carryMart(stageSpansStep(t, w2, state1, nil), state1)
+			state2, res2 := runDAGStep(t, r2Now, true, &res1.windowStart, res1.committed, staged2, false)
+			if !res2.windowStart.Equal(w2) || !res2.committed || res2.violatingSpanCnt != 0 || res2.touchedTraceCnt != 0 {
+				t.Fatalf("Run 2 (W2) = %+v, want window=%v committed=true viol=0 touched=0 (zero resurrection)", res2, w2)
+			}
+			if gotSolo, gotSib := sumLeafInputTokens(state2, "t_up_solo"), sumLeafInputTokens(state2, "t_up_sib"); gotSolo != 100 || gotSib != 150 {
+				t.Fatalf("Run 2 leaf tokens = (solo=%d, sib=%d), want (100, 150) without token doubling", gotSolo, gotSib)
+			}
+
+			// Edge cases on stg_spans_dedup's DELETE:
+			// 1. NULL/empty service_name duplicates 7d 12h apart are purged via IS NOT DISTINCT FROM.
+			// 2. Identical start_time duplicates in [W1 - 24h, W1) are NOT wiped by strict '<'.
+			edgeRows := []dfxSpanRow{
+				{traceID: "t_nullsvc", serviceName: "", spanID: "s1", startTime: tCopyA, inMart: true, isTokenLeaf: true, inputTokens: dfxInt64(40), rawInput: dfxInt64(40)},
+				{traceID: "t_nullsvc", serviceName: "", spanID: "s1", startTime: tCopyB, inMart: true, isTokenLeaf: true, inputTokens: dfxInt64(40), rawInput: dfxInt64(40)},
+				{traceID: "t_same_ts", serviceName: "svc", spanID: "s1", startTime: tCopyB, endTime: tCopyB.Add(2 * time.Second), spanName: "a", durationNano: 2000, rawInput: dfxInt64(70)},
+				{traceID: "t_same_ts", serviceName: "svc", spanID: "s1", startTime: tCopyB, endTime: tCopyB.Add(time.Second), spanName: "b", durationNano: 1000, rawInput: dfxInt64(70)},
+			}
+			edgeStaged := stageSpansStep(t, w1, edgeRows, nil)
+			if got := countStagedRows(edgeStaged, "t_nullsvc", "s1"); got != 1 {
+				t.Fatalf("NULL service_name staged count = %d, want 1", got)
+			}
+			if got := countStagedRows(edgeStaged, "t_same_ts", "s1"); got != 2 {
+				t.Fatalf("identical-timestamp staged count = %d, want 2 (strict '<' must never delete all copies)", got)
+			}
+
+			// Regression mutant check: reverting stg_spans_dedup's DELETE to
+			// "START_TIME >= WINDOW_START" leaves Copy B staged on Run 1 and silently
+			// resurrects Copy B via touched_traces's missing-span branch on Run 2,
+			// doubling recorded tokens (100 -> 200, 150 -> 250) with 0 assertion violations.
+			legacyDelToks, err := dashTokenize("start_time >= window_start")
+			if err != nil {
+				t.Fatalf("tokenize legacy delete predicate: %v", err)
+			}
+			mutStaged1 := carryMart(stageSpansStepWithDelete(t, "", legacyDelToks, w1, preUpgrade, nil), preUpgrade)
+			mutState1, mutRes1 := runDAGStep(t, r1Now, true, nil, true, mutStaged1, false)
+			if !mutRes1.committed || sumLeafInputTokens(mutState1, "t_up_solo") != 100 {
+				t.Fatalf("legacy mutant Run 1 = (committed=%v, soloTokens=%d), want (true, 100)", mutRes1.committed, sumLeafInputTokens(mutState1, "t_up_solo"))
+			}
+			mutStaged2 := carryMart(stageSpansStepWithDelete(t, "", legacyDelToks, w2, mutState1, nil), mutState1)
+			// Pass checkGlobalUniqueness=false to observe BigQuery's silent commit + token doubling.
+			mutState2, mutRes2 := runDAGStepWith(t, r2Now, true, &mutRes1.windowStart, mutRes1.committed, mutStaged2, false, spansQualify, false, nil)
+			if !mutRes2.committed || mutRes2.violatingSpanCnt != 0 ||
+				sumLeafInputTokens(mutState2, "t_up_solo") != 200 ||
+				sumLeafInputTokens(mutState2, "t_up_sib") != 250 {
+				t.Fatalf("legacy mutant Run 2 = (committed=%v, viol=%d, solo=%d, sib=%d), expected silent resurrection doubling tokens to (200, 250)",
+					mutRes2.committed, mutRes2.violatingSpanCnt,
+					sumLeafInputTokens(mutState2, "t_up_solo"), sumLeafInputTokens(mutState2, "t_up_sib"))
 			}
 		})
 
