@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"go.opentelemetry.io/collector/confmap"
+	"go.yaml.in/yaml/v3"
 
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 )
@@ -1523,4 +1524,1212 @@ func TestExporterSettingsLimitsOnOversize(t *testing.T) {
 			t.Errorf("error %q leaked config value", err.Error())
 		}
 	})
+}
+
+func TestExporterSettingsConfmapDoubleColonExpansion(t *testing.T) {
+	t.Run("all delimited exporter settings expand cleanly", func(t *testing.T) {
+		const yamlCfg = `
+exporters:
+  bigquery:
+    project: p-delim
+    dataset: ds_delim
+    traces::table: custom_spans
+    logs::table: custom_logs
+    metrics::table: custom_metrics
+    quarantine::enabled: true
+    quarantine::table: custom_dlq
+    limits::on_oversize: truncate
+    offload::enabled: true
+    offload::bucket: delim-offload-bucket
+    auto_create::tables: true
+    auto_create::search_indexes: true
+    traces::kms_key_name: projects/p-delim/locations/us/keyRings/r/cryptoKeys/k1
+    credentials::file: /etc/otelcol/creds.json
+    credentials::quota_project: qp-delim
+    credentials::universe_domain: example.universe
+    endpoint::url: https://bigquerystorage.delim.example:443/
+    endpoint::admin_url: https://bigquery.delim.example/bigquery/v2/
+    routing::from_resource_attribute: tenant.id
+    routing::allowed_destinations:
+      - alias: acme
+        project: acme-proj
+        dataset: acme_ds
+        traces_table: acme_spans
+`
+		s := exporterSettings(t, nil, yamlCfg)
+		if got, ok, err := s.TracesTable(); err != nil || !ok || got != "custom_spans" {
+			t.Errorf("TracesTable() = (%q, %v, %v), want (custom_spans, true, nil)", got, ok, err)
+		}
+		if got, ok, err := s.LogsTable(); err != nil || !ok || got != "custom_logs" {
+			t.Errorf("LogsTable() = (%q, %v, %v), want (custom_logs, true, nil)", got, ok, err)
+		}
+		if got, ok, err := s.MetricsTable(); err != nil || !ok || got != "custom_metrics" {
+			t.Errorf("MetricsTable() = (%q, %v, %v), want (custom_metrics, true, nil)", got, ok, err)
+		}
+		if enabled, err := s.QuarantineEnabled(); err != nil || !enabled {
+			t.Errorf("QuarantineEnabled() = (%v, %v), want (true, nil)", enabled, err)
+		}
+		if got, ok, err := s.QuarantineTable(); err != nil || !ok || got != "custom_dlq" {
+			t.Errorf("QuarantineTable() = (%q, %v, %v), want (custom_dlq, true, nil)", got, ok, err)
+		}
+		if got, ok, err := s.LimitsOnOversize(); err != nil || !ok || got != "truncate" {
+			t.Errorf("LimitsOnOversize() = (%q, %v, %v), want (truncate, true, nil)", got, ok, err)
+		}
+		if enabled, err := s.OffloadEnabled(); err != nil || !enabled {
+			t.Errorf("OffloadEnabled() = (%v, %v), want (true, nil)", enabled, err)
+		}
+		if got, ok, err := s.OffloadBucket(); err != nil || !ok || got != "delim-offload-bucket" {
+			t.Errorf("OffloadBucket() = (%q, %v, %v), want (delim-offload-bucket, true, nil)", got, ok, err)
+		}
+		if perms, err := s.AutoCreatePermissions(); err != nil || !slices.Contains(perms, permTablesCreateIndex) {
+			t.Errorf("AutoCreatePermissions() = (%v, %v), want %s", perms, err, permTablesCreateIndex)
+		}
+		if keys, err := s.KMSKeys(allSignals, true); err != nil || len(keys) != 1 || keys[0] != "projects/p-delim/locations/us/keyRings/r/cryptoKeys/k1" {
+			t.Errorf("KMSKeys() = (%v, %v)", keys, err)
+		}
+		if file, sa, err := s.CredentialSource(); err != nil || file != "/etc/otelcol/creds.json" || sa != "" {
+			t.Errorf("CredentialSource() = (%q, %q, %v)", file, sa, err)
+		}
+		if qp, ok, err := s.QuotaProject(); err != nil || !ok || qp != "qp-delim" {
+			t.Errorf("QuotaProject() = (%q, %v, %v)", qp, ok, err)
+		}
+		if ud, ok, err := s.UniverseDomain(); err != nil || !ok || ud != "example.universe" {
+			t.Errorf("UniverseDomain() = (%q, %v, %v)", ud, ok, err)
+		}
+		if rest, err := s.RESTEndpoint(); err != nil || rest != "https://bigquery.delim.example/bigquery/v2/" {
+			t.Errorf("RESTEndpoint() = (%q, %v)", rest, err)
+		}
+		if write, err := s.WriteEndpoint(); err != nil || write != "https://bigquerystorage.delim.example:443" {
+			t.Errorf("WriteEndpoint() = (%q, %v)", write, err)
+		}
+		rt, err := s.Routing()
+		if err != nil {
+			t.Fatalf("Routing() error = %v", err)
+		}
+		if rt.FromResourceAttribute != "tenant.id" || len(rt.AllowedDestinations) != 1 || rt.AllowedDestinations[0].TracesTable != "acme_spans" {
+			t.Errorf("Routing() = %+v", rt)
+		}
+		// Verify parity with OTel confmap unmarshaling into bigqueryexporter.Config.
+		cfg, ok := bigqueryexporter.NewFactory().CreateDefaultConfig().(*bigqueryexporter.Config)
+		if !ok {
+			t.Fatal("default config is not *bigqueryexporter.Config")
+		}
+		if err := confmap.NewFromStringMap(s.block).Unmarshal(cfg); err != nil {
+			t.Fatalf("confmap unmarshal failed: %v", err)
+		}
+		if cfg.Traces.Table != "custom_spans" || cfg.Limits.OnOversize != "truncate" || cfg.Routing.FromResourceAttribute != "tenant.id" {
+			t.Errorf("confmap parity mismatch: %+v", cfg)
+		}
+	})
+
+	t.Run("top-level and exporter-level delimited keys merge disjoint settings", func(t *testing.T) {
+		const yamlCfg = `
+exporters::bigquery/prod::dataset: prod_ds
+exporters::bigquery/prod::limits::on_oversize: truncate
+exporters:
+  bigquery/prod:
+    project: prod-proj
+  bigquery/prod::traces::table: prod_spans
+`
+		s, err := parseExporterSettings([]byte(yamlCfg), "bigquery/prod", testEnv{}.lookup)
+		if err != nil {
+			t.Fatalf("parseExporterSettings: %v", err)
+		}
+		if p, _, err := s.Project(); err != nil || p != "prod-proj" {
+			t.Errorf("Project() = (%q, %v), want prod-proj", p, err)
+		}
+		if d, _, err := s.Dataset(); err != nil || d != "prod_ds" {
+			t.Errorf("Dataset() = (%q, %v), want prod_ds", d, err)
+		}
+		if tbl, _, err := s.TracesTable(); err != nil || tbl != "prod_spans" {
+			t.Errorf("TracesTable() = (%q, %v), want prod_spans", tbl, err)
+		}
+		if lim, _, err := s.LimitsOnOversize(); err != nil || lim != "truncate" {
+			t.Errorf("LimitsOnOversize() = (%q, %v), want truncate", lim, err)
+		}
+	})
+
+	t.Run("slice_of_maps_element_double_colon_expansion", func(t *testing.T) {
+		const validYAML = `
+exporters:
+  bigquery:
+    project: p-slice
+    dataset: ds_slice
+    custom_items:
+      - nested::leaf: ok
+        deep::a::b: 42
+`
+		s, err := parseExporterSettings([]byte(validYAML), "bigquery", testEnv{}.lookup)
+		if err != nil {
+			t.Fatalf("parseExporterSettings(validYAML): %v", err)
+		}
+		items, ok := s.block["custom_items"].([]any)
+		if !ok || len(items) != 1 {
+			t.Fatalf("custom_items = %#v, want 1-element slice", s.block["custom_items"])
+		}
+		elem, ok := items[0].(map[string]any)
+		if !ok {
+			t.Fatalf("custom_items[0] = %#v, want map[string]any", items[0])
+		}
+		nested, ok := elem["nested"].(map[string]any)
+		if !ok || nested["leaf"] != "ok" {
+			t.Fatalf("custom_items[0][nested] = %#v, want map{leaf: ok}", elem["nested"])
+		}
+		deep, ok := elem["deep"].(map[string]any)
+		if !ok {
+			t.Fatalf("custom_items[0][deep] = %#v, want map[string]any", elem["deep"])
+		}
+		deepA, ok := deep["a"].(map[string]any)
+		if !ok || deepA["b"] != 42 {
+			t.Fatalf("custom_items[0][deep][a] = %#v, want map{b: 42}", deep["a"])
+		}
+
+		const conflictYAML = `
+exporters:
+  bigquery:
+    project: p-slice
+    dataset: ds_slice
+    custom_items:
+      - nested: scalar
+        nested::leaf: conflict
+`
+		if _, err := parseExporterSettings([]byte(conflictYAML), "bigquery", testEnv{}.lookup); err == nil ||
+			!strings.Contains(err.Error(), "custom_items[0]::nested") {
+			t.Fatalf("parseExporterSettings(conflictYAML) err = %v, want conflict naming custom_items[0]::nested", err)
+		}
+	})
+
+	t.Run("symmetric disjoint parent mappings and :: leaves succeed and match confmap", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			exporterID string
+			yamlCfg    string
+			wantProj   string
+			wantDS     string
+			wantLogs   string
+			wantExp    int
+		}{
+			{
+				name:       "root_in_exporters_leaf_in_top_delimited",
+				exporterID: "bigquery/prod",
+				yamlCfg: `
+exporters::bigquery/prod::dataset: prod_ds
+exporters:
+  bigquery/prod:
+    project: prod-proj
+`,
+				wantProj: "prod-proj",
+				wantDS:   "prod_ds",
+			},
+			{
+				name:       "root_in_top_delimited_leaf_in_exporters",
+				exporterID: "bigquery/prod",
+				yamlCfg: `
+exporters::bigquery/prod:
+  project: prod-proj
+exporters:
+  bigquery/prod::dataset: prod_ds
+`,
+				wantProj: "prod-proj",
+				wantDS:   "prod_ds",
+			},
+			{
+				name:       "nested_map_in_exporters_leaf_in_top_delimited",
+				exporterID: "bigquery",
+				yamlCfg: `
+exporters:
+  bigquery::logs:
+    partition_expiration_days: 30
+exporters::bigquery::logs::table: custom_logs
+`,
+				wantLogs: "custom_logs",
+				wantExp:  30,
+			},
+			{
+				name:       "nested_map_in_top_delimited_leaf_in_exporters",
+				exporterID: "bigquery",
+				yamlCfg: `
+exporters:
+  bigquery::logs::table: custom_logs
+exporters::bigquery::logs:
+  partition_expiration_days: 30
+`,
+				wantLogs: "custom_logs",
+				wantExp:  30,
+			},
+			{
+				name:       "nested_explicit_logs_map_inside_top_delimited_root_after_exporters_leaf",
+				exporterID: "bigquery",
+				yamlCfg: `
+exporters:
+  bigquery::logs::table: custom_logs
+exporters::bigquery:
+  project: sym-proj
+  logs:
+    partition_expiration_days: 30
+`,
+				wantProj: "sym-proj",
+				wantLogs: "custom_logs",
+				wantExp:  30,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				s, err := parseExporterSettings([]byte(tc.yamlCfg), tc.exporterID, testEnv{}.lookup)
+				if err != nil {
+					t.Fatalf("parseExporterSettings: %v", err)
+				}
+				var rawRoot map[string]any
+				if err := yaml.Unmarshal([]byte(tc.yamlCfg), &rawRoot); err != nil {
+					t.Fatalf("yaml.Unmarshal: %v", err)
+				}
+				var otelRoot struct {
+					Exporters map[string]*bigqueryexporter.Config `mapstructure:"exporters"`
+				}
+				if err := confmap.NewFromStringMap(rawRoot).Unmarshal(&otelRoot); err != nil {
+					t.Fatalf("otel confmap Unmarshal: %v", err)
+				}
+				otelCfg := otelRoot.Exporters[tc.exporterID]
+				if otelCfg == nil {
+					t.Fatalf("otel confmap missing exporter %q in %+v", tc.exporterID, otelRoot.Exporters)
+				}
+				parsedCfg := &bigqueryexporter.Config{}
+				if err := confmap.NewFromStringMap(s.block).Unmarshal(parsedCfg); err != nil {
+					t.Fatalf("parsed block confmap Unmarshal: %v", err)
+				}
+				if tc.wantProj != "" {
+					if p, _, err := s.Project(); err != nil || p != tc.wantProj || otelCfg.Project != tc.wantProj {
+						t.Errorf("project = (%q, %v), otel=%q, want %q", p, err, otelCfg.Project, tc.wantProj)
+					}
+				}
+				if tc.wantDS != "" {
+					if d, _, err := s.Dataset(); err != nil || d != tc.wantDS || otelCfg.Dataset != tc.wantDS {
+						t.Errorf("dataset = (%q, %v), otel=%q, want %q", d, err, otelCfg.Dataset, tc.wantDS)
+					}
+				}
+				if tc.wantLogs != "" {
+					if tbl, _, err := s.LogsTable(); err != nil || tbl != tc.wantLogs || otelCfg.Logs.Table != tc.wantLogs {
+						t.Errorf("logs.table = (%q, %v), otel=%q, want %q", tbl, err, otelCfg.Logs.Table, tc.wantLogs)
+					}
+				}
+				if tc.wantExp != 0 {
+					if parsedCfg.Logs.PartitionExpirationDays != tc.wantExp || otelCfg.Logs.PartitionExpirationDays != tc.wantExp {
+						t.Errorf("logs.partition_expiration_days parsed=%d otel=%d, want %d",
+							parsedCfg.Logs.PartitionExpirationDays, otelCfg.Logs.PartitionExpirationDays, tc.wantExp)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("sibling :: leaf keys under same parent succeed and match confmap", func(t *testing.T) {
+		const yamlCfg = `
+exporters::bigquery::project: sibling-proj
+exporters::bigquery::dataset: sibling_ds
+exporters::bigquery::logs::table: custom_logs
+exporters::bigquery::logs::partition_expiration_days: 30
+`
+		s, err := parseExporterSettings([]byte(yamlCfg), "", testEnv{}.lookup)
+		if err != nil {
+			t.Fatalf("parseExporterSettings: %v", err)
+		}
+		if tbl, _, err := s.LogsTable(); err != nil || tbl != "custom_logs" {
+			t.Errorf("LogsTable() = (%q, %v), want custom_logs", tbl, err)
+		}
+		cfg := &bigqueryexporter.Config{}
+		if err := confmap.NewFromStringMap(s.block).Unmarshal(cfg); err != nil {
+			t.Fatalf("confmap unmarshal failed: %v", err)
+		}
+		if cfg.Logs.Table != "custom_logs" || cfg.Logs.PartitionExpirationDays != 30 {
+			t.Errorf("confmap parity mismatch: logs=%+v", cfg.Logs)
+		}
+	})
+
+	t.Run("unsupported delimited credentials and endpoint keys fail closed without leaking secrets", func(t *testing.T) {
+		const secret = "INLINE_SECRET_MATERIAL_9991"
+		cases := []struct {
+			name    string
+			yaml    string
+			check   func(*ExporterSettings) error
+			wantErr string
+		}{
+			{
+				name:    "credentials::json",
+				yaml:    exporterBlock("credentials::json: '" + secret + "'"),
+				check:   func(s *ExporterSettings) error { _, _, err := s.CredentialSource(); return err },
+				wantErr: "exporters::bigquery::credentials::json holds inline credentials",
+			},
+			{
+				name:    "credentials::json env ref not expanded",
+				yaml:    exporterBlock(`credentials::json: "${env:UNSET_CREDS_SECRET}"`),
+				check:   func(s *ExporterSettings) error { _, _, err := s.CredentialSource(); return err },
+				wantErr: "exporters::bigquery::credentials::json holds inline credentials",
+			},
+			{
+				name:    "credentials::impersonate_delegates",
+				yaml:    exporterBlock("credentials::impersonate_delegates: [" + secret + "]"),
+				check:   func(s *ExporterSettings) error { _, _, err := s.CredentialSource(); return err },
+				wantErr: "exporters::bigquery::credentials::impersonate_delegates sets a delegation chain",
+			},
+			{
+				name:    "credentials::sts_audience",
+				yaml:    exporterBlock("credentials::sts_audience: " + secret),
+				check:   func(s *ExporterSettings) error { _, _, err := s.CredentialSource(); return err },
+				wantErr: "exporters::bigquery::credentials::sts_audience sets an STS audience",
+			},
+			{
+				name:    "endpoint::without_authentication",
+				yaml:    exporterBlock("endpoint::without_authentication: true"),
+				check:   func(s *ExporterSettings) error { return s.CheckEndpointAuthenticates() },
+				wantErr: "exporters::bigquery::endpoint::without_authentication is set",
+			},
+			{
+				name:    "top-level exporters::bigquery::credentials::json",
+				yaml:    "exporters::bigquery::credentials::json: '" + secret + "'\n",
+				check:   func(s *ExporterSettings) error { _, _, err := s.CredentialSource(); return err },
+				wantErr: "exporters::bigquery::credentials::json holds inline credentials",
+			},
+			{
+				name:    "exporter-level bigquery::endpoint::without_authentication",
+				yaml:    "exporters:\n  bigquery::endpoint::without_authentication: true\n",
+				check:   func(s *ExporterSettings) error { return s.CheckEndpointAuthenticates() },
+				wantErr: "exporters::bigquery::endpoint::without_authentication is set",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				s := exporterSettings(t, testEnv{"UNSET_CREDS_SECRET": secret}, tc.yaml)
+				err := tc.check(s)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error = %v, want substring %q", err, tc.wantErr)
+				}
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("error %q leaked secret material", err.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("yaml aliases are cloned rather than mutated", func(t *testing.T) {
+		const yamlCfg = `
+x-base: &base
+  project: shared-proj
+  traces::table: shared_spans
+exporters:
+  bigquery/a:
+    <<: *base
+    dataset: ds_a
+  bigquery/b:
+    <<: *base
+    dataset: ds_b
+`
+		sa, err := parseExporterSettings([]byte(yamlCfg), "bigquery/a", testEnv{}.lookup)
+		if err != nil {
+			t.Fatalf("bigquery/a: %v", err)
+		}
+		sb, err := parseExporterSettings([]byte(yamlCfg), "bigquery/b", testEnv{}.lookup)
+		if err != nil {
+			t.Fatalf("bigquery/b: %v", err)
+		}
+		if da, _, _ := sa.Dataset(); da != "ds_a" {
+			t.Errorf("bigquery/a dataset = %q, want ds_a", da)
+		}
+		if db, _, _ := sb.Dataset(); db != "ds_b" {
+			t.Errorf("bigquery/b dataset = %q, want ds_b", db)
+		}
+		if ta, _, _ := sa.TracesTable(); ta != "shared_spans" {
+			t.Errorf("bigquery/a traces.table = %q, want shared_spans", ta)
+		}
+		if tb, _, _ := sb.TracesTable(); tb != "shared_spans" {
+			t.Errorf("bigquery/b traces.table = %q, want shared_spans", tb)
+		}
+	})
+}
+
+func TestExporterSettingsConfmapDoubleColonFailClosed(t *testing.T) {
+	const secret = "COLLISION_SECRET_VALUE_8842"
+	cases := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "colliding credentials::json and nested credentials.json",
+			yaml: exporterBlock(
+				"credentials:",
+				"  json: '"+secret+"'",
+				"credentials::json: '"+secret+"-2'",
+			),
+			wantErr: "exporters::bigquery::credentials::json is defined more than once",
+		},
+		{
+			name:    "colliding top-level and exporters map leaf",
+			yaml:    "exporters::bigquery::project: " + secret + "\nexporters:\n  bigquery:\n    project: " + secret + "\n",
+			wantErr: "exporters::bigquery::project is defined more than once",
+		},
+		{
+			name:    "overlapping top-level :: map and nested exporter logs map",
+			yaml:    "exporters::bigquery::logs:\n  partition_expiration_days: 30\n  secret_note: " + secret + "\nexporters:\n  bigquery:\n    logs:\n      table: custom_logs\n",
+			wantErr: "exporters::bigquery::logs is defined more than once",
+		},
+		{
+			name:    "overlapping exporter-level :: logs map and top-level exporters::bigquery nested logs map",
+			yaml:    "exporters:\n  bigquery::logs:\n    partition_expiration_days: 30\nexporters::bigquery:\n  logs:\n    table: " + secret + "\n",
+			wantErr: "exporters::bigquery::logs is defined more than once",
+		},
+		{
+			name:    "duplicate leaf when explicit :: map arrives after :: leaf",
+			yaml:    "exporters:\n  bigquery::logs::table: " + secret + "\nexporters::bigquery::logs:\n  table: " + secret + "-2\n",
+			wantErr: "exporters::bigquery::logs::table is defined more than once",
+		},
+		{
+			name:    "duplicate leaf when explicit root map arrives after :: leaf",
+			yaml:    "exporters:\n  bigquery::dataset: " + secret + "\nexporters::bigquery:\n  dataset: " + secret + "-2\n",
+			wantErr: "exporters::bigquery::dataset is defined more than once",
+		},
+		{
+			name:    "null top-level exporter after exporter-level :: leaf",
+			yaml:    "exporters:\n  bigquery::project: " + secret + "\nexporters::bigquery: null\n",
+			wantErr: "exporters::bigquery is defined as both a mapping and a non-mapping value",
+		},
+		{
+			name:    "null exporter-level exporter before top-level :: leaf",
+			yaml:    "exporters:\n  bigquery: null\nexporters::bigquery::project: " + secret + "\n",
+			wantErr: "exporters::bigquery is defined as both a mapping and a non-mapping value",
+		},
+		{
+			name:    "overlapping top-level exporters::bigquery map and exporters.bigquery map",
+			yaml:    "exporters::bigquery:\n  dataset: " + secret + "\nexporters:\n  bigquery:\n    project: p\n",
+			wantErr: "exporters::bigquery is defined more than once",
+		},
+		{
+			name: "overlapping nested :: map inside exporter block",
+			yaml: exporterBlock(
+				"logs:",
+				"  nested:",
+				"    table: custom_logs",
+				"logs::nested:",
+				"  secret_note: "+secret,
+			),
+			wantErr: "exporters::bigquery::logs::nested is defined more than once",
+		},
+		{
+			name:    "overlapping exporter-level :: map and top-level :: map",
+			yaml:    "exporters:\n  bigquery::logs:\n    table: custom_logs\nexporters::bigquery::logs:\n  secret_note: " + secret + "\n",
+			wantErr: "exporters::bigquery::logs is defined more than once",
+		},
+		{
+			name: "null vs mapping collision on credentials",
+			yaml: exporterBlock(
+				"credentials: null",
+				"credentials::json: '"+secret+"'",
+			),
+			wantErr: "exporters::bigquery::credentials is defined as both a mapping and a non-mapping value",
+		},
+		{
+			name: "scalar vs mapping collision on credentials",
+			yaml: exporterBlock(
+				"credentials: '"+secret+"'",
+				"credentials::file: /tmp/a.json",
+			),
+			wantErr: "exporters::bigquery::credentials is defined as both a mapping and a non-mapping value",
+		},
+		{
+			name:    "null vs mapping collision on top-level exporters",
+			yaml:    "exporters: null\nexporters::bigquery::project: p\n",
+			wantErr: "exporters is defined as both a mapping and a non-mapping value",
+		},
+		{
+			name:    "leading empty segment",
+			yaml:    exporterBlock("::project: " + secret),
+			wantErr: "empty :: key segment",
+		},
+		{
+			name:    "trailing empty segment",
+			yaml:    exporterBlock("project::: " + secret),
+			wantErr: "empty :: key segment",
+		},
+		{
+			name:    "middle empty segment",
+			yaml:    exporterBlock("credentials::::json: " + secret),
+			wantErr: "empty :: key segment",
+		},
+		{
+			name:    "top-level exporters trailing empty segment",
+			yaml:    "exporters::: {}\n",
+			wantErr: "empty :: key segment",
+		},
+		{
+			name:    "exporter-level empty segment",
+			yaml:    "exporters:\n  \"bigquery::\": {}\n",
+			wantErr: "empty :: key segment",
+		},
+		{
+			name:    "flat :: key exceeding maxConfmapDepth",
+			yaml:    exporterBlock(strings.Repeat("a::", 65) + "leaf: " + secret),
+			wantErr: "exceeds maximum nesting depth",
+		},
+		{
+			name: "nested maps exceeding maxConfmapDepth",
+			yaml: func() string {
+				var b strings.Builder
+				b.WriteString("exporters:\n  bigquery:\n")
+				for i := range 66 {
+					b.WriteString(strings.Repeat("  ", i+2))
+					b.WriteString("k:\n")
+				}
+				b.WriteString(strings.Repeat("  ", 68))
+				b.WriteString("v: " + secret + "\n")
+				return b.String()
+			}(),
+			wantErr: "exceeds maximum nesting depth",
+		},
+		{
+			name: "nested slices exceeding maxConfmapDepth",
+			yaml: exporterBlock(
+				"deep_seq: " + strings.Repeat("[", 66) + "1" + strings.Repeat("]", 66),
+			),
+			wantErr: "exceeds maximum nesting depth",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseExporterSettings([]byte(tc.yaml), "", testEnv{}.lookup)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("parseExporterSettings error = %v, want substring %q", err, tc.wantErr)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("error %q leaked secret material", err.Error())
+			}
+		})
+	}
+}
+
+func TestExporterSettingsRouting(t *testing.T) {
+	t.Run("absent routing returns zero value", func(t *testing.T) {
+		s := exporterSettings(t, nil, exporterBlock("project: p", "dataset: d"))
+		rt, err := s.Routing()
+		if err != nil {
+			t.Fatalf("Routing() error = %v", err)
+		}
+		if rt.FromResourceAttribute != "" || len(rt.AllowedDestinations) != 0 {
+			t.Errorf("Routing() = %+v, want zero", rt)
+		}
+	})
+
+	t.Run("valid nested routing with env expansion", func(t *testing.T) {
+		const yamlCfg = `
+exporters:
+  bigquery:
+    project: host-proj
+    dataset: host_ds
+    auto_create:
+      tables: true
+    routing:
+      from_resource_attribute: "${env:ROUTE_ATTR}"
+      max_destinations: 32
+      idle_ttl: 10m
+      allowed_destinations:
+        - alias: acme
+          project: "${env:ACME_PROJ}"
+          dataset: acme_ds
+          traces_table: acme_spans
+        - project: beta-proj
+          dataset: beta_ds
+`
+		env := testEnv{"ROUTE_ATTR": "tenant.id", "ACME_PROJ": "acme-proj"}
+		s := exporterSettings(t, env, yamlCfg)
+		rt, err := s.Routing()
+		if err != nil {
+			t.Fatalf("Routing() error = %v", err)
+		}
+		if rt.FromResourceAttribute != "tenant.id" || len(rt.AllowedDestinations) != 2 || !rt.AutoCreateTables {
+			t.Fatalf("Routing() = %+v", rt)
+		}
+		if rt.AllowedDestinations[0] != (RoutingDestination{
+			Alias: "acme", Project: "acme-proj", Dataset: "acme_ds", TracesTable: "acme_spans",
+		}) {
+			t.Errorf("dest[0] = %+v", rt.AllowedDestinations[0])
+		}
+		if rt.AllowedDestinations[1] != (RoutingDestination{
+			Project: "beta-proj", Dataset: "beta_ds",
+		}) {
+			t.Errorf("dest[1] = %+v", rt.AllowedDestinations[1])
+		}
+	})
+
+	t.Run("invalid routing configurations fail closed", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			yaml    string
+			wantErr string
+		}{
+			{
+				name:    "routing not a mapping",
+				yaml:    exporterBlock("routing: bad"),
+				wantErr: "exporters::bigquery::routing is not a mapping",
+			},
+			{
+				name:    "from_resource_attribute blank spaces",
+				yaml:    exporterBlock("routing:", `  from_resource_attribute: "   "`),
+				wantErr: "from_resource_attribute must not be blank",
+			},
+			{
+				name:    "from_resource_attribute without allowed_destinations",
+				yaml:    exporterBlock("routing:", "  from_resource_attribute: tenant.id"),
+				wantErr: "allowed_destinations must not be empty",
+			},
+			{
+				name: "allowed_destinations without from_resource_attribute",
+				yaml: exporterBlock(
+					"routing:",
+					"  allowed_destinations:",
+					"    - project: proj-a",
+					"      dataset: d",
+				),
+				wantErr: "allowed_destinations requires",
+			},
+			{
+				name: "wildcard in project",
+				yaml: exporterBlock(
+					"routing:",
+					"  from_resource_attribute: tenant.id",
+					"  allowed_destinations:",
+					"    - project: 'tenant-*'",
+					"      dataset: d",
+				),
+				wantErr: "must not contain wildcards",
+			},
+			{
+				name: "numeric project number rejected",
+				yaml: exporterBlock(
+					"routing:",
+					"  from_resource_attribute: tenant.id",
+					"  allowed_destinations:",
+					`    - project: "123456789012"`,
+					"      dataset: d",
+				),
+				wantErr: "is not a valid BigQuery project ID",
+			},
+			{
+				name: "project starting with digit rejected",
+				yaml: exporterBlock(
+					"routing:",
+					"  from_resource_attribute: tenant.id",
+					"  allowed_destinations:",
+					"    - project: 9tenant-proj",
+					"      dataset: d",
+				),
+				wantErr: "is not a valid BigQuery project ID",
+			},
+			{
+				name: "project shorter than 6 chars rejected",
+				yaml: exporterBlock(
+					"routing:",
+					"  from_resource_attribute: tenant.id",
+					"  allowed_destinations:",
+					"    - project: short",
+					"      dataset: d",
+				),
+				wantErr: "is not a valid BigQuery project ID",
+			},
+			{
+				name: "wildcard in dataset",
+				yaml: exporterBlock(
+					"routing:",
+					"  from_resource_attribute: tenant.id",
+					"  allowed_destinations:",
+					"    - project: proj-a",
+					"      dataset: 'ds_*'",
+				),
+				wantErr: "must not contain wildcards",
+			},
+			{
+				name: "wildcard in alias",
+				yaml: exporterBlock(
+					"routing:",
+					"  from_resource_attribute: tenant.id",
+					"  allowed_destinations:",
+					"    - alias: 'team-*'",
+					"      project: proj-a",
+					"      dataset: d",
+				),
+				wantErr: "must not contain wildcards",
+			},
+			{
+				name: "duplicate match key",
+				yaml: exporterBlock(
+					"routing:",
+					"  from_resource_attribute: tenant.id",
+					"  allowed_destinations:",
+					"    - alias: acme",
+					"      project: proj-1",
+					"      dataset: d1",
+					"    - alias: acme",
+					"      project: proj-2",
+					"      dataset: d2",
+				),
+				wantErr: "duplicate match key",
+			},
+			{
+				name: "companion_views rejected when routing active",
+				yaml: exporterBlock(
+					"auto_create::companion_views: true",
+					"routing::from_resource_attribute: tenant.id",
+					"routing::allowed_destinations:",
+					"  - project: proj-1",
+					"    dataset: d1",
+				),
+				wantErr: "auto_create::companion_views is not supported",
+			},
+			{
+				name: "companion_tvfs rejected when routing active",
+				yaml: exporterBlock(
+					"auto_create::companion_tvfs: true",
+					"routing::from_resource_attribute: tenant.id",
+					"routing::allowed_destinations:",
+					"  - project: proj-1",
+					"    dataset: d1",
+				),
+				wantErr: "auto_create::companion_tvfs is not supported",
+			},
+			{
+				name: "unknown routing key rejected",
+				yaml: exporterBlock(
+					"routing:",
+					"  from_resource_attr: tenant.id",
+				),
+				wantErr: "unknown routing key exporters::bigquery::routing::from_resource_attr",
+			},
+			{
+				name: "unknown routing destination key rejected",
+				yaml: exporterBlock(
+					"routing:",
+					"  from_resource_attribute: tenant.id",
+					"  allowed_destinations:",
+					"    - project: proj-1",
+					"      dataset: d1",
+					"      trace_table: custom_spans",
+				),
+				wantErr: "unknown routing destination key exporters::bigquery::routing::allowed_destinations[0]::trace_table",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				s := exporterSettings(t, nil, tc.yaml)
+				_, err := s.Routing()
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Routing() error = %v, want substring %q", err, tc.wantErr)
+				}
+			})
+		}
+	})
+}
+
+func TestExporterSettingsScopedKMSKeys(t *testing.T) {
+	const (
+		keyDefault = "projects/p/locations/us/keyRings/r/cryptoKeys/def"
+		keyTraces  = "projects/p/locations/us/keyRings/r/cryptoKeys/traces"
+		keyQuar    = "projects/p/locations/us/keyRings/r/cryptoKeys/quar"
+	)
+
+	t.Run("separate signal and quarantine keys without top-level default", func(t *testing.T) {
+		s := exporterSettings(t, nil, exporterBlock(
+			"traces::kms_key_name: "+keyTraces,
+			"quarantine::kms_key_name: "+keyQuar,
+		))
+		sigKeys, qKeys, err := s.ScopedKMSKeys([]Signal{SignalTraces}, true)
+		if err != nil {
+			t.Fatalf("ScopedKMSKeys: %v", err)
+		}
+		if !slices.Equal(sigKeys, []string{keyTraces}) {
+			t.Errorf("signalKeys = %v, want [%s]", sigKeys, keyTraces)
+		}
+		if !slices.Equal(qKeys, []string{keyQuar}) {
+			t.Errorf("quarantineKeys = %v, want [%s]", qKeys, keyQuar)
+		}
+		sigOnly, qDisabled, err := s.ScopedKMSKeys([]Signal{SignalTraces}, false)
+		if err != nil {
+			t.Fatalf("ScopedKMSKeys(includeQuarantine=false): %v", err)
+		}
+		if !slices.Equal(sigOnly, []string{keyTraces}) || len(qDisabled) != 0 {
+			t.Errorf("includeQuarantine=false got (%v, %v)", sigOnly, qDisabled)
+		}
+	})
+
+	t.Run("per-signal and quarantine overrides suppress default kms_key_name when auto_create.dataset is false", func(t *testing.T) {
+		s := exporterSettings(t, nil, exporterBlock(
+			"kms_key_name: "+keyDefault,
+			"traces::kms_key_name: "+keyTraces,
+			"quarantine::kms_key_name: "+keyQuar,
+		))
+		sigKeys, qKeys, err := s.ScopedKMSKeys([]Signal{SignalTraces}, true)
+		if err != nil {
+			t.Fatalf("ScopedKMSKeys: %v", err)
+		}
+		if !slices.Equal(sigKeys, []string{keyTraces}) {
+			t.Errorf("signalKeys = %v, want [%s]", sigKeys, keyTraces)
+		}
+		if !slices.Equal(qKeys, []string{keyQuar}) {
+			t.Errorf("quarantineKeys = %v, want [%s]", qKeys, keyQuar)
+		}
+	})
+
+	t.Run("unoverridden signal or quarantine inherits default kms_key_name", func(t *testing.T) {
+		s := exporterSettings(t, nil, exporterBlock(
+			"kms_key_name: "+keyDefault,
+			"traces::kms_key_name: "+keyTraces,
+		))
+		sigKeys, qKeys, err := s.ScopedKMSKeys([]Signal{SignalTraces}, true)
+		if err != nil {
+			t.Fatalf("ScopedKMSKeys([traces], true): %v", err)
+		}
+		if !slices.Equal(sigKeys, []string{keyTraces}) {
+			t.Errorf("signalKeys([traces]) = %v, want [%s]", sigKeys, keyTraces)
+		}
+		if !slices.Equal(qKeys, []string{keyDefault}) {
+			t.Errorf("quarantineKeys = %v, want [%s]", qKeys, keyDefault)
+		}
+
+		sigBoth, qBoth, err := s.ScopedKMSKeys([]Signal{SignalTraces, SignalLogs}, true)
+		if err != nil {
+			t.Fatalf("ScopedKMSKeys([traces, logs], true): %v", err)
+		}
+		if !slices.Equal(sigBoth, []string{keyTraces, keyDefault}) {
+			t.Errorf("signalKeys([traces, logs]) = %v, want [%s %s]", sigBoth, keyTraces, keyDefault)
+		}
+		if !slices.Equal(qBoth, []string{keyDefault}) {
+			t.Errorf("quarantineKeys([traces, logs]) = %v, want [%s]", qBoth, keyDefault)
+		}
+	})
+
+	t.Run("auto_create.dataset true retains default kms_key_name even when overridden", func(t *testing.T) {
+		s := exporterSettings(t, nil, exporterBlock(
+			"auto_create::dataset: true",
+			"kms_key_name: "+keyDefault,
+			"traces::kms_key_name: "+keyTraces,
+			"quarantine::kms_key_name: "+keyQuar,
+		))
+		sigKeys, qKeys, err := s.ScopedKMSKeys([]Signal{SignalTraces}, true)
+		if err != nil {
+			t.Fatalf("ScopedKMSKeys: %v", err)
+		}
+		if !slices.Equal(sigKeys, []string{keyDefault, keyTraces}) {
+			t.Errorf("signalKeys = %v, want [%s %s]", sigKeys, keyDefault, keyTraces)
+		}
+		if !slices.Equal(qKeys, []string{keyDefault, keyQuar}) {
+			t.Errorf("quarantineKeys = %v, want [%s %s]", qKeys, keyDefault, keyQuar)
+		}
+	})
+
+	t.Run("unset default kms_key_name skips reading auto_create.dataset", func(t *testing.T) {
+		s := exporterSettings(t, testEnv{}, exporterBlock(
+			"auto_create::dataset: ${env:UNSET_AUTO_CREATE_DATASET}",
+			"traces::kms_key_name: "+keyTraces,
+		))
+		sigKeys, qKeys, err := s.ScopedKMSKeys([]Signal{SignalTraces}, false)
+		if err != nil {
+			t.Fatalf("ScopedKMSKeys: %v", err)
+		}
+		if !slices.Equal(sigKeys, []string{keyTraces}) || len(qKeys) != 0 {
+			t.Errorf("ScopedKMSKeys = (%v, %v), want ([%s], nil)", sigKeys, qKeys, keyTraces)
+		}
+	})
+
+	t.Run("malformed whitespace and comma kms_key_name scalars fail closed without echoing value", func(t *testing.T) {
+		const secretVal = "SUPER_SECRET_KMS_SCALAR_9942"
+		cases := []struct {
+			name        string
+			lines       []string
+			signals     []Signal
+			quarantine  bool
+			wantKeyPath string
+		}{
+			{
+				name:        "whitespace default kms_key_name",
+				lines:       []string{`kms_key_name: "   "`},
+				signals:     []Signal{SignalTraces},
+				quarantine:  false,
+				wantKeyPath: "exporters::bigquery::kms_key_name",
+			},
+			{
+				name:        "comma-separated default kms_key_name",
+				lines:       []string{"kms_key_name: " + keyDefault + "," + keyTraces},
+				signals:     []Signal{SignalTraces},
+				quarantine:  false,
+				wantKeyPath: "exporters::bigquery::kms_key_name",
+			},
+			{
+				name:        "comma suffix in single kms_key_name",
+				lines:       []string{"kms_key_name: " + keyDefault + "," + secretVal},
+				signals:     []Signal{SignalTraces},
+				quarantine:  false,
+				wantKeyPath: "exporters::bigquery::kms_key_name",
+			},
+			{
+				name:        "malformed default kms_key_name rejected even when overridden",
+				lines:       []string{"kms_key_name: " + secretVal, "traces::kms_key_name: " + keyTraces, "quarantine::kms_key_name: " + keyQuar},
+				signals:     []Signal{SignalTraces},
+				quarantine:  true,
+				wantKeyPath: "exporters::bigquery::kms_key_name",
+			},
+			{
+				name:        "whitespace signal kms_key_name",
+				lines:       []string{`traces::kms_key_name: "   "`, "logs::kms_key_name: " + keyDefault},
+				signals:     []Signal{SignalTraces, SignalLogs},
+				quarantine:  false,
+				wantKeyPath: "exporters::bigquery::traces::kms_key_name",
+			},
+			{
+				name:        "malformed quarantine kms_key_name",
+				lines:       []string{"quarantine::kms_key_name: " + secretVal},
+				signals:     []Signal{SignalTraces},
+				quarantine:  true,
+				wantKeyPath: "exporters::bigquery::quarantine::kms_key_name",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				s := exporterSettings(t, nil, exporterBlock(tc.lines...))
+				_, _, err := s.ScopedKMSKeys(tc.signals, tc.quarantine)
+				if err == nil {
+					t.Fatalf("ScopedKMSKeys succeeded for %s, want error", tc.name)
+				}
+				if !strings.Contains(err.Error(), tc.wantKeyPath) {
+					t.Errorf("error = %q, want key path %q", err.Error(), tc.wantKeyPath)
+				}
+				if strings.Contains(err.Error(), secretVal) {
+					t.Errorf("error leaked raw YAML value %q: %v", secretVal, err)
+				}
+			})
+		}
+	})
+}
+
+func TestExporterSettingsHasRouting(t *testing.T) {
+	var nilSettings *ExporterSettings
+	if nilSettings.HasRouting() {
+		t.Error("nil ExporterSettings.HasRouting() = true, want false")
+	}
+
+	cases := []struct {
+		name  string
+		lines []string
+		want  bool
+	}{
+		{
+			name:  "absent routing block",
+			lines: []string{"project: host-proj", "dataset: host_ds"},
+			want:  false,
+		},
+		{
+			name:  "null routing block",
+			lines: []string{"project: host-proj", "dataset: host_ds", "routing: null"},
+			want:  false,
+		},
+		{
+			name:  "empty routing mapping",
+			lines: []string{"project: host-proj", "dataset: host_ds", "routing: {}"},
+			want:  false,
+		},
+		{
+			name: "empty allowed_destinations list only",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing:",
+				"  allowed_destinations: []",
+			},
+			want: false,
+		},
+		{
+			name: "whitespace-only from_resource_attribute",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing:",
+				"  from_resource_attribute: \"   \"",
+			},
+			want: false,
+		},
+		{
+			name: "from_resource_attribute alone",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing:",
+				"  from_resource_attribute: tenant.id",
+			},
+			want: true,
+		},
+		{
+			name: "unset env placeholder in from_resource_attribute does not expand",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing:",
+				"  from_resource_attribute: ${env:UNSET_ROUTING_ATTR}",
+			},
+			want: true,
+		},
+		{
+			name: "non-empty allowed_destinations without from_resource_attribute",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing:",
+				"  allowed_destinations:",
+				"    - project: tenant-a",
+				"      dataset: ds_a",
+			},
+			want: true,
+		},
+		{
+			name: "non-mapping routing value",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing: invalid-scalar",
+			},
+			want: true,
+		},
+		{
+			name: "confmap double-colon routing key",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing::from_resource_attribute: tenant.id",
+			},
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := exporterSettings(t, nil, exporterBlock(tc.lines...))
+			if got := s.HasRouting(); got != tc.want {
+				t.Errorf("HasRouting() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExporterSettingsRoutingMaxDestinationsAndIdleTTL(t *testing.T) {
+	baseRouted := []string{
+		"project: host-proj",
+		"dataset: host_ds",
+		"routing:",
+		"  from_resource_attribute: tenant.id",
+		"  allowed_destinations:",
+		"    - project: tenant-a",
+		"      dataset: ds_a",
+	}
+
+	validCases := []struct {
+		name  string
+		lines []string
+	}{
+		{
+			name:  "valid max_destinations and idle_ttl",
+			lines: append(slices.Clone(baseRouted), "  max_destinations: 64", "  idle_ttl: 15m"),
+		},
+		{
+			name:  "max_destinations at upper bound 1024",
+			lines: append(slices.Clone(baseRouted), "  max_destinations: 1024", "  idle_ttl: 1s"),
+		},
+		{
+			name:  "unset env placeholders skipped cleanly",
+			lines: append(slices.Clone(baseRouted), "  max_destinations: ${env:UNSET_MAX_DESTS}", "  idle_ttl: ${env:UNSET_IDLE_TTL}"),
+		},
+		{
+			name: "zero values allowed when routing is inactive",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing:",
+				"  max_destinations: 0",
+				"  idle_ttl: 0s",
+			},
+		},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := exporterSettings(t, nil, exporterBlock(tc.lines...))
+			if _, err := s.Routing(); err != nil {
+				t.Fatalf("Routing() unexpected error = %v", err)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name      string
+		lines     []string
+		wantErr   string
+		forbidVal string
+	}{
+		{
+			name:    "negative max_destinations",
+			lines:   append(slices.Clone(baseRouted), "  max_destinations: -1"),
+			wantErr: "must not be negative",
+		},
+		{
+			name:      "max_destinations exceeds 1024",
+			lines:     append(slices.Clone(baseRouted), "  max_destinations: 1025"),
+			wantErr:   "must not exceed 1024",
+			forbidVal: "1025",
+		},
+		{
+			name:    "zero max_destinations when from_resource_attribute set",
+			lines:   append(slices.Clone(baseRouted), "  max_destinations: 0"),
+			wantErr: "must be positive",
+		},
+		{
+			name:    "string max_destinations rejected",
+			lines:   append(slices.Clone(baseRouted), `  max_destinations: "64"`),
+			wantErr: "must be an integer",
+		},
+		{
+			name:    "negative idle_ttl",
+			lines:   append(slices.Clone(baseRouted), "  idle_ttl: -5s"),
+			wantErr: "must not be negative",
+		},
+		{
+			name:    "zero idle_ttl when from_resource_attribute set",
+			lines:   append(slices.Clone(baseRouted), "  idle_ttl: 0s"),
+			wantErr: "must be positive",
+		},
+		{
+			name:      "invalid idle_ttl duration string does not echo raw value",
+			lines:     append(slices.Clone(baseRouted), "  idle_ttl: SUPER_SECRET_TOKEN_XYZ"),
+			wantErr:   "is not a valid duration",
+			forbidVal: "SUPER_SECRET_TOKEN_XYZ",
+		},
+		{
+			name:    "boolean idle_ttl rejected",
+			lines:   append(slices.Clone(baseRouted), "  idle_ttl: true"),
+			wantErr: "must be a duration",
+		},
+		{
+			name: "negative max_destinations rejected even when routing inactive",
+			lines: []string{
+				"project: host-proj",
+				"dataset: host_ds",
+				"routing:",
+				"  max_destinations: -2",
+			},
+			wantErr: "must not be negative",
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := exporterSettings(t, nil, exporterBlock(tc.lines...))
+			_, err := s.Routing()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Routing() error = %v, want substring %q", err, tc.wantErr)
+			}
+			if tc.forbidVal != "" && strings.Contains(err.Error(), tc.forbidVal) {
+				t.Fatalf("Routing() error %q leaked raw config value %q", err.Error(), tc.forbidVal)
+			}
+		})
+	}
 }

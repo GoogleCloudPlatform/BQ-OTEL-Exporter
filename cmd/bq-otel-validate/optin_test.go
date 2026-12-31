@@ -37,6 +37,7 @@ type fakeOptInServices struct {
 	kmsStatus         int
 	kmsBindings       []map[string]any
 	crmPermissions    []string
+	tablePermissions  map[string][]string
 	gcsQuotaProjects  []string
 	kmsQuotaProjects  []string
 	crmQuotaProjects  []string
@@ -86,6 +87,28 @@ func startOptInFakes(t *testing.T) *fakeOptInServices {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"email": optInBQServiceAcct})
 			return
+		}
+		const tablesPrefix = "/bigquery/v2/projects/" + testProject + "/datasets/" + testDataset + "/tables/"
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, tablesPrefix) && strings.HasSuffix(r.URL.Path, ":testIamPermissions") {
+			st.mu.Lock()
+			override := st.tablePermissions
+			st.mu.Unlock()
+			if override != nil {
+				tblID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, tablesPrefix), ":testIamPermissions")
+				var req struct {
+					Permissions []string `json:"permissions"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				var granted []string
+				for _, p := range req.Permissions {
+					if slices.Contains(override[tblID], p) {
+						granted = append(granted, p)
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"permissions": granted})
+				return
+			}
 		}
 		bqFake.ServeHTTP(w, r)
 	}))
@@ -233,9 +256,15 @@ func TestOptInChecksOnlyAndSpellings(t *testing.T) {
 			if code != 0 || stderr != "" {
 				t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
 			}
-			// offload (1) + cmek (1) + auto_create (project + table + dataset = 3) = 5 passing checks.
-			if !strings.Contains(stdout, "CONFORMANT: 5 passed, 0 warnings, 0 failed, 0 skipped") {
+			// offload (1) + cmek (1) + auto_create (project + 3 signal tables + quarantine table + dataset = 6) = 8 passing checks.
+			if !strings.Contains(stdout, "CONFORMANT: 8 passed, 0 warnings, 0 failed, 0 skipped") {
 				t.Errorf("unexpected stdout:\n%s", stdout)
+			}
+			for _, tbl := range []string{"otel_spans", "otel_logs", "otel_metrics", "otel_quarantine"} {
+				wantLine := "PASS  auto_create    table auto-create permissions (" + testProject + "." + testDataset + "." + tbl + ")"
+				if !strings.Contains(stdout, wantLine) {
+					t.Errorf("stdout missing %q:\n%s", wantLine, stdout)
+				}
 			}
 		})
 	}
@@ -432,6 +461,36 @@ func TestOptInMissingPermissionsExitOne(t *testing.T) {
 			!strings.Contains(stdout, optInBQServiceMember) ||
 			!strings.Contains(stdout, "gcloud kms keys add-iam-policy-binding") {
 			t.Errorf("unexpected stdout:\n%s", stdout)
+		}
+	})
+
+	t.Run("auto_create_missing_table_update_on_third_signal_table_exits_one", func(t *testing.T) {
+		opt := startOptInFakes(t)
+		opt.tablePermissions = map[string][]string{
+			"otel_spans":      {"bigquery.tables.update", "bigquery.tables.createIndex"},
+			"otel_logs":       {"bigquery.tables.update", "bigquery.tables.createIndex"},
+			"otel_metrics":    {"bigquery.tables.createIndex"},
+			"otel_quarantine": {"bigquery.tables.update"},
+		}
+
+		code, stdout, stderr := runCommand(t,
+			"-project="+testProject,
+			"-dataset="+testDataset,
+			"-checks=auto-create",
+		)
+		if code != 1 || stderr != "" {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+		}
+		for _, want := range []string{
+			"PASS  auto_create    table auto-create permissions (" + testProject + "." + testDataset + ".otel_spans)",
+			"PASS  auto_create    table auto-create permissions (" + testProject + "." + testDataset + ".otel_logs)",
+			"PASS  auto_create    table auto-create permissions (" + testProject + "." + testDataset + ".otel_quarantine)",
+			"FAIL  auto_create    table auto-create permissions (" + testProject + "." + testDataset + ".otel_metrics)",
+			"missing bigquery.tables.update",
+		} {
+			if !strings.Contains(stdout, want) {
+				t.Errorf("stdout missing %q:\n%s", want, stdout)
+			}
 		}
 	})
 }
