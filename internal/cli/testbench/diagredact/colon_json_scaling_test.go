@@ -4,6 +4,7 @@
 package diagredact
 
 import (
+	"encoding/json"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1057,5 +1058,366 @@ func TestColonHTTPAuthJSONContainerDeferredMaskLargeLineSanity(t *testing.T) {
 	}
 	if idem := SanitizeCollectorDiagnostics(got, nil, nil); idem != got {
 		t.Fatalf("large deferred-mask container output not idempotent")
+	}
+}
+
+func TestColonHTTPAuthJSONContainerNestedWrapperKeys(t *testing.T) {
+	assertOutput := func(t *testing.T, label, got string, mustNotContain, mustContain []string) {
+		t.Helper()
+		for _, secret := range mustNotContain {
+			if strings.Contains(got, secret) {
+				t.Fatalf("%s leaked %q in %q", label, secret, got)
+			}
+		}
+		for _, want := range mustContain {
+			if !strings.Contains(got, want) {
+				t.Fatalf("%s missing expected %q in %q", label, want, got)
+			}
+		}
+	}
+
+	assertSortedSpans := func(t *testing.T, raw string) {
+		t.Helper()
+		spans := collectColonHTTPAuthSchemeSpansInLine(raw, 0, nil)
+		for i := 1; i < len(spans); i++ {
+			if spans[i].start < spans[i-1].end {
+				t.Fatalf("unsorted or overlapping spans at %d: prev=%+v cur=%+v", i, spans[i-1], spans[i])
+			}
+		}
+	}
+
+	// 1. All 3 Issue #878 payload shapes across headers, JSON-escaped, logfmt,
+	// streaming BoundedDiagBuffer (nl, 7B chunked, pending no-nl), and CombinedCollectorDiag.
+	corePayloads := []struct {
+		name           string
+		payload        string
+		wantPlain      string
+		wantEscapedSub string
+	}{
+		{
+			name:           "object_keys_array_wrapper",
+			payload:        `{"keys":[{"value":"sample"}]}`,
+			wantPlain:      `{"keys":[{"value":"[REDACTED]"}]}`,
+			wantEscapedSub: `{\"keys\":[{\"value\":\"[REDACTED]\"}]}`,
+		},
+		{
+			name:           "array_object_data_wrapper",
+			payload:        `[{"data":{"value":"sample"}}]`,
+			wantPlain:      `[{"data":{"value":"[REDACTED]"}}]`,
+			wantEscapedSub: `[{\"data\":{\"value\":\"[REDACTED]\"}}]`,
+		},
+		{
+			name:           "array_object_value_string_array",
+			payload:        `[{"value":["sample"]}]`,
+			wantPlain:      `[{"value":["[REDACTED]"]}]`,
+			wantEscapedSub: `[{\"value\":[\"[REDACTED]\"]}]`,
+		},
+	}
+	headers := []string{"X-Api-Key", "x-goog-api-key", "x-goog-iap-jwt-assertion"}
+
+	for _, cp := range corePayloads {
+		for _, hdr := range headers {
+			t.Run(cp.name+"/"+hdr, func(t *testing.T) {
+				plain := hdr + ": " + cp.payload
+				wantPlain := hdr + ": " + cp.wantPlain
+				assertSortedSpans(t, plain)
+
+				gotNoNL := SanitizeCollectorDiagnostics(plain, nil, nil)
+				if gotNoNL != wantPlain {
+					t.Fatalf("plain(no-nl) = %q, want %q", gotNoNL, wantPlain)
+				}
+				if idem := SanitizeCollectorDiagnostics(gotNoNL, nil, nil); idem != gotNoNL {
+					t.Fatalf("plain(no-nl) not idempotent:\n  pass1=%q\n  pass2=%q", gotNoNL, idem)
+				}
+
+				gotNL := SanitizeCollectorDiagnostics(plain+"\n", nil, nil)
+				if gotNL != wantPlain+"\n" {
+					t.Fatalf("plain(nl) = %q, want %q", gotNL, wantPlain+"\n")
+				}
+
+				// JSON-escaped message inside multi-field JSON object (with apostrophe neighbor).
+				msgBytes, err := json.Marshal(plain)
+				if err != nil {
+					t.Fatalf("marshal msg: %v", err)
+				}
+				jsonLine := `{"msg":` + string(msgBytes) + `,"component":"bq","note":"it's ok"}`
+				assertSortedSpans(t, jsonLine)
+				gotJSON := SanitizeCollectorDiagnostics(jsonLine, nil, nil)
+				assertOutput(t, "json-escaped", gotJSON, []string{"sample"}, []string{cp.wantEscapedSub, `"component":"bq"`, `"note":"it's ok"`})
+				if !json.Valid([]byte(gotJSON)) {
+					t.Fatalf("json-escaped output is invalid JSON: %q", gotJSON)
+				}
+				if idem := SanitizeCollectorDiagnostics(gotJSON, nil, nil); idem != gotJSON {
+					t.Fatalf("json-escaped not idempotent:\n  pass1=%q\n  pass2=%q", gotJSON, idem)
+				}
+
+				// Logfmt outer-quoted message.
+				logfmtLine := `level=warn msg=` + string(msgBytes) + ` component=bq`
+				assertSortedSpans(t, logfmtLine)
+				gotLogfmt := SanitizeCollectorDiagnostics(logfmtLine, nil, nil)
+				assertOutput(t, "logfmt", gotLogfmt, []string{"sample"}, []string{cp.wantEscapedSub, `component=bq`})
+				if idem := SanitizeCollectorDiagnostics(gotLogfmt, nil, nil); idem != gotLogfmt {
+					t.Fatalf("logfmt not idempotent:\n  pass1=%q\n  pass2=%q", gotLogfmt, idem)
+				}
+
+				// Streaming BoundedDiagBuffer: nl, 7B chunked, pending final line without nl.
+				var bufNL BoundedDiagBuffer
+				_, _ = bufNL.Write([]byte(plain + "\n"))
+				assertOutput(t, "streamed(nl)", ReadCollectorDiag(&bufNL), []string{"sample"}, []string{wantPlain})
+
+				var bufChunked BoundedDiagBuffer
+				writeDiagBoundaryChunks(t, &bufChunked, plain+"\n", 7)
+				assertOutput(t, "streamed(chunked-nl)", ReadCollectorDiag(&bufChunked), []string{"sample"}, []string{wantPlain})
+
+				var bufPending BoundedDiagBuffer
+				_, _ = bufPending.Write([]byte("startup ok\n" + plain))
+				assertOutput(t, "streamed(pending-no-nl)", ReadCollectorDiag(&bufPending), []string{"sample"}, []string{wantPlain})
+
+				stdoutDiag, stderrDiag := NewCollectorDiagBuffers()
+				_, _ = stdoutDiag.Write([]byte("collector starting\n"))
+				_, _ = stderrDiag.Write([]byte(plain))
+				combined := ReadCollectorDiag(&CombinedCollectorDiag{Stdout: stdoutDiag, Stderr: stderrDiag})
+				assertOutput(t, "combined(pending-no-nl)", combined, []string{"sample"}, []string{wantPlain})
+			})
+		}
+	}
+
+	// 2. Aliases, deep nesting, non-over-redaction boundaries, embedded headers,
+	// depth 8 vs 9, malformed/trailing tokens, and non-direct headers.
+	edgeCases := []struct {
+		name           string
+		raw            string
+		mustNotContain []string
+		mustContain    []string
+		checkJSON      bool
+	}{
+		{
+			name:           "wrapper_key_aliases_and_case_nested_under_keys",
+			raw:            `X-Api-Key: {"keys":[{"val":"SEC_VAL"},{"key":"SEC_KEY"},{"raw":"SEC_RAW"},{"VALUE":"SEC_UPPER"}]}`,
+			mustNotContain: []string{"SEC_VAL", "SEC_KEY", "SEC_RAW", "SEC_UPPER"},
+			mustContain:    []string{`{"keys":[{"val":"[REDACTED]"},{"key":"[REDACTED]"},{"raw":"[REDACTED]"},{"VALUE":"[REDACTED]"}]}`},
+		},
+		{
+			name:           "multi_level_nested_objects",
+			raw:            `X-Api-Key: {"a":{"b":{"c":{"value":"SEC_DEEP_OBJ"}}}}`,
+			mustNotContain: []string{"SEC_DEEP_OBJ"},
+			mustContain:    []string{`{"a":{"b":{"c":{"value":"[REDACTED]"}}}}`},
+		},
+		{
+			name:           "nested_arrays_under_object_key_containing_wrapper_object",
+			raw:            `X-Api-Key: {"keys":[[{"value":"SEC_ARR_ARR_OBJ"}]]}`,
+			mustNotContain: []string{"SEC_ARR_ARR_OBJ"},
+			mustContain:    []string{`{"keys":[[{"value":"[REDACTED]"}]]}`},
+		},
+		{
+			name:           "nested_arrays_under_wrapper_key_value",
+			raw:            `X-Api-Key: {"value":[["SEC_NESTED_WRAPPER_ARR_1","SEC_NESTED_WRAPPER_ARR_2"]]}`,
+			mustNotContain: []string{"SEC_NESTED_WRAPPER_ARR_1", "SEC_NESTED_WRAPPER_ARR_2"},
+			mustContain:    []string{`{"value":[["[REDACTED]","[REDACTED]"]]}`},
+		},
+		{
+			name:           "top_array_wrapper_key_nested_array_and_mixed_object",
+			raw:            `X-Api-Key: [{"value":[["SEC_WRAP_ARR"],{"raw":"SEC_WRAP_RAW","note":"benign_note"}]}]`,
+			mustNotContain: []string{"SEC_WRAP_ARR", "SEC_WRAP_RAW"},
+			mustContain:    []string{`[{"value":[["[REDACTED]"],{"raw":"[REDACTED]","note":"benign_note"}]}]`},
+		},
+		{
+			name:           "wrapper_key_object_preserves_benign_fields_and_redacts_inner_wrapper",
+			raw:            `X-Api-Key: {"value":{"value":"SEC_INNER_WRAP","healthy":true,"status":"ok"}}`,
+			mustNotContain: []string{"SEC_INNER_WRAP"},
+			mustContain:    []string{`{"value":{"value":"[REDACTED]","healthy":true,"status":"ok"}}`},
+		},
+		{
+			name:        "wrapper_key_holding_only_benign_object_preserved",
+			raw:         `X-Api-Key: {"value":{"healthy":true,"status":"ok"}}`,
+			mustContain: []string{`X-Api-Key: {"value":{"healthy":true,"status":"ok"}}`},
+		},
+		{
+			name:           "non_wrapper_string_array_sibling_not_overredacted",
+			raw:            `X-Api-Key: {"tags":["prod-us","healthy"],"keys":[{"value":"SEC_NON_OVER"}]}`,
+			mustNotContain: []string{"SEC_NON_OVER"},
+			mustContain:    []string{`"tags":["prod-us","healthy"]`, `"keys":[{"value":"[REDACTED]"}]`},
+		},
+		{
+			name:           "mixed_non_wrapper_array_preserves_strings_and_redacts_object_wrapper",
+			raw:            `X-Api-Key: {"tags":["prod-us",{"value":"SEC_MIXED_ARR"}],"errors":["timeout","retry"]}`,
+			mustNotContain: []string{"SEC_MIXED_ARR"},
+			mustContain:    []string{`"tags":["prod-us",{"value":"[REDACTED]"}]`, `"errors":["timeout","retry"]`},
+		},
+		{
+			name:           "nested_non_wrapper_string_array_under_keys_not_overredacted",
+			raw:            `X-Api-Key: {"keys":[["benign-tag-1","benign-tag-2"],{"value":"SEC_NESTED_NONWRAP"}]}`,
+			mustNotContain: []string{"SEC_NESTED_NONWRAP"},
+			mustContain:    []string{`["benign-tag-1","benign-tag-2"]`, `{"value":"[REDACTED]"}`},
+		},
+		{
+			name:           "top_array_object_non_wrapper_tags_preserved_while_nested_data_redacted",
+			raw:            `X-Api-Key: [{"tags":["prod-us","healthy"],"data":{"value":"SEC_IN_ARR_OBJ","note":"ok"}}]`,
+			mustNotContain: []string{"SEC_IN_ARR_OBJ"},
+			mustContain:    []string{`"tags":["prod-us","healthy"]`, `"data":{"value":"[REDACTED]","note":"ok"}`},
+		},
+		{
+			name:        "benign_nested_diagnostic_object_preserved",
+			raw:         `X-Api-Key: {"data":{"healthy":true,"request_id":"req-123"}}`,
+			mustContain: []string{`X-Api-Key: {"data":{"healthy":true,"request_id":"req-123"}}`},
+		},
+		{
+			name:           "embedded_header_in_msg_and_nested_keys_wrapper",
+			raw:            `X-Api-Key: {"msg":"rejected X-Api-Key: SEC_MSG","keys":[{"value":"SEC_KEYS"}]}`,
+			mustNotContain: []string{"SEC_MSG", "SEC_KEYS"},
+			mustContain:    []string{`"msg":"rejected X-Api-Key: [REDACTED]"`, `"keys":[{"value":"[REDACTED]"}]`},
+		},
+		{
+			name:           "embedded_header_in_non_wrapper_array_element_and_nested_keys_wrapper",
+			raw:            `X-Api-Key: {"tags":["rejected X-Api-Key: SEC_TAG","healthy"],"keys":[{"value":"SEC_KEYS"}]}`,
+			mustNotContain: []string{"SEC_TAG", "SEC_KEYS"},
+			mustContain:    []string{`"tags":["rejected X-Api-Key: [REDACTED]","healthy"]`, `"keys":[{"value":"[REDACTED]"}]`},
+		},
+		{
+			name:           "nested_wrapper_value_with_unclosed_str_preserves_siblings",
+			raw:            `X-Api-Key: {"keys":[{"value":"X-Api-Key: Str(SEC_WRAP","healthy":true,"status":"ok"}]}`,
+			mustNotContain: []string{"SEC_WRAP"},
+			mustContain:    []string{`"value":"[REDACTED]"`, `"healthy":true`, `"status":"ok"`},
+		},
+		{
+			name:           "object_nesting_depth_8_redacted",
+			raw:            `X-Api-Key: {"k1":{"k2":{"k3":{"k4":{"k5":{"k6":{"k7":{"k8":{"value":"SEC_D8"}}}}}}}}}`,
+			mustNotContain: []string{"SEC_D8"},
+			mustContain:    []string{`"value":"[REDACTED]"`},
+		},
+		{
+			name:        "object_nesting_depth_9_respects_depth_cap",
+			raw:         `X-Api-Key: {"k1":{"k2":{"k3":{"k4":{"k5":{"k6":{"k7":{"k8":{"k9":{"value":"SEC_D9"}}}}}}}}}}`,
+			mustContain: []string{`"value":"SEC_D9"`},
+		},
+		{
+			name:        "already_redacted_nested_wrappers_unchanged",
+			raw:         `X-Api-Key: {"keys":[{"value":"[REDACTED]"},{"raw":"[REDACTED_PRIVATE_KEY]"}]}`,
+			mustContain: []string{`X-Api-Key: {"keys":[{"value":"[REDACTED]"},{"raw":"[REDACTED_PRIVATE_KEY]"}]}`},
+		},
+		{
+			name:        "non_direct_authorization_header_does_not_redact_nested_wrapper",
+			raw:         `Authorization: {"keys":[{"value":"benign_non_direct"}]}`,
+			mustContain: []string{`Authorization: {"keys":[{"value":"benign_non_direct"}]}`},
+		},
+		{
+			name:           "trailing_secret_after_nested_wrapper_container",
+			raw:            `X-Api-Key: {"keys":[{"value":"SEC_IN"}]}, TRAILING_SEC`,
+			mustNotContain: []string{"SEC_IN", "TRAILING_SEC"},
+			mustContain:    []string{`{"keys":[{"value":"[REDACTED]"}]}, [REDACTED]`},
+		},
+		{
+			name:           "trailing_logfmt_after_nested_wrapper_container_preserved",
+			raw:            `X-Api-Key: {"keys":[{"value":"SEC_IN"}]}, component=bq`,
+			mustNotContain: []string{"SEC_IN"},
+			mustContain:    []string{`{"keys":[{"value":"[REDACTED]"}]}, component=bq`},
+		},
+		{
+			name:           "malformed_unclosed_nested_wrapper_container_still_redacts",
+			raw:            `X-Api-Key: {"keys":[{"value":"SEC_MALFORMED"}`,
+			mustNotContain: []string{"SEC_MALFORMED"},
+			mustContain:    []string{`[REDACTED]`},
+		},
+		{
+			name:           "indented_multi_field_json_doc_preserves_structure_and_neighbors",
+			raw:            "{\n  \"service\": \"bq-otel\",\n  \"note\": \"it's ok\",\n  \"tags\": [\"prod-us\", \"healthy\"],\n  \"msg\": \"X-Api-Key: {\\\"tags\\\":[\\\"prod-us\\\"],\\\"keys\\\":[{\\\"value\\\":\\\"SEC_IND\\\"}]}\"\n}",
+			mustNotContain: []string{"SEC_IND"},
+			mustContain:    []string{`"service": "bq-otel"`, `"note": "it's ok"`, `"tags": ["prod-us", "healthy"]`, `\"tags\":[\"prod-us\"]`, `\"value\":\"[REDACTED]\"`},
+			checkJSON:      true,
+		},
+	}
+
+	for _, tc := range edgeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !strings.Contains(tc.raw, "\n") {
+				assertSortedSpans(t, tc.raw)
+			}
+			got := SanitizeCollectorDiagnostics(tc.raw, nil, nil)
+			assertOutput(t, tc.name, got, tc.mustNotContain, tc.mustContain)
+			if tc.checkJSON && !json.Valid([]byte(got)) {
+				t.Fatalf("%s produced invalid JSON: %q", tc.name, got)
+			}
+			if idem := SanitizeCollectorDiagnostics(got, nil, nil); idem != got {
+				t.Fatalf("%s not idempotent:\n  pass1=%q\n  pass2=%q", tc.name, got, idem)
+			}
+		})
+	}
+}
+
+func TestColonHTTPAuthJSONContainerNestedWrapperLinearScaling(t *testing.T) {
+	var totalScanBytes atomic.Int64
+	prevHook := testColonHTTPAuthJSONScanBytesHook
+	testColonHTTPAuthJSONScanBytesHook = func(n int) {
+		totalScanBytes.Add(int64(n))
+	}
+	t.Cleanup(func() {
+		testColonHTTPAuthJSONScanBytesHook = prevHook
+	})
+
+	measure := func(line string) (string, int64) {
+		totalScanBytes.Store(0)
+		got := SanitizeCollectorDiagnostics(line, nil, nil)
+		return got, totalScanBytes.Load()
+	}
+
+	builders := []struct {
+		name string
+		make func(n int) string
+	}{
+		{
+			name: "wide_keys_array_of_wrappers",
+			make: func(n int) string {
+				return `X-Api-Key: {"tags":["prod-us","healthy"],"keys":[` +
+					strings.Repeat(`{"value":"SEC_WIDE","note":"ok"},`, n) +
+					`{"value":"SEC_TAIL"}]}`
+			},
+		},
+		{
+			name: "depth_8_nested_keys_container",
+			make: func(n int) string {
+				return `X-Api-Key: {"k1":{"k2":{"k3":{"k4":{"k5":{"k6":{"k7":[` +
+					strings.Repeat(`{"value":"SEC_DEEP","note":"ok"},`, n) +
+					`{"value":"SEC_TAIL"}]}}}}}}}`
+			},
+		},
+		{
+			name: "top_array_nested_data_and_value_arrays",
+			make: func(n int) string {
+				return `X-Api-Key: [` +
+					strings.Repeat(`{"tags":["prod-us"],"data":{"value":["SEC_ARR_1","SEC_ARR_2"]}},`, n) +
+					`{"data":{"value":"SEC_TAIL"}}]`
+			},
+		},
+	}
+
+	for _, b := range builders {
+		t.Run(b.name, func(t *testing.T) {
+			smallLine := b.make(250)
+			largeLine := b.make(2000)
+
+			gotSmall, scanSmall := measure(smallLine)
+			gotLarge, scanLarge := measure(largeLine)
+
+			for _, sec := range []string{"SEC_WIDE", "SEC_DEEP", "SEC_ARR_1", "SEC_ARR_2", "SEC_TAIL"} {
+				if strings.Contains(gotSmall, sec) || strings.Contains(gotLarge, sec) {
+					t.Fatalf("%s leaked %q", b.name, sec)
+				}
+			}
+			if strings.Contains(smallLine, `"prod-us"`) && (!strings.Contains(gotSmall, `"prod-us"`) || !strings.Contains(gotLarge, `"prod-us"`)) {
+				t.Fatalf("%s over-redacted benign tags array", b.name)
+			}
+			if !json.Valid([]byte(strings.TrimPrefix(gotLarge, "X-Api-Key: "))) {
+				t.Fatalf("%s produced invalid JSON container", b.name)
+			}
+			if scanSmall <= 0 || scanLarge <= 0 {
+				t.Fatalf("%s expected positive scanBytes, got small=%d large=%d", b.name, scanSmall, scanLarge)
+			}
+			ratio := float64(scanLarge) / float64(scanSmall)
+			sizeRatio := float64(len(largeLine)) / float64(len(smallLine))
+			if ratio > sizeRatio*1.15 {
+				t.Fatalf("%s super-linear scanBytes: small=%d (len=%d) large=%d (len=%d) ratio=%.2fx sizeRatio=%.2fx",
+					b.name, scanSmall, len(smallLine), scanLarge, len(largeLine), ratio, sizeRatio)
+			}
+		})
 	}
 }

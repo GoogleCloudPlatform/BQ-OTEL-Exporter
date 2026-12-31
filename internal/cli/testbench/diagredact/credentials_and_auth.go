@@ -6690,7 +6690,20 @@ func matchSameLineValidJSONContainerEndWithState(s string, start int, inOuterDou
 	return cEnd, "", nil, true
 }
 
+func isDirectColonJSONWrapperKey(key string) bool {
+	switch strings.ToLower(key) {
+	case "value", "val", "key", "raw":
+		return true
+	default:
+		return false
+	}
+}
+
 func collectDirectColonJSONContainerInnerSpans(line string, lineOffset, start, end, depth int, enclosingMasks []diagSpan) []diagSpan {
+	return collectDirectColonJSONContainerInnerSpansWithMode(line, lineOffset, start, end, depth, true, enclosingMasks)
+}
+
+func collectDirectColonJSONContainerInnerSpansWithMode(line string, lineOffset, start, end, depth int, redactArrayStrings bool, enclosingMasks []diagSpan) []diagSpan {
 	if depth > 8 || end <= start+2 || end > len(line) {
 		return nil
 	}
@@ -6712,11 +6725,12 @@ func collectDirectColonJSONContainerInnerSpans(line string, lineOffset, start, e
 	}
 	switch line[start] {
 	case '[':
-		// Redact top-level raw string elements, nested string arrays (such as
-		// `[["my_api_key"]]`), and wrapper-key string fields ("value"/"val"/
-		// "key"/"raw") on nested objects directly under X-Api-Key:, while
-		// leaving benign diagnostic object fields and number/bool/null
-		// elements untouched for normal scanning.
+		// Redact raw string elements (and nested string arrays) only when
+		// redactArrayStrings is true (top-level arrays directly under
+		// X-Api-Key: or arrays under wrapper keys "value"/"val"/"key"/"raw").
+		// Always traverse nested arrays and objects so credential wrapper keys
+		// nested under object keys are redacted while benign diagnostic arrays
+		// (e.g. "tags":["prod-us"]) and number/bool/null elements remain intact.
 		p := start + 1
 		for p < end-1 {
 			for p < end-1 && (isJSONWhitespace(line[p]) || line[p] == ',') {
@@ -6731,21 +6745,23 @@ func collectDirectColonJSONContainerInnerSpans(line string, lineOffset, start, e
 				if rel < 0 {
 					return out
 				}
-				appendInner(p+1, p+1+rel)
+				if redactArrayStrings {
+					appendInner(p+1, p+1+rel)
+				}
 				p = p + 1 + rel + 1
 			case '[':
 				subEnd, ok := findBalancedPlainJSONContainerEnd(line[:end-1], p)
 				if !ok || subEnd <= p {
 					return out
 				}
-				out = append(out, collectDirectColonJSONContainerInnerSpans(line, lineOffset, p, subEnd, depth+1, enclosingMasks)...)
+				out = append(out, collectDirectColonJSONContainerInnerSpansWithMode(line, lineOffset, p, subEnd, depth+1, redactArrayStrings, enclosingMasks)...)
 				p = subEnd
 			case '{':
 				subEnd, ok := findBalancedPlainJSONContainerEnd(line[:end-1], p)
 				if !ok || subEnd <= p {
 					return out
 				}
-				out = append(out, collectDirectColonJSONContainerInnerSpans(line, lineOffset, p, subEnd, depth+1, enclosingMasks)...)
+				out = append(out, collectDirectColonJSONContainerInnerSpansWithMode(line, lineOffset, p, subEnd, depth+1, false, enclosingMasks)...)
 				p = subEnd
 			default:
 				for p < end-1 && line[p] != ',' {
@@ -6754,9 +6770,11 @@ func collectDirectColonJSONContainerInnerSpans(line string, lineOffset, start, e
 			}
 		}
 	case '{':
-		// Redact string values under generic single-value wrapper keys ("value",
-		// "val", "key", "raw") directly under X-Api-Key: {...}, preserving benign
-		// status objects like {"healthy":true}.
+		// Redact string values and string arrays under generic single-value
+		// wrapper keys ("value", "val", "key", "raw"), and recurse into nested
+		// objects and arrays so wrappers nested under object keys (e.g.
+		// {"keys":[{"value":"..."}]}) are redacted without over-redacting
+		// benign diagnostic fields or non-wrapper string arrays.
 		p := start + 1
 		for p < end-1 {
 			for p < end-1 && (isJSONWhitespace(line[p]) || line[p] == ',') {
@@ -6790,16 +6808,23 @@ func collectDirectColonJSONContainerInnerSpans(line string, lineOffset, start, e
 				if vRel < 0 {
 					return out
 				}
-				switch strings.ToLower(keyStr) {
-				case "value", "val", "key", "raw":
+				if isDirectColonJSONWrapperKey(keyStr) {
 					appendInner(p+1, p+1+vRel)
 				}
 				p = p + 1 + vRel + 1
-			case '{', '[':
+			case '{':
 				subEnd, ok := findBalancedPlainJSONContainerEnd(line[:end-1], p)
 				if !ok || subEnd <= p {
 					return out
 				}
+				out = append(out, collectDirectColonJSONContainerInnerSpansWithMode(line, lineOffset, p, subEnd, depth+1, false, enclosingMasks)...)
+				p = subEnd
+			case '[':
+				subEnd, ok := findBalancedPlainJSONContainerEnd(line[:end-1], p)
+				if !ok || subEnd <= p {
+					return out
+				}
+				out = append(out, collectDirectColonJSONContainerInnerSpansWithMode(line, lineOffset, p, subEnd, depth+1, isDirectColonJSONWrapperKey(keyStr), enclosingMasks)...)
 				p = subEnd
 			default:
 				for p < end-1 && line[p] != ',' {
