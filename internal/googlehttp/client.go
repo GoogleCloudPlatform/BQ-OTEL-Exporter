@@ -33,6 +33,7 @@ import (
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/auth/httptransport"
+	"golang.org/x/oauth2/google"
 	"google.golang.org/api/option"
 	"google.golang.org/api/option/internaloption"
 	htransport "google.golang.org/api/transport/http"
@@ -95,6 +96,17 @@ var errCredentialsFileChanged = errors.New("file changed while opening")
 var errNoDefaultCredentials = errors.New("credentials: could not find default credentials. See https://cloud.google.com/docs/authentication/external/set-up-adc for more information")
 var errRelativeWellKnownCredentials = errors.New("refusing to read relative well-known credentials path")
 var errRelativeWellKnownCertificateConfig = errors.New("refusing to read relative well-known certificate config path")
+var errRelativeAmbientCertificateConfig = fmt.Errorf(
+	"%w (set an absolute HOME, set GOOGLE_API_CERTIFICATE_CONFIG, or set GOOGLE_API_USE_CLIENT_CERTIFICATE=false)",
+	errRelativeWellKnownCertificateConfig,
+)
+var errRelativeDefaultCertificateConfig = fmt.Errorf(
+	"%w (set an absolute HOME or GOOGLE_API_CERTIFICATE_CONFIG)",
+	errRelativeWellKnownCertificateConfig,
+)
+var errLegacyAuthLibUnsupported = errors.New(
+	"googlehttp: GOOGLE_API_GO_EXPERIMENTAL_DISABLE_NEW_AUTH_LIB is not supported with auth credentials; unset GOOGLE_API_GO_EXPERIMENTAL_DISABLE_NEW_AUTH_LIB",
+)
 
 // credentialsStatError marks an error from the initial pre-open Stat of a
 // credentials path before the file is known to be an existing regular file.
@@ -164,7 +176,7 @@ func CredentialsWithPolicy(
 func CredentialsForUniverseWithoutAmbientClientCert(
 	detect credentials.DetectOptions, data []byte, policy CredentialsPolicy, clientUniverse string,
 ) (*auth.Credentials, func(), error) {
-	return credentialsForUniverse(detect, data, policy, clientUniverse, false)
+	return credentialsForUniverse(detect, data, policy, clientUniverse, false, nil)
 }
 
 // CredentialsForUniverse is CredentialsWithPolicy for clients whose universe
@@ -176,7 +188,7 @@ func CredentialsForUniverseWithoutAmbientClientCert(
 func CredentialsForUniverse(
 	detect credentials.DetectOptions, data []byte, policy CredentialsPolicy, clientUniverse string,
 ) (*auth.Credentials, func(), error) {
-	return credentialsForUniverse(detect, data, policy, clientUniverse, true)
+	return credentialsForUniverse(detect, data, policy, clientUniverse, true, nil)
 }
 
 func canonicalUniverseDomain(u string) string {
@@ -205,14 +217,14 @@ func shouldSuppressAmbientDefaultCert(universe string) (bool, error) {
 	}
 	rawCertCfg := rawWellKnownCertificateConfigFile()
 	if set && enabled {
-		return false, credentialsPathError("open", rawCertCfg, errRelativeWellKnownCertificateConfig)
+		return false, credentialsPathError("open", rawCertCfg, errRelativeAmbientCertificateConfig)
 	}
 	canonUniverse := canonicalUniverseDomain(universe)
 	if canonUniverse != "" && canonUniverse != "googleapis.com" {
 		return true, nil
 	}
 	if _, err := lstatCredentialsFile(rawCertCfg); err == nil || !isMissingCredentialsPath(err) {
-		return false, credentialsPathError("open", rawCertCfg, errRelativeWellKnownCertificateConfig)
+		return false, credentialsPathError("open", rawCertCfg, errRelativeAmbientCertificateConfig)
 	}
 	return true, nil
 }
@@ -220,16 +232,6 @@ func shouldSuppressAmbientDefaultCert(universe string) (bool, error) {
 //nolint:staticcheck // Inspecting deprecated upstream field to resolve embedded universe_domain before ambient cert discovery.
 func peekDetectCredentialsJSON(detect *credentials.DetectOptions) []byte {
 	return detect.CredentialsJSON
-}
-
-func topLevelUniverseDomain(data []byte) string {
-	var doc struct {
-		UniverseDomain string `json:"universe_domain"`
-	}
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return ""
-	}
-	return doc.UniverseDomain
 }
 
 func embeddedUniverseDomain(data []byte) (string, error) {
@@ -268,7 +270,8 @@ func embeddedUniverseDomain(data []byte) (string, error) {
 }
 
 func credentialsForUniverse(
-	detect credentials.DetectOptions, data []byte, policy CredentialsPolicy, clientUniverse string, resolveAmbientClientCert bool,
+	detect credentials.DetectOptions, data []byte, policy CredentialsPolicy, clientUniverse string,
+	resolveAmbientClientCert bool, explicitCertSource option.ClientCertSource,
 ) (*auth.Credentials, func(), error) {
 	base, err := newBase()
 	if err != nil {
@@ -277,9 +280,11 @@ func credentialsForUniverse(
 	origTokenURL := detect.TokenURL
 	ambientClientCertAttached := false
 	ambientClientCertForced := false
-	if resolveAmbientClientCert {
-		// Let the auth library resolve ambient certificate configuration, then
-		// retain the pool ourselves rather than letting credential detection
+	explicitClientCertAttached := false
+	if explicitCertSource != nil || resolveAmbientClientCert {
+		// Let the auth library resolve ambient certificate configuration, or attach
+		// an explicit option.WithClientCertSource on the default universe, while
+		// retaining the pool ourselves rather than letting credential detection
 		// allocate an inaccessible token transport.
 		authUniverse := detect.UniverseDomain
 		if authUniverse == "" {
@@ -300,37 +305,47 @@ func credentialsForUniverse(
 			}
 		}
 		authUniverse = canonicalUniverseDomain(authUniverse)
-		suppressAmbientCert, err := shouldSuppressAmbientDefaultCert(authUniverse)
-		if err != nil {
-			base.CloseIdleConnections()
-			return nil, nil, err
-		}
-		if !suppressAmbientCert {
-			opts := &httptransport.Options{
-				DisableAuthentication: true,
-				BaseRoundTripper:      base,
-				UniverseDomain:        authUniverse,
-				// Supply a non-empty endpoint so GOOGLE_API_USE_MTLS_ENDPOINT=always
-				// does not reject non-GDU credential construction before the caller
-				// selects its sovereign API endpoint; cert discovery still uses
-				// UniverseDomain.
-				Endpoint: "https://oauth2.googleapis.com",
+		if explicitCertSource != nil {
+			set, enabled := ambientClientCertEnvState()
+			if (!set || enabled) && (authUniverse == "" || authUniverse == "googleapis.com") {
+				base.TLSClientConfig = CloneTLSConfigWithFloor(base.TLSClientConfig)
+				base.TLSClientConfig.GetClientCertificate = explicitCertSource
+				detect.TokenURL = credentials.GoogleMTLSTokenURL
+				explicitClientCertAttached = true
 			}
-			if _, err := newAuthHTTPClient(opts); err != nil {
+		} else {
+			suppressAmbientCert, err := shouldSuppressAmbientDefaultCert(authUniverse)
+			if err != nil {
 				base.CloseIdleConnections()
 				return nil, nil, err
 			}
-			if opts.ClientCertProvider != nil {
-				if authUniverse != "" && authUniverse != "googleapis.com" {
-					base.CloseIdleConnections()
-					return nil, nil, fmt.Errorf("mTLS client certificate is not supported for universe domain %q", authUniverse)
+			if !suppressAmbientCert {
+				opts := &httptransport.Options{
+					DisableAuthentication: true,
+					BaseRoundTripper:      base,
+					UniverseDomain:        authUniverse,
+					// Supply a non-empty endpoint so GOOGLE_API_USE_MTLS_ENDPOINT=always
+					// does not reject non-GDU credential construction before the caller
+					// selects its sovereign API endpoint; cert discovery still uses
+					// UniverseDomain.
+					Endpoint: "https://oauth2.googleapis.com",
 				}
-				base.TLSClientConfig = CloneTLSConfigWithFloor(base.TLSClientConfig)
-				base.TLSClientConfig.GetClientCertificate = opts.ClientCertProvider
-				detect.TokenURL = credentials.GoogleMTLSTokenURL
-				ambientClientCertAttached = true
-				set, enabled := ambientClientCertEnvState()
-				ambientClientCertForced = set && enabled
+				if _, err := newAuthHTTPClient(opts); err != nil {
+					base.CloseIdleConnections()
+					return nil, nil, err
+				}
+				if opts.ClientCertProvider != nil {
+					if authUniverse != "" && authUniverse != "googleapis.com" {
+						base.CloseIdleConnections()
+						return nil, nil, fmt.Errorf("mTLS client certificate is not supported for universe domain %q", authUniverse)
+					}
+					base.TLSClientConfig = CloneTLSConfigWithFloor(base.TLSClientConfig)
+					base.TLSClientConfig.GetClientCertificate = opts.ClientCertProvider
+					detect.TokenURL = credentials.GoogleMTLSTokenURL
+					ambientClientCertAttached = true
+					set, enabled := ambientClientCertEnvState()
+					ambientClientCertForced = set && enabled
+				}
 			}
 		}
 	}
@@ -348,14 +363,15 @@ func credentialsForUniverse(
 	// Resolve ADC when the API constructor first asks for a credential
 	// property. Merely rendering client options must not consult ADC.
 	lazy := &lazyCredentials{
-		detect:                    detect,
-		data:                      data,
-		policy:                    policy,
-		clientUniverse:            clientUniverse,
-		baseTransport:             base,
-		origTokenURL:              origTokenURL,
-		ambientClientCertAttached: ambientClientCertAttached,
-		ambientClientCertForced:   ambientClientCertForced,
+		detect:                     detect,
+		data:                       data,
+		policy:                     policy,
+		clientUniverse:             clientUniverse,
+		baseTransport:              base,
+		origTokenURL:               origTokenURL,
+		ambientClientCertAttached:  ambientClientCertAttached,
+		ambientClientCertForced:    ambientClientCertForced,
+		explicitClientCertAttached: explicitClientCertAttached,
 	}
 	creds := auth.NewCredentials(&auth.CredentialsOptions{
 		TokenProvider:          auth.NewCachedTokenProvider(lazy, &auth.CachedTokenProviderOptions{DisableAsyncRefresh: true}),
@@ -368,18 +384,19 @@ func credentialsForUniverse(
 }
 
 type lazyCredentials struct {
-	closeTokenConnections     bool
-	once                      sync.Once
-	detect                    credentials.DetectOptions
-	data                      []byte
-	policy                    CredentialsPolicy
-	clientUniverse            string
-	baseTransport             *http.Transport
-	origTokenURL              string
-	ambientClientCertAttached bool
-	ambientClientCertForced   bool
-	creds                     *auth.Credentials
-	err                       error
+	closeTokenConnections      bool
+	once                       sync.Once
+	detect                     credentials.DetectOptions
+	data                       []byte
+	policy                     CredentialsPolicy
+	clientUniverse             string
+	baseTransport              *http.Transport
+	origTokenURL               string
+	ambientClientCertAttached  bool
+	ambientClientCertForced    bool
+	explicitClientCertAttached bool
+	creds                      *auth.Credentials
+	err                        error
 }
 
 // takeDetectCredentialsOverrides extracts and clears caller-supplied
@@ -485,10 +502,12 @@ func (l *lazyCredentials) load() (*auth.Credentials, error) {
 				l.err = err
 				return
 			}
-			if l.ambientClientCertAttached && loadedUniverse != "" && loadedUniverse != "googleapis.com" {
-				if set, enabled := ambientClientCertEnvState(); l.ambientClientCertForced || (set && enabled) {
-					l.err = fmt.Errorf("mTLS client certificate is not supported for universe domain %q", loadedUniverse)
-					return
+			if (l.ambientClientCertAttached || l.explicitClientCertAttached) && loadedUniverse != "" && loadedUniverse != "googleapis.com" {
+				if l.ambientClientCertAttached {
+					if set, enabled := ambientClientCertEnvState(); l.ambientClientCertForced || (set && enabled) {
+						l.err = fmt.Errorf("mTLS client certificate is not supported for universe domain %q", loadedUniverse)
+						return
+					}
 				}
 				if l.baseTransport != nil && l.baseTransport.TLSClientConfig != nil {
 					tlsCfg := CloneTLSConfigWithFloor(l.baseTransport.TLSClientConfig)
@@ -506,7 +525,7 @@ func (l *lazyCredentials) load() (*auth.Credentials, error) {
 			rewroteLeafCert := false
 			if certInfo.hasCertificate {
 				if certInfo.usesDefaultConfig && os.Getenv("GOOGLE_API_CERTIFICATE_CONFIG") == "" && WellKnownCredentialsFile() == "" {
-					l.err = credentialsPathError("open", rawWellKnownCertificateConfigFile(), errRelativeWellKnownCertificateConfig)
+					l.err = credentialsPathError("open", rawWellKnownCertificateConfigFile(), errRelativeDefaultCertificateConfig)
 					return
 				}
 				l.closeTokenConnections = true
@@ -534,7 +553,7 @@ func (l *lazyCredentials) load() (*auth.Credentials, error) {
 			}
 			loadDetect := l.detect
 			if header.Type == credentials.ImpersonatedServiceAccount &&
-				loadDetect.UniverseDomain == "" && loadedUniverse != "" && topLevelUniverseDomain(data) == "" {
+				loadDetect.UniverseDomain == "" && loadedUniverse != "" {
 				loadDetect.UniverseDomain = loadedUniverse
 			}
 			creds, err := credentials.NewCredentialsFromJSON(header.Type, loadData, &loadDetect)
@@ -634,7 +653,7 @@ func resolveDefaultCertificateConfigPath() (string, error) {
 		return envPath, nil
 	}
 	if WellKnownCredentialsFile() == "" {
-		return "", credentialsPathError("open", rawWellKnownCertificateConfigFile(), errRelativeWellKnownCertificateConfig)
+		return "", credentialsPathError("open", rawWellKnownCertificateConfigFile(), errRelativeDefaultCertificateConfig)
 	}
 	return rawWellKnownCertificateConfigFile(), nil
 }
@@ -1019,18 +1038,74 @@ func configuredUniverseDomain(opts []option.ClientOption) string {
 	return universe
 }
 
-func hasAuthOption(opts []option.ClientOption) bool {
-	for _, opt := range opts {
-		if typ := reflect.TypeOf(opt); typ != nil {
-			switch typ.Name() {
-			case "withoutAuthentication", "withAuthCredentials", "withTokenSource",
-				"withCredFile", "withAuthCredentialsFile", "withCredentialsJSON",
-				"withAuthCredentialsJSON", "withCredentials", "withAPIKey":
-				return true
-			}
+func applyDialSettings(scopes []string, opts []option.ClientOption) (reflect.Value, bool) {
+	applyRef := reflect.ValueOf(internaloption.SkipDialSettingsValidation()).MethodByName("Apply")
+	if !applyRef.IsValid() || applyRef.Type().NumIn() != 1 || applyRef.Type().In(0).Kind() != reflect.Pointer {
+		return reflect.Value{}, false
+	}
+	dsPtr := reflect.New(applyRef.Type().In(0).Elem())
+	if len(scopes) > 0 {
+		if m := reflect.ValueOf(option.WithScopes(scopes...)).MethodByName("Apply"); m.IsValid() && m.Type().NumIn() == 1 && m.Type().In(0) == dsPtr.Type() {
+			m.Call([]reflect.Value{dsPtr})
 		}
 	}
-	return false
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		if m := reflect.ValueOf(opt).MethodByName("Apply"); m.IsValid() && m.Type().NumIn() == 1 && m.Type().In(0) == dsPtr.Type() {
+			m.Call([]reflect.Value{dsPtr})
+		}
+	}
+	return dsPtr.Elem(), true
+}
+
+func dialSettingsBoolField(dsVal reflect.Value, name string) bool {
+	f := dsVal.FieldByName(name)
+	return f.IsValid() && f.Kind() == reflect.Bool && f.Bool()
+}
+
+func dialSettingsStringField(dsVal reflect.Value, name string) string {
+	f := dsVal.FieldByName(name)
+	if f.IsValid() && f.Kind() == reflect.String {
+		return f.String()
+	}
+	return ""
+}
+
+func dialSettingsBytesField(dsVal reflect.Value, name string) []byte {
+	f := dsVal.FieldByName(name)
+	if f.IsValid() && f.Kind() == reflect.Slice && f.Type().Elem().Kind() == reflect.Uint8 {
+		return f.Bytes()
+	}
+	return nil
+}
+
+func dialSettingsNonNilField(dsVal reflect.Value, name string) bool {
+	f := dsVal.FieldByName(name)
+	return f.IsValid() && !f.IsNil()
+}
+
+func dialSettingsHasCredentialDetect(dsVal reflect.Value) bool {
+	return dialSettingsStringField(dsVal, "AuthCredentialsFile") != "" ||
+		len(dialSettingsBytesField(dsVal, "AuthCredentialsJSON")) > 0 ||
+		dialSettingsStringField(dsVal, "CredentialsFile") != "" ||
+		len(dialSettingsBytesField(dsVal, "CredentialsJSON")) > 0
+}
+
+func hasAuthOption(opts []option.ClientOption) bool {
+	dsVal, ok := applyDialSettings(nil, opts)
+	if !ok {
+		return false
+	}
+	return dialSettingsBoolField(dsVal, "NoAuth") ||
+		dialSettingsStringField(dsVal, "APIKey") != "" ||
+		dialSettingsNonNilField(dsVal, "TokenSource") ||
+		dialSettingsNonNilField(dsVal, "Credentials") ||
+		dialSettingsNonNilField(dsVal, "InternalCredentials") ||
+		dialSettingsNonNilField(dsVal, "AuthCredentials") ||
+		dialSettingsNonNilField(dsVal, "ImpersonationConfig") ||
+		dialSettingsHasCredentialDetect(dsVal)
 }
 
 type withoutAmbientClientCert struct {
@@ -1183,22 +1258,28 @@ func newClientWithOptions(
 	}
 	closeAuth := func() {}
 	if !hasAuthOption(opts) {
+		if isNewAuthLibraryDisabled() {
+			return nil, "", nil, errLegacyAuthLibUnsupported
+		}
 		// Leave DetectOptions.UniverseDomain empty so service_account,
 		// external_account, impersonated_service_account, and ambient ADC keep
 		// their declared universe_domain. The API transport then fails closed,
 		// before sending a token, when it differs from the configured universe.
 		// The credentials also check metadata server tokens against a
 		// configured universe domain themselves.
+		resolveAmbientCert, explicitCert := tokenClientCertOptions(opts)
 		creds, cleanup, err := credentialsForUniverse(
 			credentials.DetectOptions{Scopes: scopes, UseSelfSignedJWT: true},
 			nil, nil, configuredUniverseDomain(opts),
-			explicitClientCertSource(opts) == nil && !hasWithoutAmbientClientCert(opts) && !hasExplicitClientCertSourceOption(opts),
+			resolveAmbientCert, explicitCert,
 		)
 		if err != nil {
 			return nil, "", nil, err
 		}
 		closeAuth = cleanup
-		opts = append([]option.ClientOption{option.WithAuthCredentials(creds)}, opts...)
+		// Strip nil WithAuthCredentials options and append after caller options so
+		// a no-op option.WithAuthCredentials(nil) in opts cannot clear AuthCredentials.
+		opts = append(stripNilAuthCredentialsOptions(opts), option.WithAuthCredentials(creds))
 	} else if hasCredentialDetectOption(opts) {
 		resolvedOpts, cleanup, err := resolveRawCredentialOptions(scopes, opts)
 		if err != nil {
@@ -1244,6 +1325,12 @@ func newClientWithOptions(
 		}
 	}
 	transportOpts := TransportOptionsWithExplicitClientCert(allOpts)
+	if isNewAuthLibraryDisabled() {
+		if dsVal, ok := applyDialSettings(nil, transportOpts); ok && dialSettingsNonNilField(dsVal, "AuthCredentials") {
+			cleanup()
+			return nil, "", nil, errLegacyAuthLibUnsupported
+		}
+	}
 	rt, err := newAPITransport(ctx, base, transportOpts...)
 	if err != nil {
 		cleanup()
@@ -1448,12 +1535,11 @@ func isCredentialDetectOption(opt option.ClientOption) bool {
 }
 
 func hasCredentialDetectOption(opts []option.ClientOption) bool {
-	for _, opt := range opts {
-		if isCredentialDetectOption(opt) {
-			return true
-		}
+	dsVal, ok := applyDialSettings(nil, opts)
+	if !ok {
+		return false
 	}
-	return false
+	return dialSettingsHasCredentialDetect(dsVal)
 }
 
 func checkDeclaredCredentialType(data []byte, expected credentials.CredType) error {
@@ -1480,42 +1566,9 @@ func checkDeclaredCredentialType(data []byte, expected credentials.CredType) err
 // exchanges. Conflicting or multi-credential option combinations are left
 // untouched so DialSettings.Validate produces its standard error.
 func resolveRawCredentialOptions(scopes []string, opts []option.ClientOption) ([]option.ClientOption, func(), error) {
-	applyRef := reflect.ValueOf(internaloption.SkipDialSettingsValidation()).MethodByName("Apply")
-	if !applyRef.IsValid() || applyRef.Type().NumIn() != 1 || applyRef.Type().In(0).Kind() != reflect.Pointer {
+	dsVal, ok := applyDialSettings(scopes, opts)
+	if !ok {
 		return opts, nil, nil
-	}
-	dsPtr := reflect.New(applyRef.Type().In(0).Elem())
-	if len(scopes) > 0 {
-		if m := reflect.ValueOf(option.WithScopes(scopes...)).MethodByName("Apply"); m.IsValid() && m.Type().NumIn() == 1 && m.Type().In(0) == dsPtr.Type() {
-			m.Call([]reflect.Value{dsPtr})
-		}
-	}
-	for _, opt := range opts {
-		if opt == nil {
-			continue
-		}
-		if m := reflect.ValueOf(opt).MethodByName("Apply"); m.IsValid() && m.Type().NumIn() == 1 && m.Type().In(0) == dsPtr.Type() {
-			m.Call([]reflect.Value{dsPtr})
-		}
-	}
-	dsVal := dsPtr.Elem()
-	boolField := func(name string) bool {
-		f := dsVal.FieldByName(name)
-		return f.IsValid() && f.Kind() == reflect.Bool && f.Bool()
-	}
-	strField := func(name string) string {
-		f := dsVal.FieldByName(name)
-		if f.IsValid() && f.Kind() == reflect.String {
-			return f.String()
-		}
-		return ""
-	}
-	bytesField := func(name string) []byte {
-		f := dsVal.FieldByName(name)
-		if f.IsValid() && f.Kind() == reflect.Slice && f.Type().Elem().Kind() == reflect.Uint8 {
-			return f.Bytes()
-		}
-		return nil
 	}
 	strSliceField := func(name string) []string {
 		f := dsVal.FieldByName(name)
@@ -1525,21 +1578,17 @@ func resolveRawCredentialOptions(scopes []string, opts []option.ClientOption) ([
 		}
 		return nil
 	}
-	nonNilField := func(name string) bool {
-		f := dsVal.FieldByName(name)
-		return f.IsValid() && !f.IsNil()
-	}
 	// Preserve upstream validation and precedence when any other auth option is set.
-	if boolField("NoAuth") || strField("APIKey") != "" ||
-		nonNilField("TokenSource") || nonNilField("Credentials") ||
-		nonNilField("InternalCredentials") || nonNilField("AuthCredentials") ||
-		nonNilField("ImpersonationConfig") {
+	if dialSettingsBoolField(dsVal, "NoAuth") || dialSettingsStringField(dsVal, "APIKey") != "" ||
+		dialSettingsNonNilField(dsVal, "TokenSource") || dialSettingsNonNilField(dsVal, "Credentials") ||
+		dialSettingsNonNilField(dsVal, "InternalCredentials") || dialSettingsNonNilField(dsVal, "AuthCredentials") ||
+		dialSettingsNonNilField(dsVal, "ImpersonationConfig") {
 		return opts, nil, nil
 	}
-	authJSON := bytesField("AuthCredentialsJSON")
-	authFile := strField("AuthCredentialsFile")
-	credJSON := bytesField("CredentialsJSON")
-	credFile := strField("CredentialsFile")
+	authJSON := dialSettingsBytesField(dsVal, "AuthCredentialsJSON")
+	authFile := dialSettingsStringField(dsVal, "AuthCredentialsFile")
+	credJSON := dialSettingsBytesField(dsVal, "CredentialsJSON")
+	credFile := dialSettingsStringField(dsVal, "CredentialsFile")
 	rawCount := 0
 	if len(authJSON) > 0 {
 		rawCount++
@@ -1558,8 +1607,11 @@ func resolveRawCredentialOptions(scopes []string, opts []option.ClientOption) ([
 	}
 	effectiveScopes := slices.Clone(strSliceField("Scopes"))
 	audiences := strSliceField("Audiences")
-	if !boolField("SkipValidation") && len(effectiveScopes) > 0 && len(audiences) > 0 {
+	if !dialSettingsBoolField(dsVal, "SkipValidation") && len(effectiveScopes) > 0 && len(audiences) > 0 {
 		return opts, nil, nil
+	}
+	if isNewAuthLibraryDisabled() {
+		return nil, nil, errLegacyAuthLibUnsupported
 	}
 
 	var (
@@ -1572,14 +1624,14 @@ func resolveRawCredentialOptions(scopes []string, opts []option.ClientOption) ([
 	case len(authJSON) > 0:
 		rawJSON = slices.Clone(authJSON)
 		checkType = true
-		expected = credentials.CredType(strField("AuthCredentialsType"))
+		expected = credentials.CredType(dialSettingsStringField(dsVal, "AuthCredentialsType"))
 	case authFile != "":
 		rawJSON, err = readBoundedCredentialsFile(authFile)
 		if err != nil {
 			return nil, nil, fmt.Errorf("cannot read credentials file: %w", err)
 		}
 		checkType = true
-		expected = credentials.CredType(strField("AuthCredentialsType"))
+		expected = credentials.CredType(dialSettingsStringField(dsVal, "AuthCredentialsType"))
 	case len(credJSON) > 0:
 		rawJSON = slices.Clone(credJSON)
 	case credFile != "":
@@ -1604,7 +1656,7 @@ func resolveRawCredentialOptions(scopes []string, opts []option.ClientOption) ([
 		}
 	}
 	if len(effectiveScopes) == 0 && aud == "" {
-		aud = strField("DefaultAudience")
+		aud = dialSettingsStringField(dsVal, "DefaultAudience")
 	}
 	var logger *slog.Logger
 	if f := dsVal.FieldByName("Logger"); f.IsValid() && f.CanInterface() {
@@ -1612,7 +1664,7 @@ func resolveRawCredentialOptions(scopes []string, opts []option.ClientOption) ([
 	}
 	clientUniverse := configuredUniverseDomain(opts)
 	canonUniverse := canonicalUniverseDomain(clientUniverse)
-	useSelfSignedJWT := boolField("EnableJwtWithScope") || aud != "" ||
+	useSelfSignedJWT := dialSettingsBoolField(dsVal, "EnableJwtWithScope") || aud != "" ||
 		(canonUniverse != "" && canonUniverse != "googleapis.com")
 	detect := credentials.DetectOptions{
 		Scopes:           effectiveScopes,
@@ -1620,20 +1672,21 @@ func resolveRawCredentialOptions(scopes []string, opts []option.ClientOption) ([
 		UseSelfSignedJWT: useSelfSignedJWT,
 		Logger:           logger,
 	}
-	resolveAmbientCert := explicitClientCertSource(opts) == nil &&
-		!hasWithoutAmbientClientCert(opts) && !hasExplicitClientCertSourceOption(opts)
-	creds, cleanup, err := credentialsForUniverse(detect, rawJSON, nil, clientUniverse, resolveAmbientCert)
+	resolveAmbientCert, explicitCert := tokenClientCertOptions(opts)
+	creds, cleanup, err := credentialsForUniverse(detect, rawJSON, nil, clientUniverse, resolveAmbientCert, explicitCert)
 	if err != nil {
 		return nil, nil, err
 	}
 	filtered := make([]option.ClientOption, 0, len(opts)+1)
-	filtered = append(filtered, option.WithAuthCredentials(creds))
 	for _, opt := range opts {
-		if isCredentialDetectOption(opt) {
+		if isCredentialDetectOption(opt) || isNilAuthCredentialsOption(opt) {
 			continue
 		}
 		filtered = append(filtered, opt)
 	}
+	// Append after caller options so a trailing option.WithAuthCredentials(nil)
+	// cannot overwrite the resolved credentials.
+	filtered = append(filtered, option.WithAuthCredentials(creds))
 	return filtered, cleanup, nil
 }
 
@@ -1733,17 +1786,93 @@ func wrapCanonicalGDUCredentials(creds *auth.Credentials) *auth.Credentials {
 	})
 }
 
+func isNilAuthCredentialsOption(opt option.ClientOption) bool {
+	creds, ok := extractAuthCredentialsOption(opt)
+	return ok && creds == nil
+}
+
+func stripNilAuthCredentialsOptions(opts []option.ClientOption) []option.ClientOption {
+	filtered := make([]option.ClientOption, 0, len(opts)+1)
+	for _, opt := range opts {
+		if isNilAuthCredentialsOption(opt) {
+			continue
+		}
+		filtered = append(filtered, opt)
+	}
+	return filtered
+}
+
+func extractLegacyCredentialsOption(opt option.ClientOption) (creds *google.Credentials, internalOpt bool, ok bool) {
+	if opt == nil {
+		return nil, false, false
+	}
+	typ := reflect.TypeOf(opt)
+	if typ == nil || typ.Kind() != reflect.Pointer || typ.Elem().Name() != "withCreds" {
+		return nil, false, false
+	}
+	switch typ.Elem().PkgPath() {
+	case "google.golang.org/api/option":
+		internalOpt = false
+	case "google.golang.org/api/option/internaloption":
+		internalOpt = true
+	default:
+		return nil, false, false
+	}
+	dsVal, applied := applyDialSettings(nil, []option.ClientOption{opt})
+	if !applied {
+		return nil, false, false
+	}
+	fieldName := "Credentials"
+	if internalOpt {
+		fieldName = "InternalCredentials"
+	}
+	field := dsVal.FieldByName(fieldName)
+	if !field.IsValid() {
+		return nil, false, false
+	}
+	creds, _ = field.Interface().(*google.Credentials)
+	return creds, internalOpt, true
+}
+
+func wrapCanonicalGDULegacyCredentials(creds *google.Credentials) *google.Credentials {
+	if creds == nil {
+		return nil
+	}
+	return &google.Credentials{
+		ProjectID:   creds.ProjectID,
+		TokenSource: creds.TokenSource,
+		JSON:        creds.JSON,
+		UniverseDomainProvider: func() (string, error) {
+			u, err := creds.GetUniverseDomain()
+			if err != nil {
+				return "", err
+			}
+			return canonicalUniverseDomain(u), nil
+		},
+	}
+}
+
 func canonicalizeGDUAuthCredentials(opts []option.ClientOption) []option.ClientOption {
 	var out []option.ClientOption
 	for i, opt := range opts {
-		creds, ok := extractAuthCredentialsOption(opt)
-		if !ok || creds == nil {
+		if creds, ok := extractAuthCredentialsOption(opt); ok && creds != nil {
+			if out == nil {
+				out = append([]option.ClientOption(nil), opts...)
+			}
+			out[i] = option.WithAuthCredentials(wrapCanonicalGDUCredentials(creds))
 			continue
 		}
-		if out == nil {
-			out = append([]option.ClientOption(nil), opts...)
+		if gCreds, internalOpt, ok := extractLegacyCredentialsOption(opt); ok && gCreds != nil {
+			if out == nil {
+				out = append([]option.ClientOption(nil), opts...)
+			}
+			wrapped := wrapCanonicalGDULegacyCredentials(gCreds)
+			if internalOpt {
+				out[i] = internaloption.WithCredentials(wrapped)
+			} else {
+				out[i] = option.WithCredentials(wrapped)
+			}
 		}
-		out[i] = option.WithAuthCredentials(wrapCanonicalGDUCredentials(creds))
 	}
 	if out == nil {
 		return opts
@@ -1776,14 +1905,33 @@ func extractClientCertSourceOption(opt option.ClientOption) (option.ClientCertSo
 	return source, true
 }
 
-func hasExplicitClientCertSourceOption(opts []option.ClientOption) bool {
+func isNewAuthLibraryDisabled() bool {
+	b, err := strconv.ParseBool(os.Getenv("GOOGLE_API_GO_EXPERIMENTAL_DISABLE_NEW_AUTH_LIB"))
+	return err == nil && b
+}
+
+func explicitClientCertSourceOption(opts []option.ClientOption) option.ClientCertSource {
 	var last option.ClientCertSource
 	for _, opt := range opts {
 		if source, ok := extractClientCertSourceOption(opt); ok {
 			last = source
 		}
 	}
-	return last != nil
+	return last
+}
+
+func hasExplicitClientCertSourceOption(opts []option.ClientOption) bool {
+	return explicitClientCertSourceOption(opts) != nil
+}
+
+func tokenClientCertOptions(opts []option.ClientOption) (resolveAmbientCert bool, explicitCert option.ClientCertSource) {
+	if explicitClientCertSource(opts) != nil || hasWithoutAmbientClientCert(opts) {
+		return false, nil
+	}
+	if src := explicitClientCertSourceOption(opts); src != nil {
+		return false, src
+	}
+	return true, nil
 }
 
 // configureAPICertificate resolves the provider before auth middleware wraps the

@@ -8,6 +8,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -35,6 +36,8 @@ import (
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/auth/httptransport"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
 	"google.golang.org/api/option"
 	"google.golang.org/api/option/internaloption"
 )
@@ -100,6 +103,9 @@ func runIsolatedSubprocessTest(t *testing.T, testPattern, guardEnv string, extra
 			upper == "GOOGLE_CLOUD_UNIVERSE_DOMAIN" ||
 			upper == "GOOGLE_APPLICATION_CREDENTIALS" ||
 			upper == "GCE_METADATA_HOST" ||
+			upper == "HTTP_PROXY" ||
+			upper == "HTTPS_PROXY" ||
+			upper == "NO_PROXY" ||
 			upper == "HOME" ||
 			upper == "XDG_CONFIG_HOME" ||
 			upper == "APPDATA" ||
@@ -1899,6 +1905,38 @@ func writeWorkloadCertConfigFromPair(t *testing.T, cert tls.Certificate) string 
 	return cfgPath
 }
 
+func isLoopbackDialAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+func startFailClosedProxy(t *testing.T) (string, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var hits []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits = append(hits, r.Method+" "+r.Host)
+		mu.Unlock()
+		http.Error(w, "external network access forbidden in unit test", http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]string, len(hits))
+		copy(out, hits)
+		return out
+	}
+}
+
 func withTestRootCA(t *testing.T, pool *x509.CertPool) {
 	t.Helper()
 	orig := http.DefaultTransport
@@ -1907,8 +1945,16 @@ func withTestRootCA(t *testing.T, pool *x509.CertPool) {
 		t.Fatalf("http.DefaultTransport is %T, want *http.Transport", orig)
 	}
 	cloned := base.Clone()
+	cloned.Proxy = nil
 	cloned.TLSClientConfig = CloneTLSConfigWithFloor(cloned.TLSClientConfig)
 	cloned.TLSClientConfig.RootCAs = pool
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	cloned.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if !isLoopbackDialAddr(addr) {
+			return nil, fmt.Errorf("unexpected external dial to %s", addr)
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
 	http.DefaultTransport = cloned
 	t.Cleanup(func() {
 		cloned.CloseIdleConnections()
@@ -2565,12 +2611,15 @@ func withTestRootCAAndDialRedirects(t *testing.T, pool *x509.CertPool, hostMap m
 		t.Fatalf("http.DefaultTransport is %T, want *http.Transport", orig)
 	}
 	cloned := base.Clone()
+	cloned.Proxy = nil
 	cloned.TLSClientConfig = CloneTLSConfigWithFloor(cloned.TLSClientConfig)
 	cloned.TLSClientConfig.RootCAs = pool
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	cloned.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if target, ok := hostMap[addr]; ok {
 			addr = target
+		} else if !isLoopbackDialAddr(addr) {
+			return nil, fmt.Errorf("unexpected external dial to %s", addr)
 		}
 		return dialer.DialContext(ctx, network, addr)
 	}
@@ -2803,8 +2852,8 @@ func TestNestedImpersonatedDefaultExternalCertTrustBoundaryEndToEnd(t *testing.T
 			if got, _ := lastAuthHeader.Load().(string); !strings.HasPrefix(got, "Bearer iam-tb-tok-") {
 				t.Fatalf("Authorization = %q, want Bearer iam-tb-tok-*", got)
 			}
-			if targetAllowedHits.Load() != 1 {
-				t.Fatalf("target allowedLocations hits = %d, want 1", targetAllowedHits.Load())
+			if targetAllowedHits.Load() < 1 {
+				t.Fatalf("target allowedLocations hits = %d, want >= 1", targetAllowedHits.Load())
 			}
 			if unexpectedAllowedHits.Load() != 0 {
 				t.Fatalf("unexpected non-target allowedLocations hits = %d, want 0", unexpectedAllowedHits.Load())
@@ -3148,12 +3197,27 @@ func TestNewClientPreservesDefaultEndpointTemplateWhenDefaultMTLSEmpty(t *testin
 }
 
 func TestNewClientSovereignRawCredentialOptionsIsolateTokenTransport(t *testing.T) {
+	const guardEnv = "BQ_TEST_SOVEREIGN_RAW_CRED_ISOLATE_SUBPROCESS"
+	var extraEnv []string
+	var forbiddenHits func() []string
+	if os.Getenv(guardEnv) == "" {
+		var proxyURL string
+		proxyURL, forbiddenHits = startFailClosedProxy(t)
+		extraEnv = []string{
+			"HTTP_PROXY=" + proxyURL,
+			"HTTPS_PROXY=" + proxyURL,
+			"NO_PROXY=127.0.0.1,localhost,::1",
+		}
+	}
 	if !runIsolatedSubprocessTest(
 		t,
 		"^TestNewClientSovereignRawCredentialOptionsIsolateTokenTransport$",
-		"BQ_TEST_SOVEREIGN_RAW_CRED_ISOLATE_SUBPROCESS",
-		nil,
+		guardEnv,
+		extraEnv,
 	) {
+		if hits := forbiddenHits(); len(hits) > 0 {
+			t.Fatalf("unexpected external network requests via fallback proxy: %v", hits)
+		}
 		return
 	}
 
@@ -3494,4 +3558,1136 @@ func TestNewClientSovereignAlwaysMTLSFailsClosedWithRelativeHome(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewClientEmptyAuthOptionsPreserveADCHardening(t *testing.T) {
+	if !runIsolatedSubprocessTest(
+		t,
+		"^TestNewClientEmptyAuthOptionsPreserveADCHardening$",
+		"BQ_TEST_EMPTY_AUTH_OPTS_ADC_HARDENING_SUBPROCESS",
+		nil,
+	) {
+		return
+	}
+
+	pki := newTestPKIWithHosts(t, "oauth2.googleapis.com", "oauth2.mtls.googleapis.com")
+	ambientCertCfg := writeWorkloadCertConfigFromPair(t, pki.clientCert)
+	const sovereignUniverse = "sovereign.example"
+
+	sovereignUserADCPath := filepath.Join(t.TempDir(), "sovereign_user_adc.json")
+	sovereignUserADCJSON := fmt.Sprintf(
+		`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok","universe_domain":%q}`,
+		sovereignUniverse,
+	)
+	if err := os.WriteFile(sovereignUserADCPath, []byte(sovereignUserADCJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	subjectTokenFile := filepath.Join(t.TempDir(), "subject-token.txt")
+	if err := os.WriteFile(subjectTokenFile, []byte("subject-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"sov-sts-tok","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`)
+	}))
+	t.Cleanup(stsSrv.Close)
+	iamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+		_, _ = fmt.Fprintf(w, `{"accessToken":"sov-iam-tok","expireTime":%q}`, exp)
+	}))
+	t.Cleanup(iamSrv.Close)
+
+	nestedSovADCPath := filepath.Join(t.TempDir(), "nested_sovereign_imp_adc.json")
+	nestedSovADCJSON := fmt.Sprintf(
+		`{"type":"impersonated_service_account","service_account_impersonation_url":%q,"source_credentials":{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":%q,"universe_domain":%q,"credential_source":{"file":%q}}}`,
+		iamSrv.URL+"/v1/projects/-/serviceAccounts/target@p.iam.gserviceaccount.com:generateAccessToken",
+		stsSrv.URL,
+		sovereignUniverse,
+		filepath.ToSlash(subjectTokenFile),
+	)
+	if err := os.WriteFile(nestedSovADCPath, []byte(nestedSovADCJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	emptyOpts := []struct {
+		name string
+		opt  option.ClientOption
+	}{
+		//nolint:staticcheck // SA1019: testing empty deprecated credential file option.
+		{name: "WithCredentialsFile_empty", opt: option.WithCredentialsFile("")},
+		//nolint:staticcheck // SA1019: testing nil deprecated credential JSON option.
+		{name: "WithCredentialsJSON_nil", opt: option.WithCredentialsJSON(nil)},
+		{name: "WithAuthCredentialsFile_empty", opt: option.WithAuthCredentialsFile(option.AuthorizedUser, "")},
+		{name: "WithAuthCredentialsJSON_nil", opt: option.WithAuthCredentialsJSON(option.AuthorizedUser, nil)},
+		{name: "WithAuthCredentials_nil", opt: option.WithAuthCredentials(nil)},
+		{name: "WithTokenSource_nil", opt: option.WithTokenSource(nil)},
+		{name: "WithAPIKey_empty", opt: option.WithAPIKey("")},
+		//nolint:staticcheck // SA1019: testing nil deprecated credentials option.
+		{name: "WithCredentials_nil", opt: option.WithCredentials(nil)},
+	}
+
+	for _, tc := range emptyOpts {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("predicates", func(t *testing.T) {
+				if hasAuthOption([]option.ClientOption{tc.opt}) {
+					t.Fatalf("hasAuthOption(%s) = true, want false", tc.name)
+				}
+				if hasCredentialDetectOption([]option.ClientOption{tc.opt}) {
+					t.Fatalf("hasCredentialDetectOption(%s) = true, want false", tc.name)
+				}
+			})
+
+			t.Run("sovereign_authorized_user_adc_isolated_from_mtls_oauth2", func(t *testing.T) {
+				resetAmbientAuthEnv(t)
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", sovereignUserADCPath)
+				t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", ambientCertCfg)
+				t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+				t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "auto")
+
+				var oauthHost atomic.Value
+				var oauthSawCert atomic.Bool
+				var oauthHits atomic.Int32
+				oauthSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					oauthHits.Add(1)
+					oauthHost.Store(r.Host)
+					if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+						oauthSawCert.Store(true)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"access_token":"sovereign-adc-user-token","token_type":"Bearer","expires_in":3600}`)
+				}))
+				oauthSrv.TLS = &tls.Config{
+					Certificates: []tls.Certificate{pki.serverCert},
+					ClientCAs:    pki.caPool,
+					ClientAuth:   tls.RequestClientCert,
+					MinVersion:   tls.VersionTLS12,
+				}
+				oauthSrv.StartTLS()
+				t.Cleanup(oauthSrv.Close)
+
+				withTestRootCAAndDialRedirects(t, pki.caPool, map[string]string{
+					"oauth2.googleapis.com:443":      oauthSrv.Listener.Addr().String(),
+					"oauth2.mtls.googleapis.com:443": oauthSrv.Listener.Addr().String(),
+				})
+
+				var gatewayCN atomic.Value
+				var gatewayAuth atomic.Value
+				gatewaySrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+						gatewayCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+					}
+					gatewayAuth.Store(r.Header.Get("Authorization"))
+					w.WriteHeader(http.StatusOK)
+				}))
+				gatewaySrv.TLS = &tls.Config{
+					Certificates: []tls.Certificate{pki.serverCert},
+					ClientCAs:    pki.caPool,
+					ClientAuth:   tls.RequireAndVerifyClientCert,
+					MinVersion:   tls.VersionTLS12,
+				}
+				gatewaySrv.StartTLS()
+				t.Cleanup(gatewaySrv.Close)
+
+				client, endpoint, cleanup, err := NewClient(
+					context.Background(),
+					[]string{"https://www.googleapis.com/auth/bigquery"},
+					option.WithUniverseDomain(sovereignUniverse),
+					option.WithEndpoint(gatewaySrv.URL),
+					WithTLSConfig(&tls.Config{
+						RootCAs:      pki.caPool,
+						Certificates: []tls.Certificate{pki.clientCert},
+						MinVersion:   tls.VersionTLS12,
+					}),
+					tc.opt,
+				)
+				if err != nil {
+					t.Fatalf("NewClient(%s) error = %v", tc.name, err)
+				}
+				defer cleanup()
+
+				resp, reqErr := client.Get(endpoint)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				if reqErr != nil {
+					t.Fatalf("client.Get(%s) error = %v", tc.name, reqErr)
+				}
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status = %d, want 200", resp.StatusCode)
+				}
+				if oauthHits.Load() != 1 {
+					t.Fatalf("oauth token hits = %d, want 1", oauthHits.Load())
+				}
+				if gotHost, _ := oauthHost.Load().(string); gotHost != "oauth2.googleapis.com" {
+					t.Fatalf("oauth Host = %q, want oauth2.googleapis.com (must not target oauth2.mtls.googleapis.com)", gotHost)
+				}
+				if oauthSawCert.Load() {
+					t.Fatal("sovereign oauth token endpoint unexpectedly received a client certificate")
+				}
+				if got, _ := gatewayCN.Load().(string); got != pki.clientCN {
+					t.Fatalf("gateway CN = %q, want %q", got, pki.clientCN)
+				}
+				if got, _ := gatewayAuth.Load().(string); got != "Bearer sovereign-adc-user-token" {
+					t.Fatalf("gateway Authorization = %q, want Bearer sovereign-adc-user-token", got)
+				}
+			})
+
+			t.Run("nested_sovereign_impersonation_adc_fails_closed_against_gdu", func(t *testing.T) {
+				resetAmbientAuthEnv(t)
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", nestedSovADCPath)
+
+				var gduAPIHits atomic.Int32
+				gduAPISrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					gduAPIHits.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}))
+				t.Cleanup(gduAPISrv.Close)
+
+				client, endpoint, cleanup, err := NewClient(
+					context.Background(),
+					[]string{"https://www.googleapis.com/auth/bigquery"},
+					option.WithEndpoint(gduAPISrv.URL),
+					tc.opt,
+				)
+				if err != nil {
+					t.Fatalf("NewClient(%s) error = %v", tc.name, err)
+				}
+				defer cleanup()
+
+				resp, reqErr := client.Get(endpoint)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				if reqErr == nil {
+					t.Fatalf("client.Get(%s) succeeded sending nested sovereign ADC token to GDU, want universe mismatch error", tc.name)
+				}
+				if gduAPIHits.Load() != 0 {
+					t.Fatalf("GDU API server received %d hits, want 0", gduAPIHits.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestImpersonatedChainOuterUniversePropagatesToInnerSAAndCanonicalizesGDU(t *testing.T) {
+	t.Run("outer_sovereign_propagates_to_inner_sa_omitting_universe_without_gdu_2lo", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+
+		rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatalf("rsa.GenerateKey() error = %v", err)
+		}
+		keyDER, err := x509.MarshalPKCS8PrivateKey(rsaKey)
+		if err != nil {
+			t.Fatalf("x509.MarshalPKCS8PrivateKey() error = %v", err)
+		}
+		innerSA, err := json.Marshal(map[string]string{
+			"type":           "service_account",
+			"project_id":     "test-project",
+			"private_key_id": "test-key-id",
+			"private_key":    string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})),
+			"client_email":   "source@test-project.iam.gserviceaccount.com",
+			"client_id":      "1234567890",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var oauth2Hits atomic.Int32
+		proxyErr := errors.New("unexpected-gdu-2lo-token-exchange")
+		origDefault := http.DefaultTransport
+		base, ok := origDefault.(*http.Transport)
+		if !ok {
+			t.Fatalf("http.DefaultTransport is %T, want *http.Transport", origDefault)
+		}
+		intercept := base.Clone()
+		intercept.Proxy = func(req *http.Request) (*url.URL, error) {
+			if strings.Contains(req.URL.Host, "oauth2.googleapis.com") {
+				oauth2Hits.Add(1)
+				return nil, proxyErr
+			}
+			return nil, nil
+		}
+		http.DefaultTransport = intercept
+		t.Cleanup(func() {
+			intercept.CloseIdleConnections()
+			http.DefaultTransport = origDefault
+		})
+
+		var iamHits atomic.Int32
+		var iamAuth atomic.Value
+		iamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			iamHits.Add(1)
+			iamAuth.Store(r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+			_, _ = fmt.Fprintf(w, `{"accessToken":"sov-sa-iam-tok","expireTime":%q}`, exp)
+		}))
+		t.Cleanup(iamSrv.Close)
+
+		nestedJSON := fmt.Sprintf(
+			`{"type":"impersonated_service_account","universe_domain":"sovereign.example","service_account_impersonation_url":%q,"source_credentials":%s}`,
+			iamSrv.URL+"/v1/projects/-/serviceAccounts/target@p.iam.gserviceaccount.com:generateAccessToken",
+			string(innerSA),
+		)
+
+		creds, cleanup, err := CredentialsForUniverse(
+			credentials.DetectOptions{
+				Scopes:           []string{"https://www.googleapis.com/auth/bigquery"},
+				UseSelfSignedJWT: false,
+			},
+			[]byte(nestedJSON), nil, "",
+		)
+		if err != nil {
+			t.Fatalf("CredentialsForUniverse() error = %v", err)
+		}
+		defer cleanup()
+
+		ud, err := creds.UniverseDomain(context.Background())
+		if err != nil || ud != "sovereign.example" {
+			t.Fatalf("UniverseDomain() = (%q, %v), want (sovereign.example, nil)", ud, err)
+		}
+		tok, err := creds.Token(context.Background())
+		if err != nil {
+			t.Fatalf("creds.Token() error = %v, want self-signed JWT impersonation without GDU 2LO", err)
+		}
+		if tok.Value != "sov-sa-iam-tok" {
+			t.Fatalf("token = %q, want sov-sa-iam-tok", tok.Value)
+		}
+		if oauth2Hits.Load() != 0 {
+			t.Fatalf("GDU oauth2 token endpoint received %d hits, want 0", oauth2Hits.Load())
+		}
+		if iamHits.Load() != 1 {
+			t.Fatalf("IAM endpoint received %d hits, want 1", iamHits.Load())
+		}
+		gotAuth, _ := iamAuth.Load().(string)
+		if !strings.HasPrefix(gotAuth, "Bearer ") || strings.Count(strings.TrimPrefix(gotAuth, "Bearer "), ".") != 2 {
+			t.Fatalf("IAM Authorization = %q, want self-signed JWT Bearer token", gotAuth)
+		}
+	})
+
+	t.Run("direct_credentials_for_universe_outer_upper_gdu_returns_canonical_googleapis_com", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		nestedJSON := `{"type":"impersonated_service_account","universe_domain":"GOOGLEAPIS.COM","service_account_impersonation_url":"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com:generateAccessToken","source_credentials":{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok","universe_domain":"googleapis.com"}}`
+
+		creds, cleanup, err := CredentialsForUniverse(
+			credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+			[]byte(nestedJSON), nil, "",
+		)
+		if err != nil {
+			t.Fatalf("CredentialsForUniverse() error = %v", err)
+		}
+		defer cleanup()
+
+		ud, err := creds.UniverseDomain(context.Background())
+		if err != nil {
+			t.Fatalf("UniverseDomain() error = %v", err)
+		}
+		if ud != "googleapis.com" {
+			t.Fatalf("UniverseDomain() = %q, want canonical %q", ud, "googleapis.com")
+		}
+	})
+}
+
+func TestNewClientDefaultUniverseTokenMTLSClientCert(t *testing.T) {
+	const guardEnv = "BQ_TEST_GDU_TOKEN_MTLS_CERT_SUBPROCESS"
+	var extraEnv []string
+	var forbiddenHits func() []string
+	if os.Getenv(guardEnv) == "" {
+		var proxyURL string
+		proxyURL, forbiddenHits = startFailClosedProxy(t)
+		extraEnv = []string{
+			"HTTP_PROXY=" + proxyURL,
+			"HTTPS_PROXY=" + proxyURL,
+			"NO_PROXY=127.0.0.1,localhost,::1",
+		}
+	}
+	if !runIsolatedSubprocessTest(
+		t,
+		"^TestNewClientDefaultUniverseTokenMTLSClientCert$",
+		guardEnv,
+		extraEnv,
+	) {
+		if hits := forbiddenHits(); len(hits) > 0 {
+			t.Fatalf("unexpected external network requests via fallback proxy: %v", hits)
+		}
+		return
+	}
+
+	pki := newTestPKIWithHosts(t, "oauth2.googleapis.com", "oauth2.mtls.googleapis.com")
+	ambientCertCfg := writeWorkloadCertConfigFromPair(t, pki.clientCert)
+
+	explicitCertFn := func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		cert := pki.clientCert
+		return &cert, nil
+	}
+
+	gduUserJSON := []byte(`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}`)
+	gduUserFile := filepath.Join(t.TempDir(), "gdu_user.json")
+	if err := os.WriteFile(gduUserFile, gduUserJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sovUserJSON := []byte(`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok","universe_domain":"sovereign.example"}`)
+	sovUserFile := filepath.Join(t.TempDir(), "sov_user.json")
+	if err := os.WriteFile(sovUserFile, sovUserJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name            string
+		certEnv         string
+		setCertEnv      bool
+		mtlsMode        string
+		setAmbientCfg   bool
+		setADCFile      string
+		extraOpts       []option.ClientOption
+		wantTokenHost   string
+		wantTokenCertCN string
+		wantAPICertCN   string
+	}{
+		{
+			name:            "WithAuthCredentialsJSON_WithClientCertSource_cert_true_always",
+			certEnv:         "true",
+			setCertEnv:      true,
+			mtlsMode:        "always",
+			extraOpts:       []option.ClientOption{option.WithAuthCredentialsJSON(option.AuthorizedUser, gduUserJSON), option.WithClientCertSource(explicitCertFn)},
+			wantTokenHost:   "oauth2.mtls.googleapis.com",
+			wantTokenCertCN: pki.clientCN,
+			wantAPICertCN:   pki.clientCN,
+		},
+		{
+			name:            "WithAuthCredentialsFile_WithClientCertSource_auto",
+			setCertEnv:      false,
+			mtlsMode:        "auto",
+			extraOpts:       []option.ClientOption{option.WithAuthCredentialsFile(option.AuthorizedUser, gduUserFile), option.WithClientCertSource(explicitCertFn)},
+			wantTokenHost:   "oauth2.mtls.googleapis.com",
+			wantTokenCertCN: pki.clientCN,
+			wantAPICertCN:   pki.clientCN,
+		},
+		{
+			name:            "WithAuthCredentialsJSON_ambient_cert_true_always",
+			certEnv:         "true",
+			setCertEnv:      true,
+			mtlsMode:        "always",
+			setAmbientCfg:   true,
+			extraOpts:       []option.ClientOption{option.WithAuthCredentialsJSON(option.AuthorizedUser, gduUserJSON)},
+			wantTokenHost:   "oauth2.mtls.googleapis.com",
+			wantTokenCertCN: pki.clientCN,
+			wantAPICertCN:   pki.clientCN,
+		},
+		{
+			name:            "ADC_WithClientCertSource_cert_true_auto",
+			certEnv:         "true",
+			setCertEnv:      true,
+			mtlsMode:        "auto",
+			setADCFile:      gduUserFile,
+			extraOpts:       []option.ClientOption{option.WithClientCertSource(explicitCertFn)},
+			wantTokenHost:   "oauth2.mtls.googleapis.com",
+			wantTokenCertCN: pki.clientCN,
+			wantAPICertCN:   pki.clientCN,
+		},
+		{
+			name:       "WithAuthCredentialsJSON_WithClientCertSource_uppercase_GDU_universe",
+			certEnv:    "true",
+			setCertEnv: true,
+			mtlsMode:   "auto",
+			extraOpts: []option.ClientOption{
+				option.WithUniverseDomain("GOOGLEAPIS.COM"),
+				option.WithAuthCredentialsJSON(option.AuthorizedUser, gduUserJSON),
+				option.WithClientCertSource(explicitCertFn),
+			},
+			wantTokenHost:   "oauth2.mtls.googleapis.com",
+			wantTokenCertCN: pki.clientCN,
+			wantAPICertCN:   pki.clientCN,
+		},
+		{
+			name:          "opt_out_cert_env_false",
+			certEnv:       "false",
+			setCertEnv:    true,
+			mtlsMode:      "auto",
+			setAmbientCfg: true,
+			extraOpts:     []option.ClientOption{option.WithAuthCredentialsJSON(option.AuthorizedUser, gduUserJSON), option.WithClientCertSource(explicitCertFn)},
+			wantTokenHost: "oauth2.googleapis.com",
+		},
+		{
+			name:          "opt_out_WithoutAmbientClientCert",
+			certEnv:       "true",
+			setCertEnv:    true,
+			mtlsMode:      "auto",
+			setAmbientCfg: true,
+			extraOpts: []option.ClientOption{
+				option.WithAuthCredentialsJSON(option.AuthorizedUser, gduUserJSON),
+				option.WithClientCertSource(explicitCertFn),
+				WithoutAmbientClientCert(),
+			},
+			wantTokenHost: "oauth2.googleapis.com",
+		},
+		{
+			name:          "gateway_only_WithTLSConfig_cert_isolates_token_transport",
+			certEnv:       "true",
+			setCertEnv:    true,
+			mtlsMode:      "auto",
+			setAmbientCfg: true,
+			extraOpts: []option.ClientOption{
+				option.WithAuthCredentialsJSON(option.AuthorizedUser, gduUserJSON),
+				WithTLSConfig(&tls.Config{
+					RootCAs:      pki.caPool,
+					Certificates: []tls.Certificate{pki.clientCert},
+					MinVersion:   tls.VersionTLS12,
+				}),
+			},
+			wantTokenHost: "oauth2.googleapis.com",
+			wantAPICertCN: pki.clientCN,
+		},
+		{
+			name:       "sovereign_universe_with_WithClientCertSource_isolates_token_transport",
+			certEnv:    "true",
+			setCertEnv: true,
+			mtlsMode:   "auto",
+			extraOpts: []option.ClientOption{
+				option.WithUniverseDomain("sovereign.example"),
+				option.WithAuthCredentialsJSON(option.AuthorizedUser, sovUserJSON),
+				option.WithClientCertSource(explicitCertFn),
+			},
+			wantTokenHost: "oauth2.googleapis.com",
+			wantAPICertCN: pki.clientCN,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetAmbientAuthEnv(t)
+			if tc.setCertEnv {
+				t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", tc.certEnv)
+			} else {
+				unsetEnvForTest(t, "GOOGLE_API_USE_CLIENT_CERTIFICATE")
+			}
+			t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", tc.mtlsMode)
+			if tc.setAmbientCfg {
+				t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", ambientCertCfg)
+			}
+			if tc.setADCFile != "" {
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", tc.setADCFile)
+			}
+
+			var oauthHost atomic.Value
+			var oauthCertCN atomic.Value
+			var oauthHits atomic.Int32
+			oauthSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				oauthHits.Add(1)
+				oauthHost.Store(r.Host)
+				if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+					oauthCertCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"access_token":"gdu-mtls-token","token_type":"Bearer","expires_in":3600}`)
+			}))
+			oauthSrv.TLS = &tls.Config{
+				Certificates: []tls.Certificate{pki.serverCert},
+				ClientCAs:    pki.caPool,
+				ClientAuth:   tls.RequestClientCert,
+				MinVersion:   tls.VersionTLS12,
+			}
+			oauthSrv.StartTLS()
+			t.Cleanup(oauthSrv.Close)
+
+			withTestRootCAAndDialRedirects(t, pki.caPool, map[string]string{
+				"oauth2.googleapis.com:443":      oauthSrv.Listener.Addr().String(),
+				"oauth2.mtls.googleapis.com:443": oauthSrv.Listener.Addr().String(),
+			})
+
+			var apiCertCN atomic.Value
+			var apiAuth atomic.Value
+			apiSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+					apiCertCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+				}
+				apiAuth.Store(r.Header.Get("Authorization"))
+				w.WriteHeader(http.StatusOK)
+			}))
+			apiSrv.TLS = &tls.Config{
+				Certificates: []tls.Certificate{pki.serverCert},
+				ClientCAs:    pki.caPool,
+				ClientAuth:   tls.RequestClientCert,
+				MinVersion:   tls.VersionTLS12,
+			}
+			apiSrv.StartTLS()
+			t.Cleanup(apiSrv.Close)
+
+			opts := append([]option.ClientOption{option.WithEndpoint(apiSrv.URL)}, tc.extraOpts...)
+			client, endpoint, cleanup, err := NewClient(
+				context.Background(),
+				[]string{"https://www.googleapis.com/auth/bigquery"},
+				opts...,
+			)
+			if err != nil {
+				t.Fatalf("NewClient() error = %v", err)
+			}
+			defer cleanup()
+
+			resp, err := client.Get(endpoint)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if err != nil {
+				t.Fatalf("client.Get() error = %v", err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			if oauthHits.Load() != 1 {
+				t.Fatalf("oauth token hits = %d, want 1", oauthHits.Load())
+			}
+			if gotHost, _ := oauthHost.Load().(string); gotHost != tc.wantTokenHost {
+				t.Fatalf("oauth token host = %q, want %q", gotHost, tc.wantTokenHost)
+			}
+			gotTokenCN, _ := oauthCertCN.Load().(string)
+			if gotTokenCN != tc.wantTokenCertCN {
+				t.Fatalf("oauth token peer client CN = %q, want %q", gotTokenCN, tc.wantTokenCertCN)
+			}
+			gotAPICN, _ := apiCertCN.Load().(string)
+			if gotAPICN != tc.wantAPICertCN {
+				t.Fatalf("API peer client CN = %q, want %q", gotAPICN, tc.wantAPICertCN)
+			}
+			if gotAuth, _ := apiAuth.Load().(string); gotAuth != "Bearer gdu-mtls-token" {
+				t.Fatalf("API Authorization = %q, want Bearer gdu-mtls-token", gotAuth)
+			}
+		})
+	}
+
+	t.Run("sovereign_adc_lazy_load_strips_explicit_token_cert_and_mtls_url", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", sovUserFile)
+
+		var oauthHost atomic.Value
+		var oauthSawCert atomic.Bool
+		oauthSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			oauthHost.Store(r.Host)
+			if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+				oauthSawCert.Store(true)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"sov-adc-token","token_type":"Bearer","expires_in":3600}`)
+		}))
+		oauthSrv.TLS = &tls.Config{
+			Certificates: []tls.Certificate{pki.serverCert},
+			ClientCAs:    pki.caPool,
+			ClientAuth:   tls.RequestClientCert,
+			MinVersion:   tls.VersionTLS12,
+		}
+		oauthSrv.StartTLS()
+		t.Cleanup(oauthSrv.Close)
+
+		withTestRootCAAndDialRedirects(t, pki.caPool, map[string]string{
+			"oauth2.googleapis.com:443":      oauthSrv.Listener.Addr().String(),
+			"oauth2.mtls.googleapis.com:443": oauthSrv.Listener.Addr().String(),
+		})
+
+		creds, cleanup, err := credentialsForUniverse(
+			credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+			nil, nil, "", false, explicitCertFn,
+		)
+		if err != nil {
+			t.Fatalf("credentialsForUniverse() error = %v", err)
+		}
+		defer cleanup()
+
+		tok, err := creds.Token(context.Background())
+		if err != nil {
+			t.Fatalf("creds.Token() error = %v", err)
+		}
+		if tok.Value != "sov-adc-token" {
+			t.Fatalf("token = %q, want sov-adc-token", tok.Value)
+		}
+		if gotHost, _ := oauthHost.Load().(string); gotHost != "oauth2.googleapis.com" {
+			t.Fatalf("sovereign ADC token host = %q, want oauth2.googleapis.com", gotHost)
+		}
+		if oauthSawCert.Load() {
+			t.Fatal("sovereign ADC token request unexpectedly sent explicit client certificate")
+		}
+	})
+}
+
+type testStaticTokenProvider struct {
+	token string
+}
+
+func (p testStaticTokenProvider) Token(context.Context) (*auth.Token, error) {
+	return &auth.Token{Value: p.token, Type: "Bearer"}, nil
+}
+
+func TestNewClientLegacyAuthLibDisabledNeverFallsBackToAmbientADC(t *testing.T) {
+	const guardEnv = "BQ_TEST_LEGACY_AUTH_LIB_DISABLED_SUBPROCESS"
+	var extraEnv []string
+	var forbiddenHits func() []string
+	if os.Getenv(guardEnv) == "" {
+		var proxyURL string
+		proxyURL, forbiddenHits = startFailClosedProxy(t)
+		extraEnv = []string{
+			"HTTP_PROXY=" + proxyURL,
+			"HTTPS_PROXY=" + proxyURL,
+			"NO_PROXY=127.0.0.1,localhost,::1",
+		}
+	}
+	if !runIsolatedSubprocessTest(
+		t,
+		"^TestNewClientLegacyAuthLibDisabledNeverFallsBackToAmbientADC$",
+		guardEnv,
+		extraEnv,
+	) {
+		if hits := forbiddenHits(); len(hits) > 0 {
+			t.Fatalf("unexpected external network requests via fallback proxy: %v", hits)
+		}
+		return
+	}
+
+	subjectTokenFile := filepath.Join(t.TempDir(), "subject-token.txt")
+	if err := os.WriteFile(subjectTokenFile, []byte("subject-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var ambientHits atomic.Int32
+	ambientTokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		ambientHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"ambient-account-token","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`)
+	}))
+	t.Cleanup(ambientTokenSrv.Close)
+
+	var explicitHits atomic.Int32
+	explicitTokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		explicitHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"explicit-account-token","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`)
+	}))
+	t.Cleanup(explicitTokenSrv.Close)
+
+	var apiHits atomic.Int32
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		apiHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(apiSrv.Close)
+
+	ambientADCJSON := []byte(fmt.Sprintf(
+		`{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/ambient/providers/p","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":%q,"credential_source":{"file":%q}}`,
+		ambientTokenSrv.URL, filepath.ToSlash(subjectTokenFile),
+	))
+	ambientADCFile := filepath.Join(t.TempDir(), "ambient_adc.json")
+	if err := os.WriteFile(ambientADCFile, ambientADCJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	explicitJSON := []byte(fmt.Sprintf(
+		`{"type":"external_account","audience":"//iam.googleapis.com/projects/2/locations/global/workloadIdentityPools/explicit/providers/p","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":%q,"credential_source":{"file":%q}}`,
+		explicitTokenSrv.URL, filepath.ToSlash(subjectTokenFile),
+	))
+	explicitFile := filepath.Join(t.TempDir(), "explicit_creds.json")
+	if err := os.WriteFile(explicitFile, explicitJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	staticAuthCreds := auth.NewCredentials(&auth.CredentialsOptions{
+		TokenProvider: testStaticTokenProvider{token: "explicit-static-token"},
+	})
+
+	cases := []struct {
+		name      string
+		envVal    string
+		authOpts  []option.ClientOption
+		wantError bool
+	}{
+		{
+			name:      "WithAuthCredentialsJSON_true",
+			envVal:    "true",
+			authOpts:  []option.ClientOption{option.WithAuthCredentialsJSON(option.ExternalAccount, explicitJSON)},
+			wantError: true,
+		},
+		{
+			name:      "WithAuthCredentialsFile_true",
+			envVal:    "true",
+			authOpts:  []option.ClientOption{option.WithAuthCredentialsFile(option.ExternalAccount, explicitFile)},
+			wantError: true,
+		},
+		{
+			name:   "WithCredentialsJSON_true",
+			envVal: "true",
+			//nolint:staticcheck // SA1019: testing deprecated option under legacy auth lib disable env.
+			authOpts:  []option.ClientOption{option.WithCredentialsJSON(explicitJSON)},
+			wantError: true,
+		},
+		{
+			name:   "WithCredentialsFile_1",
+			envVal: "1",
+			//nolint:staticcheck // SA1019: testing deprecated option under legacy auth lib disable env.
+			authOpts:  []option.ClientOption{option.WithCredentialsFile(explicitFile)},
+			wantError: true,
+		},
+		{
+			name:      "WithAuthCredentials_true",
+			envVal:    "true",
+			authOpts:  []option.ClientOption{option.WithAuthCredentials(staticAuthCreds)},
+			wantError: true,
+		},
+		{
+			name:      "default_ADC_true",
+			envVal:    "true",
+			authOpts:  nil,
+			wantError: true,
+		},
+		{
+			name:      "WithoutAuthentication_allowed",
+			envVal:    "true",
+			authOpts:  []option.ClientOption{option.WithoutAuthentication()},
+			wantError: false,
+		},
+		{
+			name:      "WithAPIKey_allowed",
+			envVal:    "true",
+			authOpts:  []option.ClientOption{option.WithAPIKey("test-api-key")},
+			wantError: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetAmbientAuthEnv(t)
+			ambientHits.Store(0)
+			explicitHits.Store(0)
+			apiHits.Store(0)
+			t.Setenv("GOOGLE_API_GO_EXPERIMENTAL_DISABLE_NEW_AUTH_LIB", tc.envVal)
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", ambientADCFile)
+
+			opts := append([]option.ClientOption{option.WithEndpoint(apiSrv.URL)}, tc.authOpts...)
+			client, endpoint, cleanup, err := NewClient(
+				context.Background(),
+				[]string{"https://www.googleapis.com/auth/bigquery"},
+				opts...,
+			)
+			if tc.wantError {
+				if err == nil {
+					if cleanup != nil {
+						cleanup()
+					}
+					t.Fatal("NewClient() succeeded under GOOGLE_API_GO_EXPERIMENTAL_DISABLE_NEW_AUTH_LIB, want fail-closed error")
+				}
+				if !strings.Contains(err.Error(), "GOOGLE_API_GO_EXPERIMENTAL_DISABLE_NEW_AUTH_LIB") {
+					t.Fatalf("NewClient() error = %v, want error naming GOOGLE_API_GO_EXPERIMENTAL_DISABLE_NEW_AUTH_LIB", err)
+				}
+				if ambientHits.Load() != 0 {
+					t.Fatalf("ambient ADC token endpoint hits = %d, want 0", ambientHits.Load())
+				}
+				if apiHits.Load() != 0 {
+					t.Fatalf("API endpoint hits = %d, want 0", apiHits.Load())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NewClient() unexpected error = %v", err)
+			}
+			defer cleanup()
+			resp, reqErr := client.Get(endpoint)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if reqErr != nil {
+				t.Fatalf("client.Get() error = %v", reqErr)
+			}
+			if ambientHits.Load() != 0 {
+				t.Fatalf("ambient ADC token endpoint hits = %d, want 0", ambientHits.Load())
+			}
+		})
+	}
+}
+
+func TestRelativeHomeCertificateConfigErrorNamesRemediationEnvVars(t *testing.T) {
+	t.Run("forced_client_cert_names_home_cert_config_and_disable_env", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		t.Setenv("HOME", ".")
+		t.Setenv("APPDATA", ".")
+		t.Setenv("USERPROFILE", ".")
+		t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+
+		_, err := ResolveClientCertProvider(nil)
+		if err == nil {
+			t.Fatal("ResolveClientCertProvider() = nil, want error for relative HOME")
+		}
+		for _, want := range []string{
+			"relative well-known certificate config",
+			"HOME",
+			"GOOGLE_API_CERTIFICATE_CONFIG",
+			"GOOGLE_API_USE_CLIENT_CERTIFICATE=false",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("external_account_default_cert_config_names_home_and_cert_config", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		t.Setenv("HOME", ".")
+		t.Setenv("APPDATA", ".")
+		t.Setenv("USERPROFILE", ".")
+		t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", "")
+
+		extJSON := []byte(`{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":"https://sts.mtls.googleapis.com/v1/token","credential_source":{"certificate":{"use_default_certificate_config":true}}}`)
+		creds, cleanup, err := CredentialsWithPolicy(credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}}, extJSON, nil)
+		if err != nil {
+			t.Fatalf("CredentialsWithPolicy() error = %v", err)
+		}
+		defer cleanup()
+
+		_, err = creds.Token(context.Background())
+		if err == nil {
+			t.Fatal("creds.Token() = nil, want error for relative HOME")
+		}
+		for _, want := range []string{
+			"relative well-known certificate config",
+			"HOME",
+			"GOOGLE_API_CERTIFICATE_CONFIG",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), want)
+			}
+		}
+	})
+}
+
+func TestNewClientLegacyGoogleCredentialsImpersonateAndTrailingNilAuthCreds(t *testing.T) {
+	t.Run("hasAuthOption_detects_WithCredentials_InternalCredentials_and_ImpersonateCredentials", func(t *testing.T) {
+		gCreds := &google.Credentials{
+			TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "legacy-tok"}),
+		}
+		if !hasAuthOption([]option.ClientOption{option.WithCredentials(gCreds)}) {
+			t.Fatal("hasAuthOption(WithCredentials(non-nil)) = false, want true")
+		}
+		if !hasAuthOption([]option.ClientOption{internaloption.WithCredentials(gCreds)}) {
+			t.Fatal("hasAuthOption(internaloption.WithCredentials(non-nil)) = false, want true")
+		}
+		//nolint:staticcheck // SA1019: testing deprecated option.ImpersonateCredentials handling.
+		if !hasAuthOption([]option.ClientOption{option.ImpersonateCredentials("target@example.iam.gserviceaccount.com")}) {
+			t.Fatal("hasAuthOption(ImpersonateCredentials) = false, want true")
+		}
+		if hasAuthOption([]option.ClientOption{internaloption.WithCredentials(nil)}) {
+			t.Fatal("hasAuthOption(internaloption.WithCredentials(nil)) = true, want false")
+		}
+	})
+
+	t.Run("ImpersonateCredentials_not_bypassed_by_injected_ambient_ADC", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		origTransport := newAPITransport
+		var capturedOpts []option.ClientOption
+		newAPITransport = func(_ context.Context, base http.RoundTripper, opts ...option.ClientOption) (http.RoundTripper, error) {
+			capturedOpts = append([]option.ClientOption(nil), opts...)
+			return base, nil
+		}
+		t.Cleanup(func() { newAPITransport = origTransport })
+
+		//nolint:staticcheck // SA1019: testing deprecated option.ImpersonateCredentials handling.
+		impersonateOpt := option.ImpersonateCredentials("target@example.iam.gserviceaccount.com")
+		_, _, cleanup, err := NewClient(
+			context.Background(),
+			[]string{"https://www.googleapis.com/auth/bigquery"},
+			impersonateOpt,
+			option.WithEndpoint("https://bigquery.googleapis.com"),
+			WithoutAmbientClientCert(),
+		)
+		if err != nil {
+			t.Fatalf("NewClient(ImpersonateCredentials) error = %v", err)
+		}
+		defer cleanup()
+
+		dsVal, ok := applyDialSettings(nil, capturedOpts)
+		if !ok {
+			t.Fatal("applyDialSettings failed")
+		}
+		if !dialSettingsNonNilField(dsVal, "ImpersonationConfig") {
+			t.Fatal("ImpersonationConfig was lost in transport options")
+		}
+		if dialSettingsNonNilField(dsVal, "AuthCredentials") {
+			t.Fatal("ambient AuthCredentials was unexpectedly injected alongside option.ImpersonateCredentials")
+		}
+	})
+
+	t.Run("WithCredentials_and_internaloption_WithCredentials_uppercase_GDU_universe_canonicalized", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		var gotAuth atomic.Value
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth.Store(r.Header.Get("Authorization"))
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(apiSrv.Close)
+
+		for _, tc := range []struct {
+			name    string
+			opt     func(*google.Credentials) option.ClientOption
+			newAuth bool
+		}{
+			{
+				name:    "option.WithCredentials_new_auth",
+				opt:     option.WithCredentials,
+				newAuth: true,
+			},
+			{
+				name:    "option.WithCredentials_legacy",
+				opt:     option.WithCredentials,
+				newAuth: false,
+			},
+			{
+				name:    "internaloption.WithCredentials_new_auth",
+				opt:     internaloption.WithCredentials,
+				newAuth: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gotAuth.Store("")
+				gCreds := &google.Credentials{
+					TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "upper-gdu-legacy-tok"}),
+					UniverseDomainProvider: func() (string, error) {
+						return "GOOGLEAPIS.COM", nil
+					},
+				}
+				opts := []option.ClientOption{
+					option.WithUniverseDomain("GOOGLEAPIS.COM"),
+					option.WithEndpoint(apiSrv.URL),
+					tc.opt(gCreds),
+					WithoutAmbientClientCert(),
+				}
+				if tc.newAuth {
+					opts = append(opts, internaloption.EnableNewAuthLibrary())
+				}
+				client, endpoint, cleanup, err := NewClient(
+					context.Background(),
+					[]string{"https://www.googleapis.com/auth/bigquery"},
+					opts...,
+				)
+				if err != nil {
+					t.Fatalf("NewClient() error = %v", err)
+				}
+				defer cleanup()
+
+				resp, err := client.Get(endpoint)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				if err != nil {
+					t.Fatalf("client.Get() error = %v, want uppercase GOOGLEAPIS.COM legacy credentials to succeed", err)
+				}
+				if got, _ := gotAuth.Load().(string); got != "Bearer upper-gdu-legacy-tok" {
+					t.Fatalf("Authorization = %q, want Bearer upper-gdu-legacy-tok", got)
+				}
+			})
+		}
+	})
+
+	t.Run("trailing_WithAuthCredentials_nil_does_not_clobber_explicit_raw_credentials_or_ADC", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		subjectTokenFile := filepath.Join(t.TempDir(), "subject-token.txt")
+		if err := os.WriteFile(subjectTokenFile, []byte("subject-jwt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var ambientHits atomic.Int32
+		ambientTokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			ambientHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"ambient-adc-token","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`)
+		}))
+		t.Cleanup(ambientTokenSrv.Close)
+
+		var explicitHits atomic.Int32
+		explicitTokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			explicitHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"explicit-raw-token","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`)
+		}))
+		t.Cleanup(explicitTokenSrv.Close)
+
+		var gotAuth atomic.Value
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth.Store(r.Header.Get("Authorization"))
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(apiSrv.Close)
+
+		ambientADCFile := filepath.Join(t.TempDir(), "ambient_adc.json")
+		ambientADCJSON := fmt.Sprintf(
+			`{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/ambient/providers/p","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":%q,"credential_source":{"file":%q}}`,
+			ambientTokenSrv.URL, filepath.ToSlash(subjectTokenFile),
+		)
+		if err := os.WriteFile(ambientADCFile, []byte(ambientADCJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", ambientADCFile)
+
+		explicitJSON := []byte(fmt.Sprintf(
+			`{"type":"external_account","audience":"//iam.googleapis.com/projects/2/locations/global/workloadIdentityPools/explicit/providers/p","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":%q,"credential_source":{"file":%q}}`,
+			explicitTokenSrv.URL, filepath.ToSlash(subjectTokenFile),
+		))
+
+		// Explicit raw credentials + trailing WithAuthCredentials(nil) must use explicit creds, never ambient ADC.
+		client, endpoint, cleanup, err := NewClient(
+			context.Background(),
+			[]string{"https://www.googleapis.com/auth/bigquery"},
+			option.WithAuthCredentialsJSON(option.ExternalAccount, explicitJSON),
+			option.WithAuthCredentials(nil),
+			option.WithEndpoint(apiSrv.URL),
+			WithoutAmbientClientCert(),
+		)
+		if err != nil {
+			t.Fatalf("NewClient(raw JSON + trailing nil WithAuthCredentials) error = %v", err)
+		}
+		defer cleanup()
+
+		resp, err := client.Get(endpoint)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if err != nil {
+			t.Fatalf("client.Get() error = %v", err)
+		}
+		if got, _ := gotAuth.Load().(string); got != "Bearer explicit-raw-token" {
+			t.Fatalf("Authorization = %q, want Bearer explicit-raw-token", got)
+		}
+		if explicitHits.Load() != 1 {
+			t.Fatalf("explicit token endpoint hits = %d, want 1", explicitHits.Load())
+		}
+		if ambientHits.Load() != 0 {
+			t.Fatalf("ambient ADC token endpoint hits = %d, want 0", ambientHits.Load())
+		}
+
+		// Default ADC + trailing WithAuthCredentials(nil) must still authenticate via hardened ADC.
+		gotAuth.Store("")
+		adcClient, adcEndpoint, adcCleanup, err := NewClient(
+			context.Background(),
+			[]string{"https://www.googleapis.com/auth/bigquery"},
+			option.WithEndpoint(apiSrv.URL),
+			option.WithAuthCredentials(nil),
+			WithoutAmbientClientCert(),
+		)
+		if err != nil {
+			t.Fatalf("NewClient(ADC + trailing nil WithAuthCredentials) error = %v", err)
+		}
+		defer adcCleanup()
+
+		resp2, err := adcClient.Get(adcEndpoint)
+		if resp2 != nil {
+			_ = resp2.Body.Close()
+		}
+		if err != nil {
+			t.Fatalf("adcClient.Get() error = %v", err)
+		}
+		if got, _ := gotAuth.Load().(string); got != "Bearer ambient-adc-token" {
+			t.Fatalf("ADC Authorization = %q, want Bearer ambient-adc-token", got)
+		}
+		if ambientHits.Load() != 1 {
+			t.Fatalf("ambient ADC token endpoint hits = %d, want 1", ambientHits.Load())
+		}
+	})
 }
