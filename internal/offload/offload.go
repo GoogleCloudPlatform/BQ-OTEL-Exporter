@@ -438,9 +438,11 @@ func NewGCSBlobStoreWithConfig(ctx context.Context, cfg GCSBlobStoreConfig, opts
 //
 // Because offload keys are content-addressed by SHA-256, WriteObject sends
 // ifGenerationMatch=0 so a repeated upload of identical content does not
-// overwrite the existing object or churn its generation. On HTTP 412
-// (Precondition Failed), WriteObject fetches and returns the existing object's
-// generation.
+// overwrite the existing object or churn its generation. Permanent HTTP 412
+// policy or encryption rejections fail immediately without a metadata lookup;
+// other HTTP 412 responses look up the existing object metadata and retry the
+// upload once in-flight if that lookup returns HTTP 404 before returning a
+// permanent OpUpload HTTP 412 error. See WriteObjectWithMetadata for details.
 func (s *GCSBlobStore) WriteObject(
 	ctx context.Context, bucket, object string, contentType string, data []byte,
 ) (string, error) {
@@ -526,6 +528,94 @@ func readAndCloseGCSResponseBody(body io.ReadCloser) ([]byte, bool, error) {
 	}
 	_ = body.Close()
 	return buf, truncated, err
+}
+
+var permanentGCSPreconditionMessageIndicators = []string{
+	"org policy",
+	"orgpolicy",
+	"organization policy",
+	"violates constraint",
+	"constraints were violated",
+	"encryption enforcement",
+	"customer-managed encryption key",
+	"cloud kms",
+}
+
+func hasPermanentGCSPreconditionMessage(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, indicator := range permanentGCSPreconditionMessageIndicators {
+		if strings.Contains(lower, indicator) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPermanentGCSPreconditionFailure reports whether a GCS HTTP 412 response
+// body indicates a permanent upload rejection (such as an organization policy,
+// CMEK, Cloud KMS, or bucket encryption enforcement failure) rather than a
+// conditional ifGenerationMatch=0 object-existence conflict.
+//
+// In the GCS JSON API v1, permanent policy and encryption rejections often
+// share reason "conditionNotMet" with conditional upload conflicts and carry
+// diagnostic detail in error.message, error.errors[].message, or
+// google.rpc.PreconditionFailure entries in error.details. Empty, truncated,
+// unreadable, or non-JSON 412 responses return false so callers fall through
+// to the existing-object metadata lookup and bounded retry path.
+func isPermanentGCSPreconditionFailure(body []byte, truncated bool, readErr error) bool {
+	if readErr != nil || truncated || len(body) == 0 {
+		return false
+	}
+	var payload struct {
+		Error struct {
+			Message string `json:"message"`
+			Errors  []struct {
+				Reason  string `json:"reason"`
+				Message string `json:"message"`
+			} `json:"errors"`
+			Details []struct {
+				Type       string `json:"@type"`
+				Violations []struct {
+					Type        string `json:"type"`
+					Subject     string `json:"subject"`
+					Description string `json:"description"`
+				} `json:"violations"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return false
+	}
+	if hasPermanentGCSPreconditionMessage(payload.Error.Message) {
+		return true
+	}
+	for _, detail := range payload.Error.Details {
+		if !strings.HasSuffix(strings.TrimSpace(detail.Type), "PreconditionFailure") {
+			continue
+		}
+		for _, v := range detail.Violations {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(v.Subject)), "orgpolicy:") ||
+				hasPermanentGCSPreconditionMessage(v.Description) {
+				return true
+			}
+		}
+	}
+	hasReason := false
+	sawConditionNotMet := false
+	for _, item := range payload.Error.Errors {
+		if hasPermanentGCSPreconditionMessage(item.Message) {
+			return true
+		}
+		reason := strings.TrimSpace(item.Reason)
+		if reason == "" {
+			continue
+		}
+		hasReason = true
+		if strings.EqualFold(reason, "conditionNotMet") {
+			sawConditionNotMet = true
+		}
+	}
+	return hasReason && !sawConditionNotMet
 }
 
 func isMalformedRedirectLocationError(err error) bool {
@@ -694,6 +784,18 @@ func redactURLError(err error) error {
 // WriteObjectWithMetadata uploads data to gs://bucket/object via the GCS JSON
 // media upload endpoint and returns verified object generation, update
 // timestamp (Unix microseconds), and lowercase-hex MD5 when provided by GCS.
+//
+// When a content-addressed ifGenerationMatch=0 upload returns HTTP 412
+// indicating a permanent policy or encryption rejection (via error.message /
+// error.errors[].message indicators, google.rpc.PreconditionFailure entries in
+// error.details, or explicit non-"conditionNotMet" JSON error reasons),
+// WriteObjectWithMetadata returns a permanent OpUpload HTTP 412 error
+// immediately without performing a metadata lookup or retry. Otherwise, it
+// performs a follow-up metadata GET (OpMetadataGet); if that lookup returns
+// HTTP 404 (for example, when the pre-existing object expired or was deleted
+// between the two calls), WriteObjectWithMetadata retries the upload once
+// in-flight and returns a permanent OpUpload HTTP 412 error if the retry also
+// sees HTTP 412 followed by HTTP 404.
 func (s *GCSBlobStore) WriteObjectWithMetadata(
 	ctx context.Context, bucket, object string, contentType string, data []byte,
 ) (ObjectMetadata, error) {
@@ -704,55 +806,83 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 	if err != nil {
 		return ObjectMetadata{}, fmt.Errorf("building GCS upload URL: %w", redactURLError(err))
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(data))
-	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("building GCS upload request: %w", redactURLError(err))
-	}
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	req.ContentLength = int64(len(data))
-
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", redactTransportError(err))
-	}
-	body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
-
-	if resp.StatusCode == http.StatusPreconditionFailed {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", ctxErr)
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(data))
+		if err != nil {
+			return ObjectMetadata{}, fmt.Errorf("building GCS upload request: %w", redactURLError(err))
 		}
-		md5Sum := md5.Sum(data)
-		return s.fetchExistingMetadata(ctx, bucket, object, contentType, int64(len(data)), hex.EncodeToString(md5Sum[:]))
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ObjectMetadata{}, &GCSHTTPError{
-			StatusCode: resp.StatusCode,
-			Status:     http.StatusText(resp.StatusCode),
-			Operation:  OpUpload,
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
 		}
-	}
-	if readErr != nil {
-		return ObjectMetadata{}, fmt.Errorf("reading GCS upload response: %w", redactTransportError(readErr))
-	}
-	if truncated {
-		return ObjectMetadata{}, fmt.Errorf("GCS upload response exceeded %d-byte limit", maxGCSResponseBytes)
-	}
+		req.ContentLength = int64(len(data))
 
-	var meta struct {
-		Generation string `json:"generation"`
-		Updated    string `json:"updated"`
-		MD5Hash    string `json:"md5Hash"`
+		resp, err := s.client.Do(req)
+		if err != nil {
+			return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", redactTransportError(err))
+		}
+		body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
+
+		if resp.StatusCode == http.StatusPreconditionFailed {
+			if isPermanentGCSPreconditionFailure(body, truncated, readErr) {
+				return ObjectMetadata{}, &GCSHTTPError{
+					StatusCode: resp.StatusCode,
+					Status:     http.StatusText(resp.StatusCode),
+					Operation:  OpUpload,
+				}
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", ctxErr)
+			}
+			md5Sum := md5.Sum(data)
+			meta, merr := s.fetchExistingMetadata(ctx, bucket, object, contentType, int64(len(data)), hex.EncodeToString(md5Sum[:]))
+			if merr == nil {
+				return meta, nil
+			}
+			var httpErr *GCSHTTPError
+			if errors.As(merr, &httpErr) && httpErr != nil &&
+				httpErr.StatusCode == http.StatusNotFound && httpErr.Operation == OpMetadataGet {
+				if attempt == 0 {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", ctxErr)
+					}
+					continue
+				}
+				return ObjectMetadata{}, &GCSHTTPError{
+					StatusCode: http.StatusPreconditionFailed,
+					Status:     http.StatusText(http.StatusPreconditionFailed),
+					Operation:  OpUpload,
+				}
+			}
+			return ObjectMetadata{}, merr
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return ObjectMetadata{}, &GCSHTTPError{
+				StatusCode: resp.StatusCode,
+				Status:     http.StatusText(resp.StatusCode),
+				Operation:  OpUpload,
+			}
+		}
+		if readErr != nil {
+			return ObjectMetadata{}, fmt.Errorf("reading GCS upload response: %w", redactTransportError(readErr))
+		}
+		if truncated {
+			return ObjectMetadata{}, fmt.Errorf("GCS upload response exceeded %d-byte limit", maxGCSResponseBytes)
+		}
+
+		var meta struct {
+			Generation string `json:"generation"`
+			Updated    string `json:"updated"`
+			MD5Hash    string `json:"md5Hash"`
+		}
+		if err := json.Unmarshal(body, &meta); err != nil {
+			return ObjectMetadata{}, fmt.Errorf("decoding GCS upload response: %w", err)
+		}
+		gen := strings.TrimSpace(meta.Generation)
+		if gen == "" {
+			return ObjectMetadata{}, errors.New("decoding GCS upload response: missing generation")
+		}
+		return parseGCSObjectMetadata(gen, meta.Updated, meta.MD5Hash), nil
 	}
-	if err := json.Unmarshal(body, &meta); err != nil {
-		return ObjectMetadata{}, fmt.Errorf("decoding GCS upload response: %w", err)
-	}
-	gen := strings.TrimSpace(meta.Generation)
-	if gen == "" {
-		return ObjectMetadata{}, errors.New("decoding GCS upload response: missing generation")
-	}
-	return parseGCSObjectMetadata(gen, meta.Updated, meta.MD5Hash), nil
 }
 
 func (s *GCSBlobStore) fetchExistingMetadata(
