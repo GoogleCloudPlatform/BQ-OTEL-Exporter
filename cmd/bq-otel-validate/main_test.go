@@ -1036,17 +1036,36 @@ func TestValidateNoFlagStartupMetadataHelper(t *testing.T) {
 		return []option.ClientOption{option.WithEndpoint(fakeBQURL + "/bigquery/v2/")}
 	}
 
+	args := []string{
+		"-project=" + testProject,
+		"-dataset=" + testDataset,
+		"-checks=schema",
+	}
+	if timeoutFlag := os.Getenv("BQ_OTEL_VALIDATE_TIMEOUT"); timeoutFlag != "" {
+		args = append(args, "-timeout="+timeoutFlag)
+	}
+
 	var stdout, stderr bytes.Buffer
+	start := time.Now()
 	code := run(
 		context.Background(),
-		[]string{
-			"-project=" + testProject,
-			"-dataset=" + testDataset,
-			"-checks=schema",
-		},
+		args,
 		&stdout,
 		&stderr,
 	)
+	elapsed := time.Since(start)
+	if os.Getenv("BQ_OTEL_VALIDATE_EXPECT_FAIL") == "1" {
+		if code == 0 {
+			t.Fatalf("bq-otel-validate unexpectedly succeeded (elapsed=%v), stdout=%q", elapsed, stdout.String())
+		}
+		if !strings.Contains(stderr.String(), context.DeadlineExceeded.Error()) {
+			t.Fatalf("bq-otel-validate stderr = %q, want %q (elapsed=%v)", stderr.String(), context.DeadlineExceeded.Error(), elapsed)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("bq-otel-validate took %v on stalled metadata server, want prompt exit under -timeout", elapsed)
+		}
+		return
+	}
 	if code != 0 {
 		t.Fatalf("bq-otel-validate exited %d, stderr=%q, stdout=%q", code, stderr.String(), stdout.String())
 	}
@@ -1064,14 +1083,14 @@ func TestNoFlagValidateRecoversFromStartupMetadataFailures(t *testing.T) {
 		t.Fatalf("os.Executable: %v", err)
 	}
 
-	runHelper := func(t *testing.T, metaHost, fakeBQURL string) (string, error) {
+	runHelper := func(t *testing.T, metaHost, fakeBQURL string, extraEnv ...string) (string, error) {
 		t.Helper()
 		emptyDir := t.TempDir()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 
 		cmd := exec.CommandContext(ctx, exe, "-test.v", "-test.run=^TestValidateNoFlagStartupMetadataHelper$")
-		env := make([]string, 0, len(os.Environ())+10)
+		env := make([]string, 0, len(os.Environ())+10+len(extraEnv))
 		for _, kv := range os.Environ() {
 			k, _, _ := strings.Cut(kv, "=")
 			switch k {
@@ -1079,6 +1098,8 @@ func TestNoFlagValidateRecoversFromStartupMetadataFailures(t *testing.T) {
 				"GOOGLE_CLOUD_UNIVERSE_DOMAIN",
 				"GOOGLE_CLOUD_QUOTA_PROJECT",
 				"GCE_METADATA_HOST",
+				"BQ_OTEL_VALIDATE_TIMEOUT",
+				"BQ_OTEL_VALIDATE_EXPECT_FAIL",
 				"HOME",
 				"XDG_CONFIG_HOME",
 				"CLOUDSDK_CONFIG",
@@ -1096,6 +1117,7 @@ func TestNoFlagValidateRecoversFromStartupMetadataFailures(t *testing.T) {
 			"CLOUDSDK_CONFIG="+emptyDir,
 			"APPDATA="+emptyDir,
 		)
+		env = append(env, extraEnv...)
 		cmd.Env = env
 		out, runErr := cmd.CombinedOutput()
 		return string(out), runErr
@@ -1286,6 +1308,50 @@ func TestNoFlagValidateRecoversFromStartupMetadataFailures(t *testing.T) {
 			if hdr != "Bearer gce-startup-refused-tok" {
 				t.Fatalf("BigQuery Authorization header = %q, want %q", hdr, "Bearer gce-startup-refused-tok")
 			}
+		}
+	})
+
+	t.Run("stalled_metadata_server_respects_timeout_and_stops_retrying", func(t *testing.T) {
+		write := bqfake.NewServer(t)
+		rest := newConformantFakeBigQuery(t, write)
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Connection", "close")
+			rest.ServeHTTP(w, r)
+		}))
+		defer bqSrv.Close()
+
+		var udHits atomic.Int32
+		release := make(chan struct{})
+		metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Connection", "close")
+			w.Header().Set("Metadata-Flavor", "Google")
+			if strings.Contains(r.URL.Path, "universe-domain") {
+				udHits.Add(1)
+				select {
+				case <-r.Context().Done():
+				case <-release:
+				}
+				return
+			}
+			_, _ = io.WriteString(w, "ok")
+		}))
+		// Close release before metaSrv.Close so any in-flight handler unblocks
+		// cleanly without leaking goroutines.
+		defer metaSrv.Close()
+		defer close(release)
+
+		out, runErr := runHelper(
+			t,
+			strings.TrimPrefix(metaSrv.URL, "http://"),
+			bqSrv.URL,
+			"BQ_OTEL_VALIDATE_TIMEOUT=400ms",
+			"BQ_OTEL_VALIDATE_EXPECT_FAIL=1",
+		)
+		if runErr != nil {
+			t.Fatalf("stalled metadata -timeout helper failed: %v\noutput:\n%s", runErr, out)
+		}
+		if got := udHits.Load(); got != 1 {
+			t.Fatalf("metadata universe-domain hits after -timeout = %d, want 1 (no extra post-deadline retries)", got)
 		}
 	})
 }
