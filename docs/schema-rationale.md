@@ -353,8 +353,10 @@ Three companion views join `otel_spans_dedup` on a per-row correlation window
   `insert_id IS NULL` records and distinct non-null `insert_id` records keep
   unique ordinals while preserving `otel_logs` partition and cluster pushdown)
   and apply an outer `QUALIFY` selecting one span row per log slot ordered by
-  `s.end_time DESC, s.start_time DESC, s.receive_time DESC, s.name ASC`
-  (matching `v_gen_ai_metric_exemplars`).
+  `s.end_time DESC, s.start_time DESC, s.start_time_unix_nano DESC, s.receive_time DESC, s.name ASC`
+  (including `start_time_unix_nano DESC` so same-name `otel_spans_dedup`
+  survivors tying at BigQuery microsecond `TIMESTAMP` resolution still resolve
+  deterministically).
   In addition to the core GenAI span/log correlation columns, `v_gen_ai_logs`
   and `tvf_gen_ai_logs` append GenAI SemConv `v1.40+` columns at the tail of
   the projection (preserving all pre-existing column indices) and include

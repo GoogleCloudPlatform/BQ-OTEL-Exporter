@@ -1013,12 +1013,46 @@ func compareLogOrdinalCandidate(a, b map[string]any) int {
 	return 0
 }
 
+// compareLogSpanCandidate orders the rows of one log slot as the outer QUALIFY
+// window of v_gen_ai_logs and tvf_gen_ai_logs does: by the joined span's
+// end_time DESC, start_time DESC, start_time_unix_nano DESC, receive_time DESC,
+// then name ASC. A nil span stands for a log the LEFT JOIN matched no span for,
+// whose span columns are NULL; BigQuery sorts NULL last in a descending key and
+// first in an ascending one.
+func compareLogSpanCandidate(a, b map[string]any) int {
+	for _, col := range []string{"end_time", "start_time", "start_time_unix_nano", "receive_time"} {
+		av, aok := colInt(a, col)
+		bv, bok := colInt(b, col)
+		switch {
+		case aok && bok:
+			if c := cmp.Compare(bv, av); c != 0 {
+				return c
+			}
+		case aok:
+			return -1
+		case bok:
+			return 1
+		}
+	}
+	an, aok := colString(a, "name")
+	bn, bok := colString(b, "name")
+	switch {
+	case aok && bok:
+		return cmp.Compare(an, bn)
+	case aok:
+		return 1
+	case bok:
+		return -1
+	}
+	return 0
+}
+
 // genAILogsView is v_gen_ai_logs over the rows of the log and span tables, as
 // far as the tests read it. Each surviving GenAI log record gets a per-partition
 // log_ordinal in the logs CTE (without insert_id in PARTITION BY, so both
 // insert_id IS NULL records and distinct non-null insert_id records keep unique
 // ordinals), left-joins matching spans of the dedup view, and evaluates the
-// outer QUALIFY window keeping the latest span in compareExemplarSpanCandidate
+// outer QUALIFY window keeping the latest span in compareLogSpanCandidate
 // order.
 func genAILogsView(t testing.TB, rawLogs, rawSpans []map[string]any) []map[string]any {
 	t.Helper()
@@ -1090,7 +1124,7 @@ func genAILogsView(t testing.TB, rawLogs, rawSpans []map[string]any) []map[strin
 				if !seen {
 					slotOrder = append(slotOrder, slotKey)
 				}
-				if !seen || compareExemplarSpanCandidate(s, cur.s) < 0 {
+				if !seen || compareLogSpanCandidate(s, cur.s) < 0 {
 					best[slotKey] = candidate{entry: entry, s: s}
 				}
 			}
@@ -1475,7 +1509,7 @@ func TestViewModelMatchesViewSQL(t *testing.T) {
 		" ) AS log_ordinal FROM `" + confProject + "." + confDataset + "." + confLogs + "_dedup` AS l"
 	logSpanQualify := "QUALIFY ROW_NUMBER() OVER (" +
 		" PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number, log_ordinal" +
-		" ORDER BY s.end_time DESC, s.start_time DESC, s.receive_time DESC, s.name ASC" +
+		" ORDER BY s.end_time DESC, s.start_time DESC, s.start_time_unix_nano DESC, s.receive_time DESC, s.name ASC" +
 		" ) = 1"
 	logFragments := []string{
 		logOrdinalCTEPrefix +
@@ -3587,6 +3621,40 @@ func TestCompareExemplarSpanCandidateOrdersNullsAsBigQuery(t *testing.T) {
 	} {
 		if got := compareExemplarSpanCandidate(tc.a, tc.b); got != tc.want {
 			t.Errorf("%s: compareExemplarSpanCandidate = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestCompareLogSpanCandidateOrdersNullsAsBigQuery(t *testing.T) {
+	span := func(end, start, startNano, receive int64, name any) map[string]any {
+		s := map[string]any{
+			"end_time":             end,
+			"start_time":           start,
+			"start_time_unix_nano": startNano,
+			"receive_time":         receive,
+		}
+		if name != nil {
+			s["name"] = name
+		}
+		return s
+	}
+	for _, tc := range []struct {
+		name string
+		a, b map[string]any
+		want int
+	}{
+		{"joined span before unmatched row", span(3, 2, 2000, 1, "chat"), nil, -1},
+		{"unmatched row after joined span", nil, span(3, 2, 2000, 1, "chat"), 1},
+		{"unmatched rows tie", nil, nil, 0},
+		{"later end_time first", span(3, 2, 2000, 1, "chat b"), span(2, 2, 2900, 1, "chat a"), -1},
+		{"later start_time_unix_nano breaks same-microsecond tie", span(3, 2, 2800, 1, "chat"), span(3, 2, 2200, 9, "chat"), -1},
+		{"earlier start_time_unix_nano loses same-microsecond tie", span(3, 2, 2200, 9, "chat"), span(3, 2, 2800, 1, "chat"), 1},
+		{"later receive_time breaks start_time_unix_nano tie", span(3, 2, 2500, 5, "chat b"), span(3, 2, 2500, 4, "chat a"), -1},
+		{"name ascending on full timestamp tie", span(3, 2, 2500, 5, "chat a"), span(3, 2, 2500, 5, "chat b"), -1},
+		{"NULL name first on full timestamp tie", span(3, 2, 2500, 5, nil), span(3, 2, 2500, 5, "chat a"), -1},
+	} {
+		if got := compareLogSpanCandidate(tc.a, tc.b); got != tc.want {
+			t.Errorf("%s: compareLogSpanCandidate = %d, want %d", tc.name, got, tc.want)
 		}
 	}
 }
