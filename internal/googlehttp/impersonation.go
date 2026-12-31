@@ -36,8 +36,8 @@ func hardenImpersonationHTTPClient(client *http.Client, defaultTimeout time.Dura
 // redirect refusal (http.ErrUseLastResponse) when CheckRedirect is nil and a
 // default overall timeout (ImpersonationClientTimeout) when Timeout is not
 // positive; positive caller timeouts and custom CheckRedirect callbacks are
-// preserved. When client is nil, impersonate.NewCredentials builds its own
-// default HTTP client.
+// preserved. At least one of source or client must be non-nil; when both are
+// nil, Token and UniverseDomain fail closed without consulting ambient ADC.
 func ImpersonatedCredentials(lifetime context.Context, source *auth.Credentials, client *http.Client, target string, delegates, scopes []string) *auth.Credentials {
 	return impersonatedCredentialsWithDefaultTimeout(lifetime, source, client, ImpersonationClientTimeout, target, delegates, scopes)
 }
@@ -57,6 +57,9 @@ func impersonatedCredentialsWithDefaultTimeout(
 	refresh := tokenProviderFunc(func(ctx context.Context) (*auth.Token, error) {
 		if ctx == nil {
 			return nil, errors.New("impersonated credentials: nil context")
+		}
+		if source == nil && hardenedClient == nil {
+			return nil, errors.New("impersonated credentials: source credentials or HTTP client is required")
 		}
 		if err := lifetime.Err(); err != nil {
 			return nil, err
@@ -83,6 +86,9 @@ func impersonatedCredentialsWithDefaultTimeout(
 		return creds.Token(ctx)
 	})
 	universeDomainProvider := auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+		if hardenedClient == nil {
+			return "", errors.New("impersonated credentials: source credentials or HTTP client is required")
+		}
 		return "googleapis.com", nil
 	})
 	if source != nil {

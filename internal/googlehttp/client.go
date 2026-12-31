@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -84,9 +85,15 @@ const maxCredentialsFileBytes = 1 << 20
 // observes a concurrent atomic replacement, such as a Secret rotation.
 const maxCredentialsReadAttempts = 2
 
+// maxImpersonationChainDepth bounds nested impersonated_service_account
+// source_credentials inspection to prevent quadratic JSON reparsing and memory
+// amplification on deeply nested credentials within the 1 MiB file cap.
+const maxImpersonationChainDepth = 16
+
 var errCredentialsFileChanged = errors.New("file changed while opening")
 var errNoDefaultCredentials = errors.New("credentials: could not find default credentials. See https://cloud.google.com/docs/authentication/external/set-up-adc for more information")
 var errRelativeWellKnownCredentials = errors.New("refusing to read relative well-known credentials path")
+var errRelativeWellKnownCertificateConfig = errors.New("refusing to read relative well-known certificate config path")
 
 // credentialsStatError marks an error from the initial pre-open Stat of a
 // credentials path before the file is known to be an existing regular file.
@@ -171,6 +178,90 @@ func CredentialsForUniverse(
 	return credentialsForUniverse(detect, data, policy, clientUniverse, true)
 }
 
+func canonicalUniverseDomain(u string) string {
+	if strings.EqualFold(u, "googleapis.com") {
+		return "googleapis.com"
+	}
+	return u
+}
+
+func ambientClientCertEnvState() (set bool, enabled bool) {
+	value, ok := os.LookupEnv("GOOGLE_API_USE_CLIENT_CERTIFICATE")
+	if !ok {
+		return false, false
+	}
+	b, _ := strconv.ParseBool(value)
+	return true, b
+}
+
+func shouldSuppressAmbientDefaultCert(universe string) (bool, error) {
+	if os.Getenv("GOOGLE_API_CERTIFICATE_CONFIG") != "" || WellKnownCredentialsFile() != "" {
+		return false, nil
+	}
+	set, enabled := ambientClientCertEnvState()
+	if set && !enabled {
+		return true, nil
+	}
+	rawCertCfg := rawWellKnownCertificateConfigFile()
+	if set && enabled {
+		return false, credentialsPathError("open", rawCertCfg, errRelativeWellKnownCertificateConfig)
+	}
+	canonUniverse := canonicalUniverseDomain(universe)
+	if canonUniverse != "" && canonUniverse != "googleapis.com" {
+		return true, nil
+	}
+	if _, err := lstatCredentialsFile(rawCertCfg); err == nil || !isMissingCredentialsPath(err) {
+		return false, credentialsPathError("open", rawCertCfg, errRelativeWellKnownCertificateConfig)
+	}
+	return true, nil
+}
+
+//nolint:staticcheck // Inspecting deprecated upstream field to resolve embedded universe_domain before ambient cert discovery.
+func peekDetectCredentialsJSON(detect *credentials.DetectOptions) []byte {
+	return detect.CredentialsJSON
+}
+
+func embeddedUniverseDomain(data []byte) (string, error) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return "", nil
+	}
+	cur := data
+	foundGDU := false
+	for depth := 0; ; depth++ {
+		if depth > maxImpersonationChainDepth {
+			return "", fmt.Errorf("impersonated_service_account source_credentials nesting depth exceeds maximum of %d", maxImpersonationChainDepth)
+		}
+		var doc struct {
+			Type           credentials.CredType `json:"type"`
+			UniverseDomain string               `json:"universe_domain"`
+			Source         json.RawMessage      `json:"source_credentials"`
+		}
+		if err := json.Unmarshal(cur, &doc); err != nil {
+			return "", err
+		}
+		if u := canonicalUniverseDomain(doc.UniverseDomain); u != "" {
+			if u != "googleapis.com" {
+				return u, nil
+			}
+			foundGDU = true
+		}
+		if doc.Type != credentials.ImpersonatedServiceAccount {
+			if foundGDU {
+				return "googleapis.com", nil
+			}
+			return "", nil
+		}
+		src := bytes.TrimSpace(doc.Source)
+		if len(src) == 0 || string(src) == "null" {
+			if foundGDU {
+				return "googleapis.com", nil
+			}
+			return "", nil
+		}
+		cur = src
+	}
+}
+
 func credentialsForUniverse(
 	detect credentials.DetectOptions, data []byte, policy CredentialsPolicy, clientUniverse string, resolveAmbientClientCert bool,
 ) (*auth.Credentials, func(), error) {
@@ -178,6 +269,9 @@ func credentialsForUniverse(
 	if err != nil {
 		return nil, nil, err
 	}
+	origTokenURL := detect.TokenURL
+	ambientClientCertAttached := false
+	ambientClientCertForced := false
 	if resolveAmbientClientCert {
 		// Let the auth library resolve ambient certificate configuration, then
 		// retain the pool ourselves rather than letting credential detection
@@ -186,23 +280,53 @@ func credentialsForUniverse(
 		if authUniverse == "" {
 			authUniverse = clientUniverse
 		}
-		opts := &httptransport.Options{
-			DisableAuthentication: true,
-			BaseRoundTripper:      base,
-			UniverseDomain:        authUniverse,
+		if authUniverse == "" {
+			authUniverse = os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN")
 		}
-		if _, err := newAuthHTTPClient(opts); err != nil {
+		if authUniverse == "" {
+			rawJSON := data
+			if len(rawJSON) == 0 {
+				rawJSON = peekDetectCredentialsJSON(&detect)
+			}
+			if len(rawJSON) > 0 {
+				if u, err := embeddedUniverseDomain(rawJSON); err == nil && u != "" {
+					authUniverse = u
+				}
+			}
+		}
+		authUniverse = canonicalUniverseDomain(authUniverse)
+		suppressAmbientCert, err := shouldSuppressAmbientDefaultCert(authUniverse)
+		if err != nil {
 			base.CloseIdleConnections()
 			return nil, nil, err
 		}
-		if opts.ClientCertProvider != nil {
-			if authUniverse != "" && authUniverse != "googleapis.com" {
-				base.CloseIdleConnections()
-				return nil, nil, fmt.Errorf("mTLS client certificate is not supported for universe domain %q", authUniverse)
+		if !suppressAmbientCert {
+			opts := &httptransport.Options{
+				DisableAuthentication: true,
+				BaseRoundTripper:      base,
+				UniverseDomain:        authUniverse,
+				// Supply a non-empty endpoint so GOOGLE_API_USE_MTLS_ENDPOINT=always
+				// does not reject non-GDU credential construction before the caller
+				// selects its sovereign API endpoint; cert discovery still uses
+				// UniverseDomain.
+				Endpoint: "https://oauth2.googleapis.com",
 			}
-			base.TLSClientConfig = CloneTLSConfigWithFloor(base.TLSClientConfig)
-			base.TLSClientConfig.GetClientCertificate = opts.ClientCertProvider
-			detect.TokenURL = credentials.GoogleMTLSTokenURL
+			if _, err := newAuthHTTPClient(opts); err != nil {
+				base.CloseIdleConnections()
+				return nil, nil, err
+			}
+			if opts.ClientCertProvider != nil {
+				if authUniverse != "" && authUniverse != "googleapis.com" {
+					base.CloseIdleConnections()
+					return nil, nil, fmt.Errorf("mTLS client certificate is not supported for universe domain %q", authUniverse)
+				}
+				base.TLSClientConfig = CloneTLSConfigWithFloor(base.TLSClientConfig)
+				base.TLSClientConfig.GetClientCertificate = opts.ClientCertProvider
+				detect.TokenURL = credentials.GoogleMTLSTokenURL
+				ambientClientCertAttached = true
+				set, enabled := ambientClientCertEnvState()
+				ambientClientCertForced = set && enabled
+			}
 		}
 	}
 	detect.Client = &http.Client{
@@ -218,7 +342,16 @@ func credentialsForUniverse(
 	detect.DisableAsyncRefresh = true
 	// Resolve ADC when the API constructor first asks for a credential
 	// property. Merely rendering client options must not consult ADC.
-	lazy := &lazyCredentials{detect: detect, data: data, policy: policy, clientUniverse: clientUniverse}
+	lazy := &lazyCredentials{
+		detect:                    detect,
+		data:                      data,
+		policy:                    policy,
+		clientUniverse:            clientUniverse,
+		baseTransport:             base,
+		origTokenURL:              origTokenURL,
+		ambientClientCertAttached: ambientClientCertAttached,
+		ambientClientCertForced:   ambientClientCertForced,
+	}
 	creds := auth.NewCredentials(&auth.CredentialsOptions{
 		TokenProvider:          auth.NewCachedTokenProvider(lazy, &auth.CachedTokenProviderOptions{DisableAsyncRefresh: true}),
 		JSON:                   data,
@@ -230,14 +363,18 @@ func credentialsForUniverse(
 }
 
 type lazyCredentials struct {
-	closeTokenConnections bool
-	once                  sync.Once
-	detect                credentials.DetectOptions
-	data                  []byte
-	policy                CredentialsPolicy
-	clientUniverse        string
-	creds                 *auth.Credentials
-	err                   error
+	closeTokenConnections     bool
+	once                      sync.Once
+	detect                    credentials.DetectOptions
+	data                      []byte
+	policy                    CredentialsPolicy
+	clientUniverse            string
+	baseTransport             *http.Transport
+	origTokenURL              string
+	ambientClientCertAttached bool
+	ambientClientCertForced   bool
+	creds                     *auth.Credentials
+	err                       error
 }
 
 // takeDetectCredentialsOverrides extracts and clears caller-supplied
@@ -338,16 +475,40 @@ func (l *lazyCredentials) load() (*auth.Credentials, error) {
 			if l.err = l.checkPolicy(header.Type, data); l.err != nil {
 				return
 			}
-			hasX509Cert, err := hasExternalAccountCertificateSource(header.Type, data)
+			loadedUniverse, err := embeddedUniverseDomain(data)
 			if err != nil {
 				l.err = err
 				return
 			}
-			if hasX509Cert {
-				// A custom client suppresses default workload certificate selection. Let
-				// the typed library resolve both default and explicit locations, regardless
-				// of the separate ambient API certificate setting.
-				l.detect.Client = nil
+			if l.ambientClientCertAttached && loadedUniverse != "" && loadedUniverse != "googleapis.com" {
+				if set, enabled := ambientClientCertEnvState(); l.ambientClientCertForced || (set && enabled) {
+					l.err = fmt.Errorf("mTLS client certificate is not supported for universe domain %q", loadedUniverse)
+					return
+				}
+				if l.baseTransport != nil && l.baseTransport.TLSClientConfig != nil {
+					tlsCfg := CloneTLSConfigWithFloor(l.baseTransport.TLSClientConfig)
+					tlsCfg.GetClientCertificate = nil
+					l.baseTransport.TLSClientConfig = tlsCfg
+				}
+				l.detect.TokenURL = l.origTokenURL
+			}
+			certInfo, err := inspectExternalAccountCertificateSource(header.Type, data)
+			if err != nil {
+				l.err = err
+				return
+			}
+			if certInfo.hasCertificate {
+				if certInfo.usesDefaultConfig && os.Getenv("GOOGLE_API_CERTIFICATE_CONFIG") == "" && WellKnownCredentialsFile() == "" {
+					l.err = credentialsPathError("open", rawWellKnownCertificateConfigFile(), errRelativeWellKnownCertificateConfig)
+					return
+				}
+				if certInfo.clearsCustomClient {
+					// A custom client suppresses default workload certificate selection.
+					// Only clear detect.Client when certificate_config_location is empty
+					// so explicit certificate_config_location keeps the hardened client
+					// on outer impersonation hops.
+					l.detect.Client = nil
+				}
 				l.closeTokenConnections = true
 			}
 			l.creds, l.err = credentials.NewCredentialsFromJSON(header.Type, data, &l.detect)
@@ -362,11 +523,21 @@ func (l *lazyCredentials) load() (*auth.Credentials, error) {
 	return l.creds, l.err
 }
 
-// hasExternalAccountCertificateSource reports whether data is an
+type externalAccountCertInfo struct {
+	hasCertificate     bool
+	clearsCustomClient bool
+	usesDefaultConfig  bool
+}
+
+// inspectExternalAccountCertificateSource reports whether data is an
 // external_account with a non-null credential_source.certificate, either
-// directly or nested inside an impersonated_service_account chain.
-func hasExternalAccountCertificateSource(credType credentials.CredType, data []byte) (bool, error) {
-	for {
+// directly or nested inside an impersonated_service_account chain, along with
+// whether it relies on default certificate config discovery.
+func inspectExternalAccountCertificateSource(credType credentials.CredType, data []byte) (externalAccountCertInfo, error) {
+	for depth := 0; ; depth++ {
+		if depth > maxImpersonationChainDepth {
+			return externalAccountCertInfo{}, fmt.Errorf("impersonated_service_account source_credentials nesting depth exceeds maximum of %d", maxImpersonationChainDepth)
+		}
 		switch credType {
 		case credentials.ExternalAccount:
 			var file struct {
@@ -375,39 +546,55 @@ func hasExternalAccountCertificateSource(credType credentials.CredType, data []b
 				} `json:"credential_source"`
 			}
 			if err := json.Unmarshal(data, &file); err != nil {
-				return false, err
+				return externalAccountCertInfo{}, err
 			}
 			cert := bytes.TrimSpace(file.Source.Certificate)
-			return len(cert) > 0 && string(cert) != "null", nil
+			if len(cert) == 0 || string(cert) == "null" {
+				return externalAccountCertInfo{}, nil
+			}
+			var certCfg struct {
+				UseDefaultCertificateConfig bool   `json:"use_default_certificate_config"`
+				CertificateConfigLocation   string `json:"certificate_config_location"`
+			}
+			if err := json.Unmarshal(cert, &certCfg); err != nil {
+				return externalAccountCertInfo{
+					hasCertificate:     true,
+					clearsCustomClient: true,
+				}, nil
+			}
+			return externalAccountCertInfo{
+				hasCertificate:     true,
+				clearsCustomClient: certCfg.CertificateConfigLocation == "",
+				usesDefaultConfig:  certCfg.UseDefaultCertificateConfig,
+			}, nil
 		case credentials.ImpersonatedServiceAccount:
 			var file struct {
 				Source json.RawMessage `json:"source_credentials"`
 			}
 			if err := json.Unmarshal(data, &file); err != nil {
-				return false, fmt.Errorf("parsing credentials JSON: %w", err)
+				return externalAccountCertInfo{}, fmt.Errorf("parsing credentials JSON: %w", err)
 			}
 			src := bytes.TrimSpace(file.Source)
 			if len(src) == 0 || string(src) == "null" {
 				// The typed loader rejects an impersonated credential without a source.
-				return false, nil
+				return externalAccountCertInfo{}, nil
 			}
 			var header struct {
 				Type credentials.CredType `json:"type"`
 			}
 			if err := json.Unmarshal(src, &header); err != nil {
-				return false, fmt.Errorf("parsing source_credentials JSON: %w", err)
+				return externalAccountCertInfo{}, fmt.Errorf("parsing source_credentials JSON: %w", err)
 			}
-			// Each nested source is strictly shorter than its parent, so the loop ends.
 			credType, data = header.Type, src
 		default:
-			return false, nil
+			return externalAccountCertInfo{}, nil
 		}
 	}
 }
 
-func rawWellKnownCredentialsFile() string {
+func rawWellKnownGcloudDir() string {
 	if runtime.GOOS == "windows" {
-		return filepath.Join(os.Getenv("APPDATA"), "gcloud", "application_default_credentials.json")
+		return filepath.Join(os.Getenv("APPDATA"), "gcloud")
 	}
 	homeDir := os.Getenv("HOME")
 	if homeDir == "" {
@@ -415,7 +602,15 @@ func rawWellKnownCredentialsFile() string {
 			homeDir = h
 		}
 	}
-	return filepath.Join(homeDir, ".config", "gcloud", "application_default_credentials.json")
+	return filepath.Join(homeDir, ".config", "gcloud")
+}
+
+func rawWellKnownCredentialsFile() string {
+	return filepath.Join(rawWellKnownGcloudDir(), "application_default_credentials.json")
+}
+
+func rawWellKnownCertificateConfigFile() string {
+	return filepath.Join(rawWellKnownGcloudDir(), "certificate_config.json")
 }
 
 // WellKnownCredentialsFile returns the gcloud application default credentials
@@ -552,7 +747,10 @@ func (l *lazyCredentials) checkPolicy(credType credentials.CredType, data []byte
 	if l.policy == nil {
 		return nil
 	}
-	for {
+	for depth := 0; ; depth++ {
+		if depth > maxImpersonationChainDepth {
+			return fmt.Errorf("impersonated_service_account source_credentials nesting depth exceeds maximum of %d", maxImpersonationChainDepth)
+		}
 		if err := l.policy(credType, data); err != nil {
 			return err
 		}
@@ -565,18 +763,18 @@ func (l *lazyCredentials) checkPolicy(credType credentials.CredType, data []byte
 		if err := json.Unmarshal(data, &file); err != nil {
 			return fmt.Errorf("parsing credentials JSON: %w", err)
 		}
-		if len(file.Source) == 0 {
+		src := bytes.TrimSpace(file.Source)
+		if len(src) == 0 || string(src) == "null" {
 			// The typed loader rejects an impersonated credential without a source.
 			return nil
 		}
 		var header struct {
 			Type credentials.CredType `json:"type"`
 		}
-		if err := json.Unmarshal(file.Source, &header); err != nil {
+		if err := json.Unmarshal(src, &header); err != nil {
 			return fmt.Errorf("parsing source_credentials JSON: %w", err)
 		}
-		// Each nested source is strictly shorter than its parent, so the loop ends.
-		credType, data = header.Type, file.Source
+		credType, data = header.Type, src
 	}
 }
 
@@ -631,7 +829,7 @@ func (l *lazyCredentials) checkMetadataServerUniverse(ctx context.Context, creds
 	if err != nil {
 		return fmt.Errorf("looking up the universe domain of metadata server credentials: %w", err)
 	}
-	if universe != l.clientUniverse {
+	if canonicalUniverseDomain(universe) != canonicalUniverseDomain(l.clientUniverse) {
 		return fmt.Errorf(
 			"the configured universe domain (%q) does not match the universe domain found in the credentials (%q)",
 			l.clientUniverse, universe,
@@ -890,6 +1088,19 @@ func newClientWithOptions(
 	}
 	ApplyTLSConfig(base, opts)
 	allOpts := append([]option.ClientOption{option.WithScopes(scopes...)}, opts...)
+	if u := configuredUniverseDomain(opts); u != "" && u != canonicalUniverseDomain(u) {
+		allOpts = append(allOpts, option.WithUniverseDomain(canonicalUniverseDomain(u)))
+	}
+	if certSrc == nil && !hasWithoutAmbientClientCert(opts) && !hasExplicitClientCertSourceOption(opts) {
+		suppressAmbientCert, err := shouldSuppressAmbientDefaultCert(configuredUniverseDomain(opts))
+		if err != nil {
+			cleanup()
+			return nil, "", nil, err
+		}
+		if suppressAmbientCert {
+			allOpts = append(allOpts, WithoutAmbientClientCert())
+		}
+	}
 	transportOpts := TransportOptionsWithExplicitClientCert(allOpts)
 	rt, err := newAPITransport(ctx, base, transportOpts...)
 	if err != nil {
@@ -909,7 +1120,7 @@ func newClientWithOptions(
 	// that already applied to rt; endpoint resolution does not allocate a pool.
 	endpointOpts := append([]option.ClientOption{}, allOpts...)
 	suppressAmbientCertSrc := certSrc
-	if suppressAmbientCertSrc == nil && hasWithoutAmbientClientCert(opts) {
+	if suppressAmbientCertSrc == nil && hasWithoutAmbientClientCert(allOpts) {
 		suppressAmbientCertSrc = noClientCertSource
 	}
 	if suppressAmbientCertSrc != nil {
@@ -1006,6 +1217,7 @@ func inspectEndpointDialSettings(opts []option.ClientOption) (endpoint, resolved
 	if universe == "" {
 		universe = "googleapis.com"
 	}
+	universe = canonicalUniverseDomain(universe)
 	resolvedDefault = defaultEndpoint
 	if defaultTemplate != "" {
 		resolvedDefault = strings.Replace(defaultTemplate, "UNIVERSE_DOMAIN", universe, 1)
@@ -1102,7 +1314,7 @@ func TransportOptionsWithExplicitClientCert(opts []option.ClientOption) []option
 	if !hasCredentialDetectOption(opts) {
 		extra = append(extra, option.WithClientCertSource(certSrc))
 	}
-	if universe := configuredUniverseDomain(opts); universe != "" && universe != "googleapis.com" {
+	if universe := canonicalUniverseDomain(configuredUniverseDomain(opts)); universe != "" && universe != "googleapis.com" {
 		endpoint, resolvedDefault := inspectEndpointDialSettings(opts)
 		if endpoint == "" {
 			if resolvedDefault == "" {
@@ -1118,6 +1330,27 @@ func TransportOptionsWithExplicitClientCert(opts []option.ClientOption) []option
 	out = append(out, opts...)
 	out = append(out, extra...)
 	return out
+}
+
+func hasExplicitClientCertSourceOption(opts []option.ClientOption) bool {
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		if reflect.TypeOf(opt).Name() == "withClientCertSource" {
+			apply := reflect.ValueOf(opt).MethodByName("Apply")
+			if !apply.IsValid() || apply.Type().NumIn() != 1 || apply.Type().In(0).Kind() != reflect.Pointer {
+				continue
+			}
+			settings := reflect.New(apply.Type().In(0).Elem())
+			apply.Call([]reflect.Value{settings})
+			source, _ := settings.Elem().FieldByName("ClientCertSource").Interface().(option.ClientCertSource)
+			if source != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // configureAPICertificate resolves the provider before auth middleware wraps the
@@ -1151,6 +1384,16 @@ func configureAPICertificate(base *http.Transport, opts []option.ClientOption) e
 	}
 	if config.UniverseDomain == "" {
 		config.UniverseDomain = os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN")
+	}
+	config.UniverseDomain = canonicalUniverseDomain(config.UniverseDomain)
+	if !explicitCertSource {
+		suppressAmbientCert, err := shouldSuppressAmbientDefaultCert(config.UniverseDomain)
+		if err != nil {
+			return err
+		}
+		if suppressAmbientCert {
+			return nil
+		}
 	}
 	if _, err := newAuthHTTPClient(config); err != nil {
 		return err
