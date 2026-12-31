@@ -26,11 +26,13 @@
  * before it, so the time filter reaches the partitioned base table (including a
  * table that requires a partition filter) and cannot be crossed by the dedup
  * window. On an incremental run, candidates whose (trace_id, service_name,
- * span_id) already exists in stg_spans_dedup within the bounded 7-day lookback
- * before window_start ([window_start - 7 days, window_start)) are skipped
+ * span_id) already exists in stg_spans_dedup within the bounded 8-day lookback
+ * before window_start ([window_start - 8 days, window_start)) are skipped
  * because ORDER BY start_time ASC guarantees the earlier staged row strictly
  * dominates any later redelivery while keeping DATE(start_time) partition
- * pruning bounded.
+ * pruning bounded and ensuring the staging lookback covers the 24-hour context
+ * shift plus the 7-day lookback before context_start in
+ * m_gen_ai_agent_trajectory and the assertions.
  */
 config {
   type: "incremental",
@@ -98,7 +100,7 @@ WHERE s.start_time >= window_start
   ${when(incremental(), `AND NOT EXISTS (
     SELECT 1
     FROM ${self()} AS existing
-    WHERE existing.start_time >= TIMESTAMP_SUB(window_start, INTERVAL 7 DAY)
+    WHERE existing.start_time >= TIMESTAMP_SUB(window_start, INTERVAL 8 DAY)
       AND existing.start_time < window_start
       AND existing.trace_id = s.trace_id
       AND existing.service_name IS NOT DISTINCT FROM s.service_name

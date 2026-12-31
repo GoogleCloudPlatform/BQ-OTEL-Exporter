@@ -205,7 +205,9 @@ failed full refresh) via `LEAST(candidate_window_start, prev_window_start)` so
 every staging table, mart, and assertion automatically re-covers the failed
 window across retries. In addition, `m_gen_ai_agent_trajectory` includes any trace in the 24-hour
 `context_start` window that has a staged span in `stg_spans_dedup` not yet
-present in the trajectory mart, and both assertions validate staged and emitted
+present in the trajectory mart (or an emitted mart row dominated by an earlier
+staged span in the 7-day lookback, so incremental runs and backdated
+`--vars=run_timestamp` backfills self-heal), and both assertions validate staged and emitted
 spans across the full 24-hour `context_start` window. A first run or a full
 refresh uses the Unix epoch as `window_start` and rebuilds everything.
 
@@ -288,6 +290,18 @@ optional and separate from the trace marts:
   Logging `LogSeverity` pair that `otel_logs_as_alllogs` reports (the same
   expression, resolved once per record), and `error_count` counts the records
   whose resolved severity is `ERROR`, `CRITICAL`, `ALERT` or `EMERGENCY`.
+- **Recomputing older hours after filter updates.** Existing deployments whose
+  rollup table still includes older hours counted before the
+  `gen_ai.evaluation.name` exclusion can recompute those hours while raw
+  `otel_logs` still retains them via targeted
+  `dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true,run_timestamp=<ISO-8601 UTC>`
+  backfills (setting `run_timestamp` to the target start hour plus the 3-hour
+  lookback, consistent with [When to run](#when-to-run)) or a one-time
+  `--full-refresh` with `--tags otel_log_marts` and
+  `--vars=enable_log_volume_rollup=true` (see
+  [Full refresh and retention](#full-refresh-and-retention): `--full-refresh`
+  deletes all hours from `1970-01-01` and only re-inserts hours still present
+  in raw `otel_logs`, even with `protected: true`).
 
 ### Metric exemplars
 
@@ -526,9 +540,13 @@ hours after it, and numbers `step_index` over the whole trace. A trace is exact
 when the first event of the trace is at or after `window_start - 24h`, that is,
 when every one of its spans starts in the range the run reads. Spans older than
 that are never rewritten or included in topology reconstruction (incremental
-runs only inspect a bounded 7-day lookback window in `stg_spans_dedup` before
-`window_start` / `window_start - 24h` to suppress cross-window duplicate
-redeliveries and detect prior-dominated duplicate mart rows), so these are
+runs only inspect a bounded 8-day lookback in `stg_spans_dedup` before
+`window_start`, covering the 24-hour context shift plus the 7-day lookback
+before `window_start - 24h` in `m_gen_ai_agent_trajectory` and the assertions,
+to suppress cross-window duplicate redeliveries, self-heal prior-dominated
+duplicate mart rows on incremental runs and `--vars=run_timestamp` backfills,
+and flag any remaining duplicate mart rows; `--full-refresh` skips the lookback
+scan with an empty typed `prior_dominated_spans` table), so these are
 corrected only by a full refresh:
 
 - a parent that arrives after its trace has left the window,
@@ -731,7 +749,7 @@ dominance), so they check the run that just finished.
 | Assertion | A row is returned when |
 |:---|:---|
 | `assert_no_orphan_tokens` | a span of the trajectory mart breaks a token invariant. The `violation` column names the rule: `projected_token_differs_from_raw` (a token count is neither `NULL` nor the staged count), `rollup_token_changed` (a span that is not a token leaf has an uncovered count or lost/changed a count, or a partial leaf nulled an uncovered count), `token_leaf_without_tokens` (a token leaf with no count left), `token_double_counted_with_child` (a token leaf whose counts are all covered by emitted descendants up to 32 hops, or a partial leaf that keeps a count an emitted descendant already covers) or `span_missing_from_trajectory` (a staged span that reports tokens is not in the mart) |
-| `assert_no_unhandled_cycles` | a staged span appears in the trajectory mart zero times (`span_missing_from_trajectory`: it is in a parent cycle or deeper than 16 levels, which the trajectory does not emit) or more than once (`span_in_trajectory_more_than_once`, including an emitted mart row in the context window that is dominated by an earlier staged row in the bounded 7-day lookback) |
+| `assert_no_unhandled_cycles` | a staged span appears in the trajectory mart zero times (`span_missing_from_trajectory`: it is in a parent cycle or deeper than 16 levels, which the trajectory does not emit) or more than once (`span_in_trajectory_more_than_once`, including an emitted mart row in the context window that is dominated by an earlier staged row in the bounded 7-day lookback or a multi-row duplicate absent from the current staged context window) |
 
 They check the invariants that make a sum of `gen_ai_usage_*_tokens` over the
 rows with `is_token_leaf` count each token once, and that no span is silently

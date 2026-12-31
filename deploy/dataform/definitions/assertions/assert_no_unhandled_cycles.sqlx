@@ -19,7 +19,9 @@
  * bounded 7-day lookback in stg_spans_dedup before context_start
  * ([context_start - 7 days, context_start)) to exclude cross-window duplicate
  * redeliveries from staged and flag any emitted mart row that is dominated by
- * an earlier staged row as span_in_trajectory_more_than_once.
+ * an earlier staged row (or any duplicate multi-row emitted span absent from
+ * staged, while allowing valid single-row expired protected mart rows) as
+ * span_in_trajectory_more_than_once.
  */
 config {
   type: "assertion",
@@ -125,3 +127,13 @@ WHERE EXISTS (
     AND prior.service_name IS NOT DISTINCT FROM emitted.service_name
     AND prior.span_id = emitted.span_id
 )
+  OR (
+    emitted.emitted_rows > 1
+    AND NOT EXISTS (
+      SELECT 1
+      FROM staged AS s
+      WHERE s.trace_id = emitted.trace_id
+        AND s.service_name IS NOT DISTINCT FROM emitted.service_name
+        AND s.span_id = emitted.span_id
+    )
+  )

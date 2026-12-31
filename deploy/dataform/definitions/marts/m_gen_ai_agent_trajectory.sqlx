@@ -39,7 +39,11 @@
  * full refresh. Incremental runs perform one bounded 7-day lookback read of
  * stg_spans_dedup ([context_start - 7 days, context_start)) into the temporary
  * table prior_dominated_spans solely to suppress cross-window duplicate
- * redeliveries and detect prior-dominated duplicate mart rows. Spans that
+ * redeliveries, touch and self-heal any already-emitted prior-dominated mart
+ * rows in touched_traces during DELETE + INSERT (including on backdated
+ * vars.run_timestamp backfills), and detect any remaining duplicate mart rows
+ * in post_operations. Full-refresh runs emit an empty typed
+ * prior_dominated_spans table without scanning stg_spans_dedup. Spans that
  * arrive after a trace has left the window are not picked up until a full
  * refresh. Spans in a parent cycle, or deeper than 16 levels, are not emitted
  * by the view and are not emitted here; assert_no_unhandled_cycles reports
@@ -62,15 +66,15 @@ pre_operations {
   DECLARE context_start TIMESTAMP DEFAULT TIMESTAMP_SUB(window_start, INTERVAL 24 HOUR)
   ---
   CREATE TEMP TABLE prior_dominated_spans AS
-  WITH
+  ${when(incremental(), `WITH
     prior_candidates AS (
       SELECT trace_id, service_name, span_id
       FROM ${ref("stg_spans_dedup")}
       WHERE start_time >= context_start
-      ${when(incremental(), `UNION DISTINCT
+      UNION DISTINCT
       SELECT trace_id, service_name, span_id
       FROM ${self()}
-      WHERE start_time >= context_start`)}
+      WHERE start_time >= context_start
     )
   SELECT DISTINCT
     k.trace_id,
@@ -85,7 +89,11 @@ pre_operations {
       AND prior.trace_id = k.trace_id
       AND prior.service_name IS NOT DISTINCT FROM k.service_name
       AND prior.span_id = k.span_id
-  )
+  )`, `SELECT
+    CAST(NULL AS STRING) AS trace_id,
+    CAST(NULL AS STRING) AS service_name,
+    CAST(NULL AS STRING) AS span_id
+  WHERE FALSE`)}
   ---
   CREATE TEMP TABLE touched_traces AS
   SELECT DISTINCT
@@ -110,6 +118,19 @@ pre_operations {
       WHERE prior.trace_id = s.trace_id
         AND prior.service_name IS NOT DISTINCT FROM s.service_name
         AND prior.span_id = s.span_id
+    )
+  UNION DISTINCT
+  SELECT DISTINCT
+    m.trace_id,
+    m.service_name
+  FROM ${self()} AS m
+  WHERE m.start_time >= context_start
+    AND EXISTS (
+      SELECT 1
+      FROM prior_dominated_spans AS prior
+      WHERE prior.trace_id = m.trace_id
+        AND prior.service_name IS NOT DISTINCT FROM m.service_name
+        AND prior.span_id = m.span_id
     )`)}
   ---
   CREATE TEMP TABLE trajectory_rows AS
@@ -780,6 +801,16 @@ post_operations {
         AND prior.service_name IS NOT DISTINCT FROM emitted.service_name
         AND prior.span_id = emitted.span_id
     )
+      OR (
+        emitted.emitted_rows > 1
+        AND NOT EXISTS (
+          SELECT 1
+          FROM staged AS s
+          WHERE s.trace_id = emitted.trace_id
+            AND s.service_name IS NOT DISTINCT FROM emitted.service_name
+            AND s.span_id = emitted.span_id
+        )
+      )
   )
   ---
   CREATE OR REPLACE TEMP TABLE _bq_otel_orphan_token_violations AS

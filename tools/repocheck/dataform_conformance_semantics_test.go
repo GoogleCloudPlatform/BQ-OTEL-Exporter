@@ -248,10 +248,18 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 		t.Fatalf("parse prior_dominated_spans (full) query: %v", err)
 	}
 	touchedQ, err := dfxStmtQuery(trajRun.find("temp table touched_traces"), 5)
-	if err != nil || len(touchedQ.branches) != 1 {
-		t.Fatalf("parse touched_traces query: %v", err)
+	if err != nil || len(touchedQ.branches) != 2 {
+		t.Fatalf("parse touched_traces query: %v (branches=%d)", err, func() int {
+			if touchedQ == nil {
+				return 0
+			}
+			return len(touchedQ.branches)
+		}())
 	}
-	touchedWhere := touchedQ.branches[0].clauses["WHERE"]
+	touchedFullQ, err := dfxStmtQuery(trajFullRun.find("temp table touched_traces"), 5)
+	if err != nil || len(touchedFullQ.branches) != 1 {
+		t.Fatalf("parse touched_traces (full) query: %v", err)
+	}
 	rowsQ, err := dfxStmtQuery(trajRun.find("temp table trajectory_rows"), 5)
 	if err != nil {
 		t.Fatalf("parse trajectory_rows query: %v", err)
@@ -262,6 +270,15 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 	}
 	spansWhere := spansCTE.branches[0].clauses["WHERE"]
 	spansQualify := spansCTE.branches[0].clauses["QUALIFY"]
+	rowsFullQ, err := dfxStmtQuery(trajFullRun.find("temp table trajectory_rows"), 5)
+	if err != nil {
+		t.Fatalf("parse trajectory_rows (full) query: %v", err)
+	}
+	spansFullCTE := dfxCTE(rowsFullQ, "spans")
+	if spansFullCTE == nil || len(spansFullCTE.branches) != 1 {
+		t.Fatalf("missing spans CTE in trajectory_rows (full)")
+	}
+	spansFullWhere := spansFullCTE.branches[0].clauses["WHERE"]
 	postCyclesSQL, err := dfxAssertNotExistsSQL(trajRun.find("assert no_unhandled_cycles"))
 	if err != nil {
 		t.Fatalf("extract post_operations assert no_unhandled_cycles: %v", err)
@@ -452,47 +469,70 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 			t.Fatalf("evaluating prior_dominated_spans: %v", err)
 		}
 
-		// Evaluate touched_traces WHERE directly from m_gen_ai_agent_trajectory.sqlx AST.
+		// Evaluate touched_traces directly from m_gen_ai_agent_trajectory.sqlx AST
+		// (all UNION DISTINCT branches on incremental, or single branch on full refresh).
+		activeTouchedQ := touchedQ
+		if !incremental {
+			activeTouchedQ = touchedFullQ
+		}
 		touched := map[string]bool{}
 		var touchedRows []dfxSpanRow
-		for _, r := range next {
-			if r.notInStaged {
-				continue
+		for bi, br := range activeTouchedQ.branches {
+			fromToks := br.clauses["FROM"]
+			if len(fromToks) < 3 || fromToks[len(fromToks)-2].up != "AS" {
+				t.Fatalf("touched_traces branch %d FROM %q must end with AS <alias>", bi+1, dashJoin(fromToks))
 			}
-			env := map[string]any{
-				"window_start":             win,
-				"context_start":            contextStart,
-				"__mart_rows__":            martSnapshot,
-				"__staged_rows__":          next,
-				"__prior_dominated_rows__": priorDominatedRows,
-				"start_time":               r.startTime,
-				"s.start_time":             r.startTime,
-				"trace_id":                 r.traceID,
-				"s.trace_id":               r.traceID,
-				"service_name":             r.serviceName,
-				"s.service_name":           r.serviceName,
-				"span_id":                  r.spanID,
-				"s.span_id":                r.spanID,
-			}
-			var isTouched bool
-			if incremental {
-				isTouched, err = dfxEvalBoolToks(touchedWhere, env)
-				if err != nil {
-					t.Fatalf("evaluating touched_traces WHERE: %v", err)
+			alias := strings.ToLower(fromToks[len(fromToks)-1].text)
+			tableRef := strings.ToLower(strings.ReplaceAll(dashJoin(fromToks[:len(fromToks)-2]), " ", ""))
+			var sourceRows []dfxSpanRow
+			switch tableRef {
+			case "ref." + dfxStaging:
+				for _, r := range next {
+					if !r.notInStaged {
+						sourceRows = append(sourceRows, r)
+					}
 				}
-			} else {
-				isTouched = !r.startTime.Before(win)
+			case "self":
+				sourceRows = martSnapshot
+			default:
+				t.Fatalf("touched_traces branch %d unsupported FROM %q", bi+1, tableRef)
 			}
-			if isTouched {
-				tk := r.traceID + "|" + r.serviceName
-				if !touched[tk] {
-					touched[tk] = true
-					touchedRows = append(touchedRows, dfxSpanRow{traceID: r.traceID, serviceName: r.serviceName})
+			branchWhere := br.clauses["WHERE"]
+			for _, r := range sourceRows {
+				env := map[string]any{
+					"window_start":             win,
+					"context_start":            contextStart,
+					"__mart_rows__":            martSnapshot,
+					"__staged_rows__":          next,
+					"__prior_dominated_rows__": priorDominatedRows,
+					"start_time":               r.startTime,
+					alias + ".start_time":      r.startTime,
+					"trace_id":                 r.traceID,
+					alias + ".trace_id":        r.traceID,
+					"service_name":             r.serviceName,
+					alias + ".service_name":    r.serviceName,
+					"span_id":                  r.spanID,
+					alias + ".span_id":         r.spanID,
+				}
+				isTouched, err := dfxEvalBoolToks(branchWhere, env)
+				if err != nil {
+					t.Fatalf("evaluating touched_traces branch %d WHERE: %v", bi+1, err)
+				}
+				if isTouched {
+					tk := r.traceID + "|" + r.serviceName
+					if !touched[tk] {
+						touched[tk] = true
+						touchedRows = append(touchedRows, dfxSpanRow{traceID: r.traceID, serviceName: r.serviceName})
+					}
 				}
 			}
 		}
 
 		// Evaluate the spans CTE WHERE + QUALIFY directly from m_gen_ai_agent_trajectory.sqlx AST.
+		activeSpansWhere := spansWhere
+		if !incremental {
+			activeSpansWhere = spansFullWhere
+		}
 		var spansCandidates []dfxSpanRow
 		var candidateNextIdx []int
 		for i, r := range next {
@@ -515,14 +555,9 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 				"span_id":                  r.spanID,
 				"s.span_id":                r.spanID,
 			}
-			var keep bool
-			if incremental {
-				keep, err = dfxEvalBoolToks(spansWhere, env)
-				if err != nil {
-					t.Fatalf("evaluating spans CTE WHERE: %v", err)
-				}
-			} else {
-				keep = !r.startTime.Before(contextStart) && touched[r.traceID+"|"+r.serviceName]
+			keep, err := dfxEvalBoolToks(activeSpansWhere, env)
+			if err != nil {
+				t.Fatalf("evaluating spans CTE WHERE: %v", err)
 			}
 			if keep {
 				spansCandidates = append(spansCandidates, r)
@@ -598,7 +633,11 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 			}
 		}
 
-		postCommitted, _, _, err := evalTrajectoryPostOps(trajRun.post, next, priorDominatedRows, win)
+		activeTrajPost := trajRun.post
+		if !incremental {
+			activeTrajPost = trajFullRun.post
+		}
+		postCommitted, _, _, err := evalTrajectoryPostOps(activeTrajPost, next, priorDominatedRows, win)
 		if err != nil {
 			t.Fatalf("evalTrajectoryPostOps: %v", err)
 		}
@@ -1179,13 +1218,13 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 			}
 		})
 
-		// Prior-dominated emitted mart duplicate detection: if both Row A
-		// (< context_start) and Row B (>= context_start) already sit in
-		// m_gen_ai_agent_trajectory on an untouched trace, both the commit
-		// barrier and assert_no_unhandled_cycles must fail with
-		// span_in_trajectory_more_than_once (blocking is_committed = TRUE),
-		// while preserving expired protected mart rows absent from stg_spans_dedup.
-		t.Run("prior_dominated_emitted_mart_duplicate_caught_without_false_positives", func(t *testing.T) {
+		// Prior-dominated emitted mart duplicates self-heal automatically on
+		// incremental runs (touched_traces branch 2 selects prior-dominated
+		// emitted traces so DELETE + INSERT purges dominated Row B without
+		// touching expired single-row protected mart rows), while both the
+		// post_operations commit barrier and standalone assert_no_unhandled_cycles
+		// still fail closed if a dominated duplicate remains unhealed in the mart.
+		t.Run("prior_dominated_emitted_mart_duplicate_self_heals_and_assertions_fail_closed", func(t *testing.T) {
 			run24hTS := run2TS.Add(24 * time.Hour)
 			wantWin24h := wantWin2.Add(24 * time.Hour) // context_start = 2026-12-30 09:00Z
 			preUpgradeRows := []dfxSpanRow{
@@ -1199,35 +1238,51 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 					startTime: rowBTS, inMart: true, isTokenLeaf: true,
 					inputTokens: dfxInt64(100), rawInput: dfxInt64(100),
 				},
-				// Expired protected mart row absent from stg_spans_dedup must NOT be flagged.
+				// Expired protected single-row mart span absent from stg_spans_dedup
+				// must remain untouched and must NOT be flagged.
 				{
 					traceID: "t_expired", serviceName: "svc", spanID: "s_protected",
 					startTime: rowBTS, notInStaged: true, inMart: true, isTokenLeaf: true,
 					inputTokens: dfxInt64(25), rawInput: dfxInt64(25),
 				},
 			}
-			_, resDup := runDAGStepWith(run24hTS, true, nil, true, preUpgradeRows, false, spansQualify, false)
-			if resDup.committed {
-				t.Fatalf("expected commit barrier to block is_committed=TRUE on prior-dominated emitted duplicate, got committed=true")
+
+			// 1. Direct pre-heal assertion check: if Row B remains unhealed in the
+			// mart (for example after a spans CTE regression), both post_operations
+			// and standalone assert_no_unhandled_cycles fail closed with
+			// span_in_trajectory_more_than_once and block is_committed = TRUE.
+			priorDomRows, err := dfxEvalPriorDominatedQuery(priorDomQ, preUpgradeRows, wantWin24h)
+			if err != nil {
+				t.Fatalf("dfxEvalPriorDominatedQuery: %v", err)
 			}
-			if !slices.Equal(resDup.cycleViolations["s1"], []string{"span_in_trajectory_more_than_once"}) {
-				t.Fatalf("cycle violations = %v, want s1:[span_in_trajectory_more_than_once]", resDup.cycleViolations)
+			postCommitted, postCyc, _, err := evalTrajectoryPostOps(trajRun.post, preUpgradeRows, priorDomRows, wantWin24h)
+			if err != nil {
+				t.Fatalf("evalTrajectoryPostOps on unhealed duplicate: %v", err)
 			}
-			if _, fp := resDup.cycleViolations["s_protected"]; fp {
-				t.Fatalf("expired protected mart row s_protected falsely flagged: %v", resDup.cycleViolations)
+			if postCommitted {
+				t.Fatal("expected commit barrier to block is_committed=TRUE on unhealed prior-dominated duplicate")
+			}
+			if !slices.Equal(postCyc["s1"], []string{"span_in_trajectory_more_than_once"}) {
+				t.Fatalf("post_operations cycle violations = %v, want s1:[span_in_trajectory_more_than_once]", postCyc)
+			}
+			if _, fp := postCyc["s_protected"]; fp {
+				t.Fatalf("expired protected mart row s_protected falsely flagged: %v", postCyc)
+			}
+			standaloneCyc, err := dfxEvalUnhandledCyclesAssertion(cyclesRun.body, preUpgradeRows, wantWin24h)
+			if err != nil {
+				t.Fatalf("dfxEvalUnhandledCyclesAssertion on unhealed duplicate: %v", err)
+			}
+			if !reflect.DeepEqual(standaloneCyc, postCyc) {
+				t.Fatalf("standalone cycle violations %v != post_operations %v", standaloneCyc, postCyc)
 			}
 
-			// Mutation proof: dropping the UNION ALL branch misses the duplicate.
+			// Mutation proof: dropping the UNION ALL branch misses the unhealed duplicate.
 			for _, cycSQL := range []string{cyclesRun.body, postCyclesSQL} {
 				unionIdx := strings.Index(cycSQL, "UNION ALL")
 				if unionIdx < 0 {
 					t.Fatal("missing UNION ALL in cycle assertion SQL")
 				}
 				mutNoUnion := cycSQL[:unionIdx]
-				priorDomRows, err := dfxEvalPriorDominatedQuery(priorDomQ, preUpgradeRows, wantWin24h)
-				if err != nil {
-					t.Fatalf("dfxEvalPriorDominatedQuery: %v", err)
-				}
 				gotMut, err := dfxEvalUnhandledCyclesAssertionWithPrior(mutNoUnion, preUpgradeRows, priorDomRows, wantWin24h)
 				if err != nil {
 					t.Fatalf("dfxEvalUnhandledCyclesAssertionWithPrior (no UNION ALL): %v", err)
@@ -1237,47 +1292,324 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 				}
 			}
 
-			// Self-healing when the trace IS touched (e.g., a new sibling span arrives):
-			// DELETE + INSERT purges the dominated Row B and commits cleanly.
-			healedInput := append(slices.Clone(preUpgradeRows), dfxSpanRow{
-				traceID: "t_dup", serviceName: "svc", spanID: "s2",
-				startTime: sibling24hTS, rawInput: dfxInt64(50),
-			})
-			healedState, resHeal := runDAGStep(run24hTS, true, nil, true, healedInput, false)
-			if !resHeal.committed || len(resHeal.cycleViolations) != 0 || !healedState[0].inMart || healedState[1].inMart {
-				t.Fatalf("self-heal run = (res=%+v, RowA=%v, RowB=%v), want committed=true 0 violations RowA=true RowB=false",
-					resHeal, healedState[0].inMart, healedState[1].inMart)
+			// 2. Automatic self-healing on incremental run without any sibling span:
+			// touched_traces branch 2 picks up t_dup, DELETE + INSERT purges Row B,
+			// Row A and expired s_protected stay in mart, and the run commits cleanly.
+			healedState, resHeal := runDAGStep(run24hTS, true, nil, true, preUpgradeRows, false)
+			if !resHeal.committed || len(resHeal.cycleViolations) != 0 || resHeal.touchedTraceCnt != 1 ||
+				!healedState[0].inMart || healedState[1].inMart || !healedState[2].inMart {
+				t.Fatalf("self-heal run = (res=%+v, RowA=%v, RowB=%v, expired=%v), want committed=true 0 violations touched=1 RowA=true RowB=false expired=true",
+					resHeal, healedState[0].inMart, healedState[1].inMart, healedState[2].inMart)
 			}
 		})
 
-		// Bounded 7-day prior lookback check across stg_spans_dedup,
-		// m_gen_ai_agent_trajectory, and assert_no_unhandled_cycles.
-		t.Run("bounded_7_day_prior_lookback_window", func(t *testing.T) {
+		// Exercises prior_candidates's FROM ${self()} branch when Row B is absent
+		// from stg_spans_dedup (notInStaged: true, inMart: true) while Row A sits
+		// in stg_spans_dedup in [context_start - 7d, context_start).
+		t.Run("not_in_staged_prior_dominated_mart_row_self_heals_via_self_candidates", func(t *testing.T) {
+			run24hTS := run2TS.Add(24 * time.Hour)
+			wantWin24h := wantWin2.Add(24 * time.Hour) // context_start = 2026-12-30 09:00Z
+			rows := []dfxSpanRow{
+				{
+					traceID: "t_selfcand", serviceName: "svc", spanID: "s1",
+					startTime: rowATS, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(100), rawInput: dfxInt64(100),
+				},
+				{
+					traceID: "t_selfcand", serviceName: "svc", spanID: "s1",
+					startTime: rowBTS, notInStaged: true, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(100), rawInput: dfxInt64(100),
+				},
+			}
+			priorDomRows, err := dfxEvalPriorDominatedQuery(priorDomQ, rows, wantWin24h)
+			if err != nil {
+				t.Fatalf("dfxEvalPriorDominatedQuery: %v", err)
+			}
+			if len(priorDomRows) != 1 || priorDomRows[0].spanID != "s1" {
+				t.Fatalf("prior_dominated_spans = %+v, want [s1] via FROM ${self()} branch", priorDomRows)
+			}
+			preHealViol, err := dfxEvalUnhandledCyclesAssertion(cyclesRun.body, rows, wantWin24h)
+			if err != nil {
+				t.Fatalf("dfxEvalUnhandledCyclesAssertion: %v", err)
+			}
+			if !slices.Equal(preHealViol["s1"], []string{"span_in_trajectory_more_than_once"}) {
+				t.Fatalf("pre-heal standalone cycle violations = %v, want s1:[span_in_trajectory_more_than_once]", preHealViol)
+			}
+			healed, res := runDAGStep(run24hTS, true, nil, true, rows, false)
+			if !res.committed || len(res.cycleViolations) != 0 || res.touchedTraceCnt != 1 || !healed[0].inMart || healed[1].inMart {
+				t.Fatalf("notInStaged self-heal = (res=%+v, RowA=%v, RowB=%v), want committed=true 0 violations touched=1 RowA=true RowB=false",
+					res, healed[0].inMart, healed[1].inMart)
+			}
+		})
+
+		// Exact backdated --vars=run_timestamp backfill scenario: Row B (>8 days
+		// after Row A) was legitimately admitted at W1 for both a trace with a
+		// sibling span (t_bf) and a solo trace with no sibling (t_bf_solo). A
+		// backdated --vars=run_timestamp backfill at W2 pulls Row A into
+		// [W2 - 8d, W2) (so stg_spans_dedup removes Row B) and into [C2 - 7d, C2)
+		// (so prior_dominated_spans catches Row B via self_candidates).
+		// touched_traces branch 2 picks up both traces (and is the sole trigger
+		// for t_bf_solo), purges Row B from the mart during DELETE + INSERT while
+		// preserving Row A and sibling s2, commits cleanly without deadlocking,
+		// and the next ordinary hourly run advances without resurrecting Row B.
+		t.Run("backdated_run_timestamp_backfill_self_heals_without_deadlock", func(t *testing.T) {
+			tDec01 := time.Date(2026, 12, 1, 0, 30, 0, 0, time.UTC)
+			tDec09Span := time.Date(2026, 12, 9, 1, 30, 0, 0, time.UTC)
+			tDec09Sibling := time.Date(2026, 12, 9, 1, 40, 0, 0, time.UTC)
+			run1Now := time.Date(2026, 12, 1, 3, 30, 0, 0, time.UTC)     // W0 = 2026-12-01 00:00Z
+			run2Now := time.Date(2026, 12, 9, 4, 30, 0, 0, time.UTC)     // W1 = 2026-12-09 01:00Z
+			backfillNow := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC) // W2 = 2026-12-08 12:00Z, C2 = 2026-12-07 12:00Z
+			nextHourNow := time.Date(2026, 12, 9, 5, 30, 0, 0, time.UTC) // W3 = 2026-12-09 02:00Z
+			wantW0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+			wantW1 := time.Date(2026, 12, 9, 1, 0, 0, 0, time.UTC)
+			wantW2 := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+			wantW3 := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
+
+			// carryMartState combines newly staged rows from stageSpansStep with
+			// existing m_gen_ai_agent_trajectory state (preserving inMart flags on
+			// matching rows and retaining mart-only rows deleted from staging as
+			// notInStaged=true, inMart=true, matching separate BigQuery tables).
+			carryMartState := func(staged, prevState []dfxSpanRow) []dfxSpanRow {
+				out := slices.Clone(staged)
+				for _, prev := range prevState {
+					if !prev.inMart {
+						continue
+					}
+					matched := false
+					for i := range out {
+						if !out[i].notInStaged &&
+							out[i].traceID == prev.traceID &&
+							out[i].serviceName == prev.serviceName &&
+							out[i].spanID == prev.spanID &&
+							out[i].startTime.Equal(prev.startTime) {
+							out[i].inMart = true
+							out[i].isTokenLeaf = prev.isTokenLeaf
+							out[i].inputTokens = prev.inputTokens
+							out[i].outputTokens = prev.outputTokens
+							out[i].reasoningTokens = prev.reasoningTokens
+							out[i].cacheReadTokens = prev.cacheReadTokens
+							out[i].cacheCreationTokens = prev.cacheCreationTokens
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						martOnly := prev
+						martOnly.notInStaged = true
+						out = append(out, martOnly)
+					}
+				}
+				return out
+			}
+			findMartRows := func(rows []dfxSpanRow, traceID, spanID string) []time.Time {
+				var out []time.Time
+				for _, r := range rows {
+					if r.inMart && r.traceID == traceID && r.spanID == spanID {
+						out = append(out, r.startTime)
+					}
+				}
+				return out
+			}
+
+			// Step 1: Row A arrives for both t_bf and t_bf_solo at W0.
+			raw0 := []dfxSpanRow{
+				{traceID: "t_bf", serviceName: "svc", spanID: "s1", startTime: tDec01, rawInput: dfxInt64(100)},
+				{traceID: "t_bf_solo", serviceName: "svc", spanID: "s1", startTime: tDec01, rawInput: dfxInt64(100)},
+			}
+			staged0 := stageSpansStep(wantW0, nil, raw0)
+			state0, res0 := runDAGStep(run1Now, true, nil, true, staged0, false)
+			if !res0.windowStart.Equal(wantW0) || !res0.committed || len(findMartRows(state0, "t_bf", "s1")) != 1 || len(findMartRows(state0, "t_bf_solo", "s1")) != 1 {
+				t.Fatalf("Step 1 (W0) = %+v, want window=%v committed=true both traces inMart", res0, wantW0)
+			}
+
+			// Step 2: >8 days later at W1, Row B (redelivered s1) arrives for both
+			// traces, plus sibling s2 on t_bf only. Because Row A is >8 days before
+			// W1 (outside stg_spans_dedup's 8-day lookback and >7d before C1), Row B
+			// is legitimately admitted into both stg_spans_dedup and the mart.
+			raw1 := []dfxSpanRow{
+				{traceID: "t_bf", serviceName: "svc", spanID: "s1", startTime: tDec01, rawInput: dfxInt64(100)},
+				{traceID: "t_bf", serviceName: "svc", spanID: "s1", startTime: tDec09Span, rawInput: dfxInt64(100)},
+				{traceID: "t_bf", serviceName: "svc", spanID: "s2", startTime: tDec09Sibling, rawInput: dfxInt64(50)},
+				{traceID: "t_bf_solo", serviceName: "svc", spanID: "s1", startTime: tDec01, rawInput: dfxInt64(100)},
+				{traceID: "t_bf_solo", serviceName: "svc", spanID: "s1", startTime: tDec09Span, rawInput: dfxInt64(100)},
+			}
+			staged1 := carryMartState(stageSpansStep(wantW1, state0, raw1), state0)
+			if len(staged1) != 5 {
+				t.Fatalf("Step 2 staged len = %d, want 5", len(staged1))
+			}
+			// Row A (Dec 01) and Row B (Dec 09, >8d apart) legitimately coexist
+			// before the backdated backfill pulls Row A back into [C2 - 7d, C2).
+			state1, res1 := runDAGStepWith(run2Now, true, &res0.windowStart, res0.committed, staged1, false, spansQualify, false)
+			if !res1.windowStart.Equal(wantW1) || !res1.committed ||
+				len(findMartRows(state1, "t_bf", "s1")) != 2 ||
+				len(findMartRows(state1, "t_bf", "s2")) != 1 ||
+				len(findMartRows(state1, "t_bf_solo", "s1")) != 2 {
+				t.Fatalf("Step 2 (W1) = %+v, want committed=true with Row A + Row B in mart for both traces", res1)
+			}
+
+			// Step 3: Operator runs backdated --vars=run_timestamp=2026-12-08T15:00:00Z
+			// (W2 = 2026-12-08 12:00Z, C2 = 2026-12-07 12:00Z).
+			// First, stg_spans_dedup at W2 deletes >= W2 and suppresses Row B (Row A
+			// at Dec 01 00:30Z is inside [W2 - 8d, W2)), leaving Row B as mart-only
+			// (notInStaged=true, inMart=true). Then m_gen_ai_agent_trajectory's
+			// touched_traces branch 2 picks up both t_bf and t_bf_solo (the sole
+			// trigger for t_bf_solo), purges Row B from the mart, preserves Row A
+			// and s2, and commits cleanly without deadlocking.
+			staged2 := carryMartState(stageSpansStep(wantW2, state1, raw1), state1)
+			state2, res2 := runDAGStep(backfillNow, true, &res1.windowStart, res1.committed, staged2, false)
+			if !res2.windowStart.Equal(wantW2) || !res2.committed || res2.violatingSpanCnt != 0 || res2.touchedTraceCnt != 2 {
+				t.Fatalf("Step 3 (backdated W2) = %+v, want window=%v committed=true viol=0 touched=2", res2, wantW2)
+			}
+			if got := findMartRows(state2, "t_bf", "s1"); len(got) != 1 || !got[0].Equal(tDec01) {
+				t.Fatalf("Step 3 t_bf/s1 mart rows = %v, want [%v]", got, tDec01)
+			}
+			if got := findMartRows(state2, "t_bf", "s2"); len(got) != 1 || !got[0].Equal(tDec09Sibling) {
+				t.Fatalf("Step 3 t_bf/s2 mart rows = %v, want [%v]", got, tDec09Sibling)
+			}
+			if got := findMartRows(state2, "t_bf_solo", "s1"); len(got) != 1 || !got[0].Equal(tDec01) {
+				t.Fatalf("Step 3 t_bf_solo/s1 mart rows = %v, want [%v]", got, tDec01)
+			}
+
+			// Step 4: Next ordinary hourly run at W3 advances cleanly with global
+			// mart uniqueness intact and zero resurrection of Row B.
+			staged3 := carryMartState(stageSpansStep(wantW3, state2, raw1), state2)
+			state3, res3 := runDAGStep(nextHourNow, true, &res2.windowStart, res2.committed, staged3, false)
+			if !res3.windowStart.Equal(wantW3) || !res3.committed || res3.violatingSpanCnt != 0 {
+				t.Fatalf("Step 4 (next hourly W3) = %+v, want window=%v committed=true viol=0", res3, wantW3)
+			}
+			if got := findMartRows(state3, "t_bf", "s1"); len(got) != 1 || !got[0].Equal(tDec01) {
+				t.Fatalf("Step 4 t_bf/s1 mart rows = %v, want [%v]", got, tDec01)
+			}
+			if got := findMartRows(state3, "t_bf_solo", "s1"); len(got) != 1 || !got[0].Equal(tDec01) {
+				t.Fatalf("Step 4 t_bf_solo/s1 mart rows = %v, want [%v]", got, tDec01)
+			}
+		})
+
+		// Expired protected mart rows absent from stg_spans_dedup: valid single-row
+		// spans (emitted_rows == 1) pass with 0 violations, while multi-row
+		// duplicates (emitted_rows > 1) fail closed with
+		// span_in_trajectory_more_than_once and block is_committed = TRUE.
+		t.Run("expired_protected_multi_row_duplicate_caught_while_single_row_allowed", func(t *testing.T) {
+			wantWin24h := wantWin2.Add(24 * time.Hour)
+			rows := []dfxSpanRow{
+				{
+					traceID: "t_exp_ok", serviceName: "svc", spanID: "s_exp_ok",
+					startTime: rowBTS, notInStaged: true, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(15), rawInput: dfxInt64(15),
+				},
+				{
+					traceID: "t_exp_dup", serviceName: "svc", spanID: "s_exp_dup",
+					startTime: rowBTS, notInStaged: true, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(20), rawInput: dfxInt64(20),
+				},
+				{
+					traceID: "t_exp_dup", serviceName: "svc", spanID: "s_exp_dup",
+					startTime: rowBTS.Add(time.Second), notInStaged: true, inMart: true, isTokenLeaf: true,
+					inputTokens: dfxInt64(20), rawInput: dfxInt64(20),
+				},
+			}
+			for name, cycSQL := range map[string]string{
+				"standalone":      cyclesRun.body,
+				"post_operations": postCyclesSQL,
+			} {
+				got, err := dfxEvalUnhandledCyclesAssertionWithPrior(cycSQL, rows, nil, wantWin24h)
+				if err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				if !slices.Equal(got["s_exp_dup"], []string{"span_in_trajectory_more_than_once"}) {
+					t.Fatalf("%s violations = %v, want s_exp_dup:[span_in_trajectory_more_than_once]", name, got)
+				}
+				if _, fp := got["s_exp_ok"]; fp {
+					t.Fatalf("%s falsely flagged single-row expired protected span s_exp_ok: %v", name, got)
+				}
+				// Mutation proof: dropping the OR (emitted.emitted_rows > 1 ...) clause misses s_exp_dup.
+				orIdx := strings.Index(cycSQL, "OR (")
+				if orIdx < 0 {
+					t.Fatalf("%s missing OR ( clause in branch 2", name)
+				}
+				mutNoOr := cycSQL[:orIdx]
+				gotMut, err := dfxEvalUnhandledCyclesAssertionWithPrior(mutNoOr, rows, nil, wantWin24h)
+				if err != nil {
+					t.Fatalf("%s (mutated no OR): %v", name, err)
+				}
+				if len(gotMut) != 0 {
+					t.Fatalf("%s dropping OR clause unexpectedly caught expired multi-row duplicate: %v", name, gotMut)
+				}
+			}
+			postCommitted, postCyc, _, err := evalTrajectoryPostOps(trajRun.post, rows, nil, wantWin24h)
+			if err != nil {
+				t.Fatalf("evalTrajectoryPostOps: %v", err)
+			}
+			if postCommitted || !slices.Equal(postCyc["s_exp_dup"], []string{"span_in_trajectory_more_than_once"}) {
+				t.Fatalf("post_operations = (committed=%v, cyc=%v), want committed=false s_exp_dup:[span_in_trajectory_more_than_once]", postCommitted, postCyc)
+			}
+		})
+
+		// Bounded lookback alignment: stg_spans_dedup uses an 8-day lookback before
+		// window_start (so [window_start - 8d, window_start) is a superset of
+		// [context_start - 7d, context_start) and eliminates the (7d, 8d]
+		// admission/suppression/resurrection band), while trajectory and assertions
+		// use the 7-day lookback before context_start.
+		t.Run("bounded_prior_lookback_window_and_8_day_staging_alignment", func(t *testing.T) {
 			run24hTS := run2TS.Add(24 * time.Hour)
 			wantWin24h := wantWin2.Add(24 * time.Hour) // context_start = 2026-12-30 09:00Z
 			contextStart24h := wantWin24h.Add(-24 * time.Hour)
 			within7dTS := contextStart24h.Add(-6 * 24 * time.Hour)
 			beyond7dTS := contextStart24h.Add(-8 * 24 * time.Hour)
 
-			// 1. stg_spans_dedup: 6d prior suppresses incoming Row B; 8d prior does not.
-			staged6d := stageSpansStep(
-				wantWin2,
-				[]dfxSpanRow{{traceID: "t_lb", serviceName: "svc", spanID: "s_6d", startTime: wantWin2.Add(-6 * 24 * time.Hour), rawInput: dfxInt64(10)}},
-				[]dfxSpanRow{{traceID: "t_lb", serviceName: "svc", spanID: "s_6d", startTime: rowBTS, rawInput: dfxInt64(10)}},
-			)
-			if len(staged6d) != 1 {
-				t.Fatalf("6d prior in stg_spans_dedup kept %d rows, want 1 (suppressed)", len(staged6d))
-			}
-			staged8d := stageSpansStep(
-				wantWin2,
-				[]dfxSpanRow{{traceID: "t_lb", serviceName: "svc", spanID: "s_8d", startTime: wantWin2.Add(-8 * 24 * time.Hour), rawInput: dfxInt64(10)}},
-				[]dfxSpanRow{{traceID: "t_lb", serviceName: "svc", spanID: "s_8d", startTime: rowBTS, rawInput: dfxInt64(10)}},
-			)
-			if len(staged8d) != 2 {
-				t.Fatalf("8d prior in stg_spans_dedup kept %d rows, want 2 (outside 7-day lookback)", len(staged8d))
+			// 1. stg_spans_dedup 8-day lookback: 6d, 7d12h, and exact 8d boundary are
+			// suppressed; 9d (outside 8-day lookback) is not.
+			for _, tc := range []struct {
+				name    string
+				age     time.Duration
+				wantLen int
+			}{
+				{name: "6d_suppressed", age: 6 * 24 * time.Hour, wantLen: 1},
+				{name: "7d12h_suppressed", age: 7*24*time.Hour + 12*time.Hour, wantLen: 1},
+				{name: "8d_boundary_suppressed", age: 8 * 24 * time.Hour, wantLen: 1},
+				{name: "9d_admitted", age: 9 * 24 * time.Hour, wantLen: 2},
+			} {
+				got := stageSpansStep(
+					wantWin2,
+					[]dfxSpanRow{{traceID: "t_lb", serviceName: "svc", spanID: "s_" + tc.name, startTime: wantWin2.Add(-tc.age), rawInput: dfxInt64(10)}},
+					[]dfxSpanRow{{traceID: "t_lb", serviceName: "svc", spanID: "s_" + tc.name, startTime: rowBTS, rawInput: dfxInt64(10)}},
+				)
+				if len(got) != tc.wantLen {
+					t.Fatalf("stg_spans_dedup %s kept %d rows, want %d", tc.name, len(got), tc.wantLen)
+				}
 			}
 
-			// 2. Trajectory mart + cycle assertion: 6d prior suppresses/catches, 8d prior does not.
+			// 2. Exact (7d, 8d] redelivery timeline: Row A (Dec 01 00:30Z) and Row B
+			// (Dec 08 01:30Z, 7d 1h later) arriving at W1 = Dec 08 01:00Z must be
+			// rejected at staging with zero 24-hour resurrection at W2 = Dec 09 01:00Z.
+			tDec01 := time.Date(2026, 12, 1, 0, 30, 0, 0, time.UTC)
+			tDec08 := time.Date(2026, 12, 8, 1, 30, 0, 0, time.UTC)
+			w1 := time.Date(2026, 12, 8, 1, 0, 0, 0, time.UTC)
+			w2 := time.Date(2026, 12, 9, 1, 0, 0, 0, time.UTC)
+			r1Now := time.Date(2026, 12, 8, 4, 30, 0, 0, time.UTC)
+			r2Now := time.Date(2026, 12, 9, 4, 30, 0, 0, time.UTC)
+			priorA := []dfxSpanRow{
+				{traceID: "t_band", serviceName: "svc", spanID: "s_band", startTime: tDec01, inMart: true, isTokenLeaf: true, inputTokens: dfxInt64(100), rawInput: dfxInt64(100)},
+			}
+			rawBand := []dfxSpanRow{
+				{traceID: "t_band", serviceName: "svc", spanID: "s_band", startTime: tDec01, rawInput: dfxInt64(100)},
+				{traceID: "t_band", serviceName: "svc", spanID: "s_band", startTime: tDec08, rawInput: dfxInt64(100)},
+			}
+			stagedW1 := stageSpansStep(w1, priorA, rawBand)
+			if len(stagedW1) != 1 || !stagedW1[0].startTime.Equal(tDec01) {
+				t.Fatalf("(7d, 8d] redelivery at W1 staged %d rows (%+v), want only Row A", len(stagedW1), stagedW1)
+			}
+			stateW1, resW1 := runDAGStep(r1Now, true, nil, true, stagedW1, false)
+			if !resW1.committed || resW1.violatingSpanCnt != 0 {
+				t.Fatalf("W1 run = %+v, want committed=true viol=0", resW1)
+			}
+			stagedW2 := stageSpansStep(w2, stateW1, rawBand)
+			stateW2, resW2 := runDAGStep(r2Now, true, &resW1.windowStart, resW1.committed, stagedW2, false)
+			if !resW2.committed || resW2.violatingSpanCnt != 0 || len(stateW2) != 1 || !stateW2[0].inMart {
+				t.Fatalf("W2 (+24h) run = (res=%+v, rows=%d), want committed=true viol=0 1 row (zero resurrection)", resW2, len(stateW2))
+			}
+
+			// 3. Trajectory mart + cycle assertion: 6d prior suppresses, 8d prior does not.
 			rows6d := []dfxSpanRow{
 				{traceID: "t_lb6", serviceName: "svc", spanID: "s_6d", startTime: within7dTS, inMart: true, isTokenLeaf: true, inputTokens: dfxInt64(10), rawInput: dfxInt64(10)},
 				{traceID: "t_lb6", serviceName: "svc", spanID: "s_6d", startTime: rowBTS, inMart: false, rawInput: dfxInt64(10)},
@@ -1294,6 +1626,27 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 			state8d, res8d := runDAGStep(run24hTS, true, nil, true, rows8d, false)
 			if !res8d.committed || !state8d[1].inMart || res8d.touchedTraceCnt != 1 {
 				t.Fatalf("8d prior DAG step = (res=%+v, RowB.inMart=%v), want committed=true RowB.inMart=true touched=1", res8d, state8d[1].inMart)
+			}
+		})
+
+		// Full refresh emits an empty typed prior_dominated_spans table (0 rows,
+		// no scan of stg_spans_dedup) and rebuilds touched_traces + trajectory_rows
+		// cleanly through post_operations.
+		t.Run("full_refresh_emits_empty_prior_dominated_spans_and_rebuilds", func(t *testing.T) {
+			epoch := time.Unix(0, 0).UTC()
+			rows := []dfxSpanRow{
+				{traceID: "t_full", serviceName: "svc", spanID: "s_full", startTime: rowBTS, rawInput: dfxInt64(42)},
+			}
+			gotPrior, err := dfxEvalPriorDominatedQuery(priorDomFullQ, rows, epoch)
+			if err != nil {
+				t.Fatalf("dfxEvalPriorDominatedQuery (full): %v", err)
+			}
+			if len(gotPrior) != 0 {
+				t.Fatalf("full refresh prior_dominated_spans = %+v, want empty", gotPrior)
+			}
+			fullState, resFull := runDAGStep(run2TS, false, nil, true, rows, false)
+			if !resFull.windowStart.Equal(epoch) || !resFull.committed || resFull.materializedCnt != 1 || resFull.violatingSpanCnt != 0 || !fullState[0].inMart {
+				t.Fatalf("full refresh DAG step = (res=%+v, inMart=%v), want window=epoch committed=true mat=1 viol=0 inMart=true", resFull, fullState[0].inMart)
 			}
 		})
 
@@ -1460,10 +1813,28 @@ func dfxApplyStagedQualify(rows []dfxSpanRow, qualifyToks []dashTok) ([]dfxSpanR
 }
 
 // dfxEvalPriorDominatedQuery evaluates the pre_operations CREATE TEMP TABLE
-// prior_dominated_spans query AST against staged and mart rows.
+// prior_dominated_spans query AST against staged and mart rows (or evaluates
+// the tableless WHERE FALSE empty-typed query emitted on full refresh).
 func dfxEvalPriorDominatedQuery(q *dashQuery, rows []dfxSpanRow, win time.Time) ([]dfxSpanRow, error) {
 	if q == nil || len(q.branches) != 1 {
 		return nil, errors.New("prior_dominated_spans query must have 1 outer branch")
+	}
+	if len(q.ctes) == 0 && len(q.branches[0].clauses["FROM"]) == 0 {
+		whereToks := q.branches[0].clauses["WHERE"]
+		if len(whereToks) == 0 {
+			return nil, errors.New("tableless prior_dominated_spans query missing WHERE clause")
+		}
+		keep, err := dfxEvalBoolToks(whereToks, map[string]any{
+			"window_start":  win,
+			"context_start": win.Add(-24 * time.Hour),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("evaluating tableless prior_dominated_spans WHERE: %w", err)
+		}
+		if keep {
+			return nil, errors.New("tableless prior_dominated_spans WHERE evaluated to true, want FALSE")
+		}
+		return nil, nil
 	}
 	candCTE := dfxCTE(q, "prior_candidates")
 	if candCTE == nil || len(candCTE.branches) == 0 {
@@ -1738,6 +2109,8 @@ func dfxEvalBoolToks(toks []dashTok, env map[string]any) (bool, error) {
 				rowSetKey = "__touched_rows__"
 			case "prior_dominated_spans":
 				rowSetKey = "__prior_dominated_rows__"
+			case "staged":
+				rowSetKey = "__staged_filtered_rows__"
 			case "ref." + dfxStaging:
 				rowSetKey = "__staged_rows__"
 			case "self":
@@ -2504,7 +2877,8 @@ func dfxEvalUnhandledCyclesAssertionWithPrior(sqlText string, rows, priorDominat
 		}
 	}
 
-	// 4. Evaluate optional branch 1 (UNION ALL SELECT ... FROM emitted WHERE EXISTS (prior_dominated_spans)).
+	// 4. Evaluate optional branch 1 (UNION ALL SELECT ... FROM emitted WHERE
+	// EXISTS (prior_dominated_spans) OR (emitted.emitted_rows > 1 AND NOT EXISTS (staged))).
 	if len(q.branches) == 2 {
 		b2 := q.branches[1]
 		if gotFrom := dashJoin(b2.clauses["FROM"]); gotFrom != "EMITTED" {
@@ -2525,8 +2899,17 @@ func dfxEvalUnhandledCyclesAssertionWithPrior(sqlText string, rows, priorDominat
 		if b2Violation == "" {
 			return nil, errors.New("unhandled cycles branch 2 missing violation string literal")
 		}
+		stagedAsSpanRows := make([]dfxSpanRow, 0, len(stagedRows))
+		for _, sr := range stagedRows {
+			stagedAsSpanRows = append(stagedAsSpanRows, dfxSpanRow{
+				traceID:     sr.traceID,
+				serviceName: sr.serviceName,
+				spanID:      sr.spanID,
+			})
+		}
 		for _, er := range emittedRows {
 			env := maps.Clone(baseEnv)
+			env["__staged_filtered_rows__"] = stagedAsSpanRows
 			env["emitted.trace_id"] = er.traceID
 			env["emitted.service_name"] = er.serviceName
 			env["emitted.span_id"] = er.spanID
