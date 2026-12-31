@@ -920,6 +920,9 @@ func TestSchemaMismatchExtraRequiredAndASCIIFolding(t *testing.T) {
 			col("future_nullable_struct", tStruct, nullable,
 				col("inner_required", tString, required),
 			),
+			col("future_repeated_struct", tStruct, repeated,
+				col("inner_required", tString, required),
+			),
 		)
 		have.Fields[1].Fields = append(have.Fields[1].Fields,
 			col("extra_attr", tString, nullable),
@@ -928,6 +931,111 @@ func TestSchemaMismatchExtraRequiredAndASCIIFolding(t *testing.T) {
 		if got := SchemaMismatch(want, have); len(got) != 0 {
 			t.Fatalf("SchemaMismatch = %v, want empty for additive nullable/repeated columns", got)
 		}
+	})
+
+	t.Run("duplicate case-colliding columns in have rejected with first-wins comparison", func(t *testing.T) {
+		wantNullable := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+			col("span_id", tString, nullable),
+			col("resource", tStruct, nullable,
+				col("attributes", tJSON, nullable),
+			),
+		}}
+
+		t.Run("wanted column duplicate type mismatch uses first-wins", func(t *testing.T) {
+			have := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+				col("SPAN_ID", tInt64, required),
+				col("span_id", tString, nullable),
+				col("resource", tStruct, nullable,
+					col("attributes", tJSON, nullable),
+				),
+			}}
+			got := SchemaMismatch(wantNullable, have)
+			joined := strings.Join(got, "; ")
+			for _, sub := range []string{
+				`span_id (duplicate column, conflicts with "SPAN_ID")`,
+				"span_id (type INT64, want STRING)",
+			} {
+				if !strings.Contains(joined, sub) {
+					t.Fatalf("SchemaMismatch = %v, want %q reported", got, sub)
+				}
+			}
+		})
+
+		t.Run("wanted column duplicate mode mismatch uses first-wins", func(t *testing.T) {
+			have := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+				col("SPAN_ID", tString, required),
+				col("span_id", tString, nullable),
+				col("resource", tStruct, nullable,
+					col("attributes", tJSON, nullable),
+				),
+			}}
+			got := SchemaMismatch(wantNullable, have)
+			joined := strings.Join(got, "; ")
+			for _, sub := range []string{
+				`span_id (duplicate column, conflicts with "SPAN_ID")`,
+				"span_id (mode REQUIRED, want NULLABLE)",
+			} {
+				if !strings.Contains(joined, sub) {
+					t.Fatalf("SchemaMismatch = %v, want %q reported", got, sub)
+				}
+			}
+		})
+
+		t.Run("nested wanted column duplicate rejected", func(t *testing.T) {
+			have := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+				col("span_id", tString, nullable),
+				col("resource", tStruct, nullable,
+					col("attributes", tJSON, nullable),
+					col("ATTRIBUTES", tJSON, nullable),
+				),
+			}}
+			got := SchemaMismatch(wantNullable, have)
+			joined := strings.Join(got, "; ")
+			wantSub := `resource.ATTRIBUTES (duplicate column, conflicts with "attributes")`
+			if !strings.Contains(joined, wantSub) {
+				t.Fatalf("SchemaMismatch = %v, want %q reported", got, wantSub)
+			}
+		})
+
+		t.Run("extra top-level duplicate rejected", func(t *testing.T) {
+			have := proto.Clone(wantNullable).(*storagepb.TableSchema)
+			have.Fields = append(have.Fields,
+				col("extra", tString, nullable),
+				col("EXTRA", tString, nullable),
+			)
+			got := SchemaMismatch(wantNullable, have)
+			joined := strings.Join(got, "; ")
+			wantSub := `EXTRA (duplicate column, conflicts with "extra")`
+			if !strings.Contains(joined, wantSub) {
+				t.Fatalf("SchemaMismatch = %v, want %q reported", got, wantSub)
+			}
+		})
+
+		t.Run("duplicate inside extra NULLABLE and REPEATED STRUCT rejected", func(t *testing.T) {
+			have := proto.Clone(wantNullable).(*storagepb.TableSchema)
+			have.Fields = append(have.Fields,
+				col("extra_struct", tStruct, nullable,
+					col("k", tString, nullable),
+					col("K", tString, nullable),
+				),
+				col("extra_rep", tStruct, repeated,
+					col("inner", tStruct, nullable,
+						col("tag", tString, nullable),
+						col("TAG", tString, nullable),
+					),
+				),
+			)
+			got := SchemaMismatch(wantNullable, have)
+			joined := strings.Join(got, "; ")
+			for _, sub := range []string{
+				`extra_struct.K (duplicate column, conflicts with "k")`,
+				`extra_rep.inner.TAG (duplicate column, conflicts with "tag")`,
+			} {
+				if !strings.Contains(joined, sub) {
+					t.Fatalf("SchemaMismatch = %v, want %q reported", got, sub)
+				}
+			}
+		})
 	})
 
 	t.Run("non-ASCII homoglyphs do not match ASCII columns", func(t *testing.T) {
@@ -1176,6 +1284,164 @@ func TestFlexibleColumnNames(t *testing.T) {
 				if strings.Contains(errDyn.Error(), "col_") {
 					t.Errorf("encodeDynamicPB error = %q leaked synthetic proto field name", errDyn.Error())
 				}
+			}
+		})
+	}
+}
+
+func TestFastPathMatchesAll(t *testing.T) {
+	ts := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+		col("SPAN_ID", tString, required),
+		col("RESOURCE", tStruct, nullable,
+			col("ATTRIBUTES", tJSON, nullable),
+		),
+		col("NOTE", tString, nullable),
+	}}
+	enc, err := New(ts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if !enc.plan.hasNested {
+		t.Fatal("expected plan.hasNested == true")
+	}
+
+	tests := []struct {
+		name string
+		row  transform.Row
+		want bool
+	}{
+		{
+			name: "exact match with nested struct",
+			row: transform.Row{
+				"SPAN_ID":  "s1",
+				"RESOURCE": transform.Row{"ATTRIBUTES": "{}"},
+			},
+			want: true,
+		},
+		{
+			name: "lowercase match on uppercase schema with nested struct",
+			row: transform.Row{
+				"span_id":  "s1",
+				"resource": transform.Row{"attributes": "{}"},
+			},
+			want: true,
+		},
+		{
+			name: "same-length case-colliding keys with omitted sibling rejected",
+			row: transform.Row{
+				"SPAN_ID": "s1",
+				"span_id": "s2",
+			},
+			want: false,
+		},
+		{
+			name: "mixed-case non-lowercase key rejected",
+			row: transform.Row{
+				"Span_Id":  "s1",
+				"RESOURCE": transform.Row{"ATTRIBUTES": "{}"},
+			},
+			want: false,
+		},
+		{
+			name: "unknown column rejected",
+			row: transform.Row{
+				"SPAN_ID": "s1",
+				"UNKNOWN": "x",
+			},
+			want: false,
+		},
+		{
+			name: "empty row matches",
+			row:  transform.Row{},
+			want: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := fastPathMatchesAll(enc.plan, tc.row); got != tc.want {
+				t.Fatalf("fastPathMatchesAll(%+v) = %v, want %v", tc.row, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRequiredSingularStructNil(t *testing.T) {
+	ts := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+		col("meta", tStruct, required,
+			col("id", tString, nullable),
+		),
+		col("label", tString, nullable),
+	}}
+	enc, err := New(ts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Positive control: a non-nil empty struct satisfies the REQUIRED singular
+	// STRUCT constraint and encodes identically on both paths.
+	validRow := transform.Row{"meta": transform.Row{}, "label": "ok"}
+	wirePlan, err := enc.Encode(validRow)
+	if err != nil {
+		t.Fatalf("Encode(non-nil empty required struct): %v", err)
+	}
+	wireDyn, err := enc.encodeDynamicPB(validRow)
+	if err != nil {
+		t.Fatalf("encodeDynamicPB(non-nil empty required struct): %v", err)
+	}
+	assertMessagesEqual(t, "non-nil empty required struct plan vs dyn", enc, wirePlan, wireDyn)
+
+	tests := []struct {
+		name         string
+		row          transform.Row
+		wantFastPath bool
+	}{
+		{
+			name:         "fast-path untyped nil",
+			row:          transform.Row{"meta": nil, "label": "ok"},
+			wantFastPath: true,
+		},
+		{
+			name:         "fast-path typed nil transform.Row",
+			row:          transform.Row{"meta": transform.Row(nil), "label": "ok"},
+			wantFastPath: true,
+		},
+		{
+			name:         "fast-path typed nil map[string]any",
+			row:          transform.Row{"meta": map[string]any(nil), "label": "ok"},
+			wantFastPath: true,
+		},
+		{
+			name:         "folded-path untyped nil",
+			row:          transform.Row{"Meta": nil, "label": "ok"},
+			wantFastPath: false,
+		},
+		{
+			name:         "folded-path typed nil transform.Row",
+			row:          transform.Row{"Meta": transform.Row(nil), "label": "ok"},
+			wantFastPath: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := fastPathMatchesAll(enc.plan, tc.row); got != tc.wantFastPath {
+				t.Fatalf("fastPathMatchesAll = %v, want %v", got, tc.wantFastPath)
+			}
+			_, errPlan := enc.Encode(tc.row)
+			if errPlan == nil {
+				t.Fatalf("Encode(%s) succeeded, want required field error", tc.name)
+			}
+			if !strings.Contains(errPlan.Error(), `required field "meta" not set`) {
+				t.Errorf("Encode error = %q, want %q", errPlan.Error(), `required field "meta" not set`)
+			}
+			if strings.Contains(errPlan.Error(), "col_") {
+				t.Errorf("Encode error = %q leaked synthetic proto field name", errPlan.Error())
+			}
+
+			_, errDyn := enc.encodeDynamicPB(tc.row)
+			if errDyn == nil {
+				t.Fatalf("encodeDynamicPB(%s) succeeded, want required field error", tc.name)
 			}
 		})
 	}

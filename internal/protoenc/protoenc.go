@@ -420,23 +420,29 @@ func scalar(fd protoreflect.FieldDescriptor, val any) (protoreflect.Value, error
 //
 // Extra NULLABLE or REPEATED columns in the destination table are fine: they
 // represent additive evolution, and a writer pinned to an older contract simply
-// leaves them NULL or empty. Missing columns, incompatible types or modes, and
-// extra REQUIRED columns (top-level or inside nested STRUCTs) are reported,
-// because rows written against this contract would be rejected by BigQuery.
+// leaves them NULL or empty. Missing columns, incompatible types or modes,
+// extra REQUIRED columns (top-level or inside nested STRUCTs), and duplicate
+// ASCII case-insensitive columns anywhere in have are reported, because rows
+// written against this contract would be rejected by BigQuery or New(have).
 func SchemaMismatch(want, have *storagepb.TableSchema) []string {
 	return schemaMismatchFields("", want.GetFields(), have.GetFields())
 }
 
 func schemaMismatchFields(prefix string, want, have []*storagepb.TableFieldSchema) []string {
 	byName := make(map[string]*storagepb.TableFieldSchema, len(have))
+	var missing []string
 	for _, f := range have {
 		if f == nil {
 			continue
 		}
-		byName[asciiLower(f.GetName())] = f
+		lower := asciiLower(f.GetName())
+		if existing, dup := byName[lower]; dup {
+			missing = append(missing, fmt.Sprintf("%s%s (duplicate column, conflicts with %q)", prefix, f.GetName(), existing.GetName()))
+			continue
+		}
+		byName[lower] = f
 	}
 	wantedNames := make(map[string]struct{}, len(want))
-	var missing []string
 	for _, wf := range want {
 		if wf == nil {
 			continue
@@ -482,8 +488,31 @@ func schemaMismatchFields(prefix string, want, have []*storagepb.TableFieldSchem
 		if hf.GetMode() == storagepb.TableFieldSchema_REQUIRED {
 			missing = append(missing, fmt.Sprintf("%s%s (extra REQUIRED column)", prefix, hf.GetName()))
 		}
+		if len(hf.GetFields()) > 0 {
+			missing = append(missing, schemaDuplicateFields(prefix+hf.GetName()+".", hf.GetFields())...)
+		}
 	}
 	return missing
+}
+
+func schemaDuplicateFields(prefix string, fields []*storagepb.TableFieldSchema) []string {
+	seen := make(map[string]string, len(fields))
+	var dups []string
+	for _, f := range fields {
+		if f == nil {
+			continue
+		}
+		lower := asciiLower(f.GetName())
+		if existing, dup := seen[lower]; dup {
+			dups = append(dups, fmt.Sprintf("%s%s (duplicate column, conflicts with %q)", prefix, f.GetName(), existing))
+		} else {
+			seen[lower] = f.GetName()
+		}
+		if len(f.GetFields()) > 0 {
+			dups = append(dups, schemaDuplicateFields(prefix+f.GetName()+".", f.GetFields())...)
+		}
+	}
+	return dups
 }
 
 // ProtoDescriptorFor is a convenience for callers that only need the
