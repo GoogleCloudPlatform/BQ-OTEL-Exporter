@@ -4,6 +4,7 @@
 package bigquery // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -318,7 +319,9 @@ func unwrapClientURLErrors(err error) error {
 	}
 }
 
-func isClientTLSCertVerificationError(err error) bool {
+// IsTLSCertVerificationError reports whether err is a permanent TLS
+// certificate verification or non-TLS record-header failure.
+func IsTLSCertVerificationError(err error) bool {
 	var (
 		certVerifyErr    *tls.CertificateVerificationError
 		recordHeaderVal  tls.RecordHeaderError
@@ -357,13 +360,13 @@ func isClientTLSCertVerificationError(err error) bool {
 		errors.As(err, &unhandledExtPtr)
 }
 
-func isPermanentClientCredentialError(err error) bool {
-	var (
-		syntaxErr    *json.SyntaxError
-		unmarshalErr *json.UnmarshalTypeError
-	)
-	if errors.As(err, &syntaxErr) || errors.As(err, &unmarshalErr) {
-		return true
+// IsPermanentCredentialConfigMessage reports whether err carries a known
+// permanent credential-configuration or ADC-discovery error message. It does not
+// match bare JSON syntax/type errors so callers handling BigQuery REST
+// responses do not treat transient non-JSON proxy/gateway bodies as permanent.
+func IsPermanentCredentialConfigMessage(err error) bool {
+	if err == nil {
+		return false
 	}
 	lower := strings.ToLower(err.Error())
 	return strings.Contains(lower, "gdch_service_account") ||
@@ -372,8 +375,28 @@ func isPermanentClientCredentialError(err error) bool {
 		strings.Contains(lower, "unsupported credentials type") ||
 		strings.Contains(lower, "missing 'type' field in credentials") ||
 		strings.Contains(lower, "parsing credentials json") ||
+		strings.Contains(lower, "parsing credentials file") ||
+		strings.Contains(lower, "loading credentials file") ||
+		strings.Contains(lower, "loading credentials.json") ||
 		strings.Contains(lower, "has unsupported type") ||
 		strings.Contains(lower, "could not find default credentials")
+}
+
+// IsTransientSocketErrno reports whether errno represents a transient socket
+// or network condition that should be retried as a connection error.
+func IsTransientSocketErrno(errno syscall.Errno) bool {
+	return isTransientSocketErrno(errno)
+}
+
+func isPermanentClientCredentialError(err error) bool {
+	var (
+		syntaxErr    *json.SyntaxError
+		unmarshalErr *json.UnmarshalTypeError
+	)
+	if errors.As(err, &syntaxErr) || errors.As(err, &unmarshalErr) {
+		return true
+	}
+	return IsPermanentCredentialConfigMessage(err)
 }
 
 // IsQuotaAPIReason reports whether a BigQuery legacy or AIP-193 error reason
@@ -506,6 +529,140 @@ func extractMetadataHTTPCode(err error) int {
 	return 0
 }
 
+func isAuthPrefixBoundary(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == ':' || b == '"' || b == '\''
+}
+
+// extractAuthMessageHTTPStatus parses HTTP status codes formatted by
+// cloud.google.com/go/auth impersonation and STS/WIF token providers as
+// "impersonate: status code <NNN>: <body>" or
+// "credentials: status code <NNN>: <body>". It requires an explicit token
+// boundary before the prefix and exactly three ASCII digits in [100, 599]
+// followed immediately by ':'.
+func extractAuthMessageHTTPStatus(msg string) (code int, body string, ok bool) {
+	for _, prefix := range []string{"impersonate: status code ", "credentials: status code "} {
+		for off := 0; off < len(msg); {
+			rel := strings.Index(msg[off:], prefix)
+			if rel < 0 {
+				break
+			}
+			idx := off + rel
+			if idx == 0 || isAuthPrefixBoundary(msg[idx-1]) {
+				rest := msg[idx+len(prefix):]
+				if len(rest) >= 4 &&
+					rest[0] >= '1' && rest[0] <= '5' &&
+					rest[1] >= '0' && rest[1] <= '9' &&
+					rest[2] >= '0' && rest[2] <= '9' &&
+					rest[3] == ':' {
+					if parsed, err := strconv.Atoi(rest[:3]); err == nil && parsed >= 100 && parsed <= 599 {
+						return parsed, strings.TrimSpace(rest[4:]), true
+					}
+				}
+			}
+			off = idx + len(prefix)
+		}
+	}
+	return 0, "", false
+}
+
+func authBodyHasRetryableQuota(body []byte) bool {
+	var envelope struct {
+		Error struct {
+			Status string `json:"status"`
+			Errors []struct {
+				Reason string `json:"reason"`
+			} `json:"errors"`
+			Details []struct {
+				Type   string `json:"@type"`
+				Reason string `json:"reason"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&envelope); err != nil {
+		return false
+	}
+	if IsQuotaAPIReason(envelope.Error.Status) {
+		return true
+	}
+	for _, item := range envelope.Error.Errors {
+		if IsQuotaAPIReason(item.Reason) {
+			return true
+		}
+	}
+	hasQuotaFailure := false
+	hasRetryInfo := false
+	for _, detail := range envelope.Error.Details {
+		if strings.HasSuffix(detail.Type, "/google.rpc.ErrorInfo") && IsQuotaAPIReason(detail.Reason) {
+			return true
+		}
+		if strings.HasSuffix(detail.Type, "/google.rpc.QuotaFailure") {
+			hasQuotaFailure = true
+		}
+		if strings.HasSuffix(detail.Type, "/google.rpc.RetryInfo") {
+			hasRetryInfo = true
+		}
+	}
+	return hasQuotaFailure && hasRetryInfo
+}
+
+// HasRetryableAuthQuotaBody reports whether an OAuth2, IAM impersonation, or
+// STS/WIF HTTP 403 authentication error carries a structured JSON quota or
+// rate-limit body (AIP-193 ErrorInfo reason, RESOURCE_EXHAUSTED status, legacy
+// errors[].reason, or QuotaFailure paired with RetryInfo) that should be
+// retried as quota rather than treated as a permanent permission denial.
+func HasRetryableAuthQuotaBody(err error) bool {
+	if err == nil {
+		return false
+	}
+	var oauthErr *oauth2.RetrieveError
+	if errors.As(err, &oauthErr) && oauthErr != nil && len(oauthErr.Body) > 0 {
+		if authBodyHasRetryableQuota(oauthErr.Body) {
+			return true
+		}
+	}
+	var authErr *auth.Error
+	if errors.As(err, &authErr) && authErr != nil && len(authErr.Body) > 0 {
+		if authBodyHasRetryableQuota(authErr.Body) {
+			return true
+		}
+	}
+	if _, body, ok := extractAuthMessageHTTPStatus(err.Error()); ok && body != "" {
+		return authBodyHasRetryableQuota([]byte(body))
+	}
+	return false
+}
+
+// ExtractAuthHTTPStatus extracts an HTTP status code and temporary flag from
+// OAuth2, IAM/STS, and GCE metadata authentication errors
+// (*oauth2.RetrieveError, *auth.Error, GCE compute/metadata.Error, and
+// cloud.google.com/go/auth impersonate/credentials status-code errors). It
+// returns (0, false) when none of those carriers are present.
+func ExtractAuthHTTPStatus(err error) (code int, temporary bool) {
+	if err == nil {
+		return 0, false
+	}
+	var oauthErr *oauth2.RetrieveError
+	if errors.As(err, &oauthErr) && oauthErr != nil && oauthErr.Response != nil {
+		code = oauthErr.Response.StatusCode
+	}
+	var authErr *auth.Error
+	if errors.As(err, &authErr) && authErr != nil {
+		if code == 0 && authErr.Response != nil {
+			code = authErr.Response.StatusCode
+		}
+		temporary = authErr.Temporary()
+	}
+	if code == 0 {
+		code = extractMetadataHTTPCode(err)
+	}
+	if code == 0 {
+		if parsed, _, ok := extractAuthMessageHTTPStatus(err.Error()); ok {
+			code = parsed
+		}
+	}
+	return code, temporary
+}
+
 // ExtractAPIError returns a structured *apierror.APIError from err, preferring
 // an already-parsed *apierror.APIError in the unwrap chain (such as one
 // attached by gensupport.WrapError via googleapi.Error.Wrap) over
@@ -546,7 +703,7 @@ func ClassifyClientError(err error) Verdict {
 	if errors.Is(inner, context.DeadlineExceeded) {
 		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
 	}
-	if isClientTLSCertVerificationError(inner) {
+	if IsTLSCertVerificationError(inner) {
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
 	}
 	// Check *fs.PathError before network checks because local filesystem errors
@@ -587,21 +744,19 @@ func ClassifyClientError(err error) Verdict {
 	var googleErr *googleapi.Error
 	if errors.As(inner, &googleErr) && googleErr != nil {
 		httpCode = googleErr.Code
+	} else if errors.As(err, &googleErr) && googleErr != nil {
+		httpCode = googleErr.Code
 	}
-	var oauthErr *oauth2.RetrieveError
-	if httpCode == 0 && errors.As(inner, &oauthErr) && oauthErr != nil && oauthErr.Response != nil {
-		httpCode = oauthErr.Response.StatusCode
-	}
-	var authErr *auth.Error
-	authTemp := false
-	if errors.As(inner, &authErr) && authErr != nil {
-		if httpCode == 0 && authErr.Response != nil {
-			httpCode = authErr.Response.StatusCode
+	authCode, authTemp := ExtractAuthHTTPStatus(inner)
+	if authCode == 0 || !authTemp {
+		outerCode, outerTemp := ExtractAuthHTTPStatus(err)
+		if authCode == 0 {
+			authCode = outerCode
 		}
-		authTemp = authErr.Temporary()
+		authTemp = authTemp || outerTemp
 	}
 	if httpCode == 0 {
-		httpCode = extractMetadataHTTPCode(inner)
+		httpCode = authCode
 	}
 	grpcStatus, hasGRPC := status.FromError(inner)
 	if !hasGRPC {
@@ -653,7 +808,8 @@ func ClassifyClientError(err error) Verdict {
 		if hasGRPC {
 			st = grpcStatus
 		}
-		if HasRetryableQuotaDetail(googleErr, apiErr, st) {
+		if HasRetryableQuotaDetail(googleErr, apiErr, st) ||
+			(googleErr == nil && authCode == http.StatusForbidden && (HasRetryableAuthQuotaBody(inner) || HasRetryableAuthQuotaBody(err))) {
 			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota}
 		}
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission}
@@ -697,7 +853,7 @@ func ClassifyClientError(err error) Verdict {
 		}
 	}
 
-	if isPermanentClientCredentialError(inner) {
+	if isPermanentClientCredentialError(inner) || isPermanentClientCredentialError(err) {
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
 	}
 	if hasErrno {

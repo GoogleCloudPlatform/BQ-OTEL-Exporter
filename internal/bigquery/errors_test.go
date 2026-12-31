@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -602,6 +604,235 @@ func TestClassifyClientErrorGoogleHTTPCredentialsBounds(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestSharedErrorClassificationHelpers(t *testing.T) {
+	t.Run("ExtractAuthHTTPStatus", func(t *testing.T) {
+		code, temp := ExtractAuthHTTPStatus(nil)
+		if code != 0 || temp {
+			t.Fatalf("ExtractAuthHTTPStatus(nil) = (%d, %v), want (0, false)", code, temp)
+		}
+		code, temp = ExtractAuthHTTPStatus(&auth.Error{Response: &http.Response{StatusCode: http.StatusForbidden}})
+		if code != http.StatusForbidden || temp {
+			t.Fatalf("ExtractAuthHTTPStatus(auth 403) = (%d, %v), want (403, false)", code, temp)
+		}
+		code, temp = ExtractAuthHTTPStatus(&auth.Error{Response: &http.Response{StatusCode: http.StatusServiceUnavailable}})
+		if code != http.StatusServiceUnavailable || !temp {
+			t.Fatalf("ExtractAuthHTTPStatus(auth 503) = (%d, %v), want (503, true)", code, temp)
+		}
+		code, temp = ExtractAuthHTTPStatus(&oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusBadRequest}})
+		if code != http.StatusBadRequest || temp {
+			t.Fatalf("ExtractAuthHTTPStatus(oauth2 400) = (%d, %v), want (400, false)", code, temp)
+		}
+		code, temp = ExtractAuthHTTPStatus(fmt.Errorf("compute: Received 403 `Forbidden`"))
+		if code != http.StatusForbidden || temp {
+			t.Fatalf("ExtractAuthHTTPStatus(metadata 403) = (%d, %v), want (403, false)", code, temp)
+		}
+		code, temp = ExtractAuthHTTPStatus(errors.New(`impersonate: status code 403: {"error":{"code":403,"status":"PERMISSION_DENIED"}}`))
+		if code != http.StatusForbidden || temp {
+			t.Fatalf("ExtractAuthHTTPStatus(impersonate 403) = (%d, %v), want (403, false)", code, temp)
+		}
+		code, temp = ExtractAuthHTTPStatus(errors.New(`Get "https://bigquery.googleapis.com/x": credentials: status code 400: {"error":"invalid_grant"}`))
+		if code != http.StatusBadRequest || temp {
+			t.Fatalf("ExtractAuthHTTPStatus(credentials 400) = (%d, %v), want (400, false)", code, temp)
+		}
+		code, temp = ExtractAuthHTTPStatus(errors.New(`credentials: status code 503: upstream unavailable`))
+		if code != http.StatusServiceUnavailable || temp {
+			t.Fatalf("ExtractAuthHTTPStatus(credentials 503) = (%d, %v), want (503, false)", code, temp)
+		}
+		// Malformed or boundary-violating text must not false-match.
+		for _, bad := range []string{
+			`my_credentials: status code 403: denied`,
+			`my_impersonate: status code 403: denied`,
+			`impersonate: status code 4030: bad`,
+			`impersonate: status code 403 missing colon`,
+			`credentials: status code 040: bad`,
+			`credentials: status code 600: bad`,
+			`credentials: status code 999: bad`,
+			`credentials: status code abc: bad`,
+		} {
+			if c, tmp := ExtractAuthHTTPStatus(errors.New(bad)); c != 0 || tmp {
+				t.Errorf("ExtractAuthHTTPStatus(%q) = (%d, %v), want (0, false)", bad, c, tmp)
+			}
+		}
+	})
+
+	t.Run("HasRetryableAuthQuotaBody", func(t *testing.T) {
+		if HasRetryableAuthQuotaBody(nil) {
+			t.Fatal("HasRetryableAuthQuotaBody(nil) = true, want false")
+		}
+		quotaBodies := []string{
+			`{"error":{"code":403,"status":"RESOURCE_EXHAUSTED","message":"quota exceeded"}}`,
+			`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"iamcredentials.googleapis.com"}]}}`,
+			`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RESOURCE_QUOTA_EXCEEDED","domain":"iamcredentials.googleapis.com"}]}}`,
+			`{"error":{"code":403,"errors":[{"domain":"usageLimits","reason":"rateLimitExceeded","message":"Rate Limit Exceeded"}]}}`,
+			`{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure"},{"@type":"type.googleapis.com/google.rpc.RetryInfo"}]}}`,
+		}
+		for _, body := range quotaBodies {
+			for _, err := range []error{
+				fmt.Errorf("impersonate: status code 403: %s", body),
+				fmt.Errorf("credentials: status code 403: %s", body),
+				&auth.Error{Response: &http.Response{StatusCode: http.StatusForbidden}, Body: []byte(body)},
+				&oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusForbidden}, Body: []byte(body)},
+			} {
+				if !HasRetryableAuthQuotaBody(err) {
+					t.Errorf("HasRetryableAuthQuotaBody(%v) = false, want true", err)
+				}
+			}
+		}
+		nonQuotaBodies := []string{
+			`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Permission 'iam.serviceAccounts.getAccessToken' denied","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"IAM_PERMISSION_DENIED"}]}}`,
+			`{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure"}]}}`,
+			`{"error":"invalid_grant","error_description":"rejected"}`,
+			`<html>403 Forbidden</html>`,
+		}
+		for _, body := range nonQuotaBodies {
+			for _, err := range []error{
+				fmt.Errorf("impersonate: status code 403: %s", body),
+				&auth.Error{Response: &http.Response{StatusCode: http.StatusForbidden}, Body: []byte(body)},
+			} {
+				if HasRetryableAuthQuotaBody(err) {
+					t.Errorf("HasRetryableAuthQuotaBody(%v) = true, want false", err)
+				}
+			}
+		}
+	})
+
+	t.Run("IsPermanentCredentialConfigMessage", func(t *testing.T) {
+		if IsPermanentCredentialConfigMessage(nil) {
+			t.Fatal("IsPermanentCredentialConfigMessage(nil) = true, want false")
+		}
+		for _, err := range []error{
+			errors.New(`parsing credentials file "/etc/creds.json": unexpected end of JSON input`),
+			errors.New(`loading credentials file "/etc/creds.json": bad key`),
+			errors.New(`loading credentials.json: bad key`),
+			errors.New(`google: could not find default credentials`),
+		} {
+			if !IsPermanentCredentialConfigMessage(err) {
+				t.Errorf("IsPermanentCredentialConfigMessage(%v) = false, want true", err)
+			}
+		}
+		if IsPermanentCredentialConfigMessage(errors.New("invalid character '<' looking for beginning of value")) {
+			t.Fatal("bare JSON error message must not match IsPermanentCredentialConfigMessage")
+		}
+	})
+}
+
+func TestClassifyClientErrorAuthImpersonateSTSAndOuterURLErrorWrapping(t *testing.T) {
+	iamDeniedBody := `{"error":{"code":403,"message":"Permission 'iam.serviceAccounts.getAccessToken' denied","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"IAM_PERMISSION_DENIED","domain":"iam.googleapis.com"}]}}`
+	iamQuotaBody := `{"error":{"code":403,"message":"Quota exceeded","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"iamcredentials.googleapis.com"}]}}`
+	stsInvalidGrantBody := `{"error":"invalid_grant","error_description":"The given credential is rejected"}`
+
+	cases := []struct {
+		name string
+		err  error
+		want Verdict
+	}{
+		{
+			name: "impersonate_403_iam_denied_permanent_permission",
+			err:  fmt.Errorf("impersonate: status code 403: %s", iamDeniedBody),
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission},
+		},
+		{
+			name: "credentials_403_impersonated_sa_denied_permanent_permission",
+			err: &url.Error{
+				Op:  "Get",
+				URL: "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/d",
+				Err: fmt.Errorf("credentials: status code 403: %s", iamDeniedBody),
+			},
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission},
+		},
+		{
+			name: "impersonate_403_quota_rate_limit_stays_retryable_quota",
+			err:  fmt.Errorf("impersonate: status code 403: %s", iamQuotaBody),
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota},
+		},
+		{
+			name: "credentials_400_sts_invalid_grant_permanent_invalid_argument",
+			err:  fmt.Errorf("credentials: status code 400: %s", stsInvalidGrantBody),
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument},
+		},
+		{
+			name: "credentials_401_permanent_auth_on_client_creation",
+			err:  errors.New(`credentials: status code 401: {"error":"unauthorized_client"}`),
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth},
+		},
+		{
+			name: "credentials_429_retryable_quota",
+			err:  errors.New(`credentials: status code 429: too many requests`),
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota},
+		},
+		{
+			name: "credentials_503_retryable_unavailable",
+			err:  errors.New(`credentials: status code 503: service unavailable`),
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable},
+		},
+		{
+			name: "impersonate_500_retryable_internal",
+			err:  errors.New(`impersonate: status code 500: internal server error`),
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelInternal},
+		},
+		{
+			name: "outer_auth_error_403_wrapping_url_error_permanent_permission",
+			err: &auth.Error{
+				Response: &http.Response{StatusCode: http.StatusForbidden},
+				Err: &url.Error{
+					Op:  "Post",
+					URL: "https://oauth2.googleapis.com/token",
+					Err: errors.New("access denied"),
+				},
+			},
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission},
+		},
+		{
+			name: "outer_auth_error_403_quota_body_wrapping_url_error_retryable_quota",
+			err: &auth.Error{
+				Response: &http.Response{StatusCode: http.StatusForbidden},
+				Body:     []byte(iamQuotaBody),
+				Err: &url.Error{
+					Op:  "Post",
+					URL: "https://oauth2.googleapis.com/token",
+					Err: errors.New("quota"),
+				},
+			},
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota},
+		},
+		{
+			name: "outer_googleapi_error_403_joined_with_url_error_permanent_permission",
+			err: errors.Join(
+				&googleapi.Error{Code: http.StatusForbidden, Message: "Forbidden"},
+				&url.Error{Op: "Post", URL: "https://bigquery.googleapis.com", Err: errors.New("inner")},
+			),
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission},
+		},
+		{
+			name: "outer_loading_credentials_file_wrapping_url_parse_error_permanent_auth",
+			err: fmt.Errorf("loading credentials file %q: %w", "/etc/creds.json", &url.Error{
+				Op:  "parse",
+				URL: "://bad-token-uri",
+				Err: errors.New("missing protocol scheme"),
+			}),
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth},
+		},
+		{
+			name: "outer_loading_credentials_file_wrapping_transient_dial_error_stays_retryable_connection",
+			err: fmt.Errorf("loading credentials file %q: %w", "/etc/creds.json", &url.Error{
+				Op:  "Get",
+				URL: "https://sts.example.com/token",
+				Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+			}),
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ClassifyClientError(tc.err)
+			if got != tc.want {
+				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", tc.err, got, tc.want)
+			}
+		})
+	}
 }
 
 func contains(s, sub string) bool {

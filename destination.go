@@ -607,10 +607,11 @@ func (e *signalExporter) prepareSignalDestination(ctx context.Context, admin des
 }
 
 // isPermissionDeniedRead reports whether a metadata read error is specifically
-// a non-quota authorization denial suitable for write-only deferral rather than
-// a transient outage (503, 500, 429, 408, timeouts, network errors).
+// a BigQuery non-quota authorization denial suitable for write-only deferral
+// rather than a credential/token-minting HTTP 403 or a transient outage (503,
+// 500, 429, 408, timeouts, network errors).
 func isPermissionDeniedRead(err error) bool {
-	if err == nil {
+	if err == nil || isAuthTokenCarrierError(err) {
 		return false
 	}
 	perm, label := classifyDestinationPrepareError(err)
