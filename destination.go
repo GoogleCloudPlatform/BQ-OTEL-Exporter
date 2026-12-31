@@ -4,9 +4,12 @@
 package bigqueryexporter
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	stdhttp "net/http"
 	"reflect"
@@ -108,6 +111,38 @@ func setDestinationFallbackLocation(admin destinationAdmin, loc string) {
 			admin = a.inner
 		default:
 			return
+		}
+	}
+}
+
+func destinationNeedsPostCreateLocationProbe(admin destinationAdmin) bool {
+	for {
+		switch a := admin.(type) {
+		case *bigQueryDestinationAdmin:
+			a.mu.Lock()
+			need := a.location == "" && a.datasetMetaDenied
+			a.mu.Unlock()
+			return need
+		case *timedDestinationAdmin:
+			admin = a.inner
+		default:
+			return false
+		}
+	}
+}
+
+func destinationLocationUnresolved(admin destinationAdmin) bool {
+	for {
+		switch a := admin.(type) {
+		case *bigQueryDestinationAdmin:
+			a.mu.Lock()
+			unresolved := a.location == "" && a.datasetMetaDenied && a.fallbackLocation == ""
+			a.mu.Unlock()
+			return unresolved
+		case *timedDestinationAdmin:
+			admin = a.inner
+		default:
+			return false
 		}
 	}
 }
@@ -358,12 +393,83 @@ func newImpersonationHTTPClientWithTimeouts(
 	return client, base, nil
 }
 
+const maxTableCreateLocationCaptureBytes = 4 << 20
+
+type tableCreateLocationTransport struct {
+	base       stdhttp.RoundTripper
+	tablesPath string
+	onLocation func(string)
+}
+
+type prefixReadCloser struct {
+	r io.Reader
+	c io.Closer
+}
+
+func (p *prefixReadCloser) Read(b []byte) (int, error) { return p.r.Read(b) }
+func (p *prefixReadCloser) Close() error               { return p.c.Close() }
+
+type errReader struct {
+	err error
+}
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+func (t *tableCreateLocationTransport) RoundTrip(req *stdhttp.Request) (*stdhttp.Response, error) {
+	base := t.base
+	if base == nil {
+		base = stdhttp.DefaultTransport
+	}
+	resp, err := base.RoundTrip(req)
+	if err != nil || resp == nil || resp.Body == nil || req == nil || req.URL == nil {
+		return resp, err
+	}
+	if req.Method != stdhttp.MethodPost ||
+		resp.StatusCode < stdhttp.StatusOK || resp.StatusCode >= stdhttp.StatusMultipleChoices ||
+		!strings.HasSuffix(req.URL.Path, t.tablesPath) {
+		return resp, nil
+	}
+	origBody := resp.Body
+	buf, readErr := io.ReadAll(io.LimitReader(origBody, maxTableCreateLocationCaptureBytes+1))
+	switch {
+	case readErr != nil:
+		resp.Body = &prefixReadCloser{
+			r: io.MultiReader(bytes.NewReader(buf), errReader{err: readErr}),
+			c: origBody,
+		}
+		return resp, nil
+	case len(buf) > maxTableCreateLocationCaptureBytes:
+		resp.Body = &prefixReadCloser{
+			r: io.MultiReader(bytes.NewReader(buf), origBody),
+			c: origBody,
+		}
+		return resp, nil
+	}
+	_ = origBody.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(buf))
+	var payload struct {
+		Location string `json:"location"`
+	}
+	if json.Unmarshal(buf, &payload) == nil {
+		if loc := strings.TrimSpace(payload.Location); loc != "" && t.onLocation != nil {
+			t.onLocation(loc)
+		}
+	}
+	return resp, nil
+}
+
 var newDestinationAdmin = func(
 	ctx context.Context, project, dataset string, opts ...option.ClientOption,
 ) (destinationAdmin, error) {
 	httpClient, httpBase, err := newBigQueryHTTPClient(ctx, opts...)
 	if err != nil {
 		return nil, err
+	}
+	admin := &bigQueryDestinationAdmin{httpBase: httpBase}
+	httpClient.Transport = &tableCreateLocationTransport{
+		base:       httpClient.Transport,
+		tablesPath: "/projects/" + project + "/datasets/" + dataset + "/tables",
+		onLocation: admin.setLocation,
 	}
 	bqOpts := []option.ClientOption{option.WithHTTPClient(httpClient)}
 	hasEndpoint := false
@@ -399,9 +505,9 @@ var newDestinationAdmin = func(
 		httpBase.CloseIdleConnections()
 		return nil, err
 	}
-	return &bigQueryDestinationAdmin{
-		client: client, httpBase: httpBase, dataset: client.Dataset(dataset),
-	}, nil
+	admin.client = client
+	admin.dataset = client.Dataset(dataset)
+	return admin, nil
 }
 
 // prepareDestination checks, and where enabled creates, everything this
@@ -579,6 +685,7 @@ func (e *signalExporter) prepareSignalDestinationWithOutcome(
 	}
 	effectiveTableMD := tableMD
 	tableDeferred := false
+	createdTable := false
 	if createTable {
 		createdMD, deferredRead, err := e.createDestinationTable(
 			ctx, admin, createMD, initialProbeUnreadable, strictMetadataErrors)
@@ -593,14 +700,31 @@ func (e *signalExporter) prepareSignalDestinationWithOutcome(
 		}
 		effectiveTableMD = createdMD
 		tableDeferred = deferredRead
+		createdTable = !deferredRead
 	}
 	dedupProbe, err := e.createDedupView(ctx, admin, viewQuery)
 	if err != nil {
+		if (dsDeferred || createdTable) && isNotFound(err) {
+			return false, false, wrapTransientPrepareError(bqi.LabelUnavailable, err)
+		}
 		return false, false, err
 	}
 	if e.cfg.AutoCreate.SearchIndexes {
 		if err := e.createSearchIndex(ctx, admin); err != nil {
-			return false, false, err
+			switch {
+			case isNotFound(err) && tableDeferred && destinationLocationUnresolved(admin):
+				if e.logger != nil {
+					e.logger.Warn(
+						"skipping search index creation because dataset location is unreadable under write-only permissions and DDL job returned not found; configure location or grant bigquery.datasets.get or bigquery.tables.get",
+						zap.String("destination", e.tableID()),
+						zap.Error(err),
+					)
+				}
+			case isNotFound(err) && (dsDeferred || createdTable):
+				return false, false, wrapTransientPrepareError(bqi.LabelUnavailable, err)
+			default:
+				return false, false, err
+			}
 		}
 	}
 	knownViews := map[string]viewProbe{
@@ -608,12 +732,28 @@ func (e *signalExporter) prepareSignalDestinationWithOutcome(
 	}
 	if e.cfg.AutoCreate.CompanionViews {
 		if err := e.createCompanionViews(ctx, admin, effectiveTableMD, knownViews); err != nil {
+			if (dsDeferred || createdTable) && isNotFound(err) {
+				return false, false, wrapTransientPrepareError(bqi.LabelUnavailable, err)
+			}
 			return false, false, err
 		}
 	}
 	if e.cfg.AutoCreate.CompanionTVFs {
 		if err := e.createCompanionTVFs(ctx, admin, knownViews); err != nil {
-			return false, false, err
+			switch {
+			case isNotFound(err) && tableDeferred && destinationLocationUnresolved(admin):
+				if e.logger != nil {
+					e.logger.Warn(
+						"skipping companion TVF creation because dataset location is unreadable under write-only permissions and DDL job returned not found; configure location or grant bigquery.datasets.get or bigquery.tables.get",
+						zap.String("destination", e.cfg.Project+"."+e.cfg.Dataset),
+						zap.Error(err),
+					)
+				}
+			case isNotFound(err) && (dsDeferred || createdTable):
+				return false, false, wrapTransientPrepareError(bqi.LabelUnavailable, err)
+			default:
+				return false, false, err
+			}
 		}
 	}
 	if tableDeferred {
@@ -839,6 +979,20 @@ func (e *signalExporter) createDestinationTable(
 			return nil, false, err
 		}
 		return winner, false, nil
+	}
+	if (e.cfg.AutoCreate.SearchIndexes || e.cfg.AutoCreate.CompanionTVFs) &&
+		!initialProbeUnreadable &&
+		destinationNeedsPostCreateLocationProbe(admin) {
+		if created, metaErr := admin.TableMetadata(ctx, e.table); metaErr == nil && created != nil {
+			if created.Location != "" && md != nil && md.Location == "" {
+				updated := *md
+				updated.Location = created.Location
+				return &updated, false, nil
+			}
+		} else if isContextError(metaErr) {
+			return nil, false, fmt.Errorf(
+				"reading newly created destination table metadata for %s: %w", e.tableID(), metaErr)
+		}
 	}
 	return md, false, nil
 }

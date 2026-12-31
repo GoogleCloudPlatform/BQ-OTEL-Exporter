@@ -152,6 +152,42 @@ func TestColonHTTPAuthJSONContainerLinearScaling(t *testing.T) {
 			maxFactorOfLen: 4,
 			maxFixedBytes:  8192,
 		},
+		{
+			name: "natural_truncated_array_of_objects_decoys",
+			build: func(n int) string {
+				return strings.Repeat(`x-api-key: [{"err": "truncated", `, n) + strings.Repeat("}]", n)
+			},
+			maxFactorOfLen: 4,
+		},
+		{
+			name: "unbalanced_quote_bracket_in_string_array_of_objects_decoys",
+			build: func(n int) string {
+				return `note="unclosed ` + strings.Repeat(`x-api-key: [{"msg": "a]b", `, n) + strings.Repeat("}]", n)
+			},
+			maxFactorOfLen: 4,
+		},
+		{
+			name: "valid_array_of_multifield_diagnostic_and_wrapper_objects",
+			build: func(n int) string {
+				return `x-api-key: [` + strings.Repeat(`{"healthy":true,"msg":"a]b"}, `, n) + `{"value":"secret_tail_999"}]`
+			},
+			maxFactorOfLen: 4,
+		},
+		{
+			name: "valid_array_with_embedded_colon_headers_and_wrapper_values",
+			build: func(n int) string {
+				return `x-api-key: [` + strings.Repeat(`{"msg":"rejected X-Api-Key: SECRET_A","key":"X-Api-Key: SECRET_B"}, `, n) + `{"value":"secret_tail_999"}]`
+			},
+			maxFactorOfLen: 4,
+		},
+		{
+			name: "valid_array_with_repeated_nested_escaped_json_and_tail_wrapper",
+			build: func(n int) string {
+				return `x-api-key: [` + strings.Repeat(`{"msg":"x-api-key: {\"key\": \"S\"}"}, `, n) + `{"key":"tail_secret"}]`
+			},
+			maxFactorOfLen: 4,
+			maxFixedBytes:  8192,
+		},
 	}
 
 	const (
@@ -214,11 +250,12 @@ func TestColonHTTPAuthJSONContainerLargeLineSanity(t *testing.T) {
 	})
 
 	cases := []struct {
-		name           string
-		line           string
-		maxFactorOfLen int64
-		maxFixedBytes  int64
-		checkPostTrunc bool
+		name                string
+		line                string
+		maxFactorOfLen      int64
+		maxFixedBytes       int64
+		checkPostTrunc      bool
+		expectPostTruncScan bool
 	}{
 		{
 			name:           "trigger_A_195KiB",
@@ -227,9 +264,11 @@ func TestColonHTTPAuthJSONContainerLargeLineSanity(t *testing.T) {
 			checkPostTrunc: true,
 		},
 		{
-			name:           "trigger_C2_180KiB",
-			line:           strings.Repeat(`x-api-key: {"a": `, 10000) + strings.Repeat("}", 10000),
-			maxFactorOfLen: 4,
+			name:                "trigger_C2_180KiB",
+			line:                strings.Repeat(`x-api-key: {"a": `, 10000) + strings.Repeat("}", 10000),
+			maxFactorOfLen:      4,
+			checkPostTrunc:      true,
+			expectPostTruncScan: true,
 		},
 		{
 			name:           "trigger_C3b_192KiB",
@@ -252,9 +291,12 @@ func TestColonHTTPAuthJSONContainerLargeLineSanity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			totalScanBytes.Store(0)
 			t0 := time.Now()
-			_ = SanitizeCollectorDiagnostics(tc.line, nil, nil)
+			sanitized := SanitizeCollectorDiagnostics(tc.line, nil, nil)
 			sanitizeDur := time.Since(t0)
 			sanitizeBytes := totalScanBytes.Load()
+			if sanitized == "" {
+				t.Fatalf("%s SanitizeCollectorDiagnostics returned empty output", tc.name)
+			}
 
 			maxAllowed := tc.maxFactorOfLen*int64(len(tc.line)) + tc.maxFixedBytes
 			if sanitizeBytes > maxAllowed {
@@ -272,13 +314,20 @@ func TestColonHTTPAuthJSONContainerLargeLineSanity(t *testing.T) {
 			if bufBytes > maxAllowed {
 				t.Fatalf("%s BoundedDiagBuffer.Write: scan bytes %d > limit %d", tc.name, bufBytes, maxAllowed)
 			}
+			if gotBuf := buf.String(); gotBuf == "" || !strings.Contains(gotBuf, TruncatedMarker) {
+				t.Fatalf("%s BoundedDiagBuffer.String: expected non-empty truncated output, len=%d", tc.name, len(gotBuf))
+			}
 
 			var postTruncDur time.Duration
 			if tc.checkPostTrunc {
-				ptBuf, _ := NewCollectorDiagBuffers()
+				ptBuf, ptErrBuf := NewCollectorDiagBuffers()
 				pad := strings.Repeat("a", 70*1024) + "\n"
 				if _, err := ptBuf.Write([]byte(pad)); err != nil {
 					t.Fatalf("%s postTrunc pad write: %v", tc.name, err)
+				}
+				if !ptBuf.truncated || ptBuf.postTrunc == nil {
+					t.Fatalf("%s postTrunc setup: truncated=%v postTrunc=%v, want true/non-nil",
+						tc.name, ptBuf.truncated, ptBuf.postTrunc != nil)
 				}
 				totalScanBytes.Store(0)
 				t2 := time.Now()
@@ -286,8 +335,29 @@ func TestColonHTTPAuthJSONContainerLargeLineSanity(t *testing.T) {
 					t.Fatalf("%s postTrunc write: %v", tc.name, err)
 				}
 				postTruncDur = time.Since(t2)
-				if got := totalScanBytes.Load(); got > maxAllowed {
-					t.Fatalf("%s postTrunc: scan bytes %d > limit %d", tc.name, got, maxAllowed)
+				gotPostTrunc := totalScanBytes.Load()
+				if tc.expectPostTruncScan && gotPostTrunc <= 0 {
+					t.Fatalf("%s postTrunc: expected >0 scan bytes forwarded after truncation, got %d",
+						tc.name, gotPostTrunc)
+				}
+				if gotPostTrunc > maxAllowed {
+					t.Fatalf("%s postTrunc: scan bytes %d > limit %d", tc.name, gotPostTrunc, maxAllowed)
+				}
+				// Verify post-truncation writes are forwarded to postTrunc and
+				// propagate cross-stream state so the test fails if forwarding stops.
+				const stderrSecret = "post_trunc_forwarded_secret_999"
+				if _, err := ptBuf.Write([]byte("Authorization: Bearer\n")); err != nil {
+					t.Fatalf("%s postTrunc bearer write: %v", tc.name, err)
+				}
+				if _, err := ptErrBuf.Write([]byte(stderrSecret + "\n")); err != nil {
+					t.Fatalf("%s postTrunc stderr write: %v", tc.name, err)
+				}
+				combined := FormatCombinedCollectorDiag(ptBuf, ptErrBuf)
+				if combined == "" || !strings.Contains(combined, TruncatedMarker) {
+					t.Fatalf("%s postTrunc combined: expected non-empty truncated output, len=%d", tc.name, len(combined))
+				}
+				if strings.Contains(combined, stderrSecret) || !strings.Contains(combined, "[REDACTED]") {
+					t.Fatalf("%s postTrunc: expected forwarded post-truncation state to redact stderr secret", tc.name)
 				}
 			}
 
@@ -512,6 +582,88 @@ func TestColonHTTPAuthJSONContainerRedactionPreserved(t *testing.T) {
 		}
 	})
 
+	t.Run("unbalanced_quote_bracket_in_string_and_array_nested_objects", func(t *testing.T) {
+		cases := []struct {
+			name string
+			in   string
+			want string
+		}{
+			{
+				name: "unbalanced_quote_obj_close_brace_in_string_redacts_value",
+				in:   `note="unclosed x-api-key: {"msg": "a}b", "value": "SECRET_1"}`,
+				want: `note="unclosed x-api-key: {"msg": "a}b", "value": "[REDACTED]"}`,
+			},
+			{
+				name: "unbalanced_quote_obj_close_brace_inside_secret_value",
+				in:   `note="unclosed x-api-key: {"value": "SEC}RET_1"}`,
+				want: `note="unclosed x-api-key: {"value": "[REDACTED]"}`,
+			},
+			{
+				name: "unbalanced_quote_array_nested_wrapper_obj_close_bracket_in_secret",
+				in:   `note="unclosed x-api-key: [{"value": "SEC]RET_1"}]`,
+				want: `note="unclosed x-api-key: [{"value": "[REDACTED]"}]`,
+			},
+			{
+				name: "unbalanced_quote_iap_array_nested_wrapper_obj_close_bracket",
+				in:   `note="unclosed x-goog-iap-jwt-assertion: [{"msg": "a]b", "value": "SEC_JWT"}]`,
+				want: `note="unclosed x-goog-iap-jwt-assertion: [{"msg": "a]b", "value": "[REDACTED]"}]`,
+			},
+			{
+				name: "unbalanced_quote_array_nested_benign_diagnostic_obj_preserved",
+				in:   `note="unclosed x-api-key: [{"healthy": true, "msg": "a]b"}]`,
+				want: `note="unclosed x-api-key: [{"healthy": true, "msg": "a]b"}]`,
+			},
+			{
+				name: "unbalanced_quote_array_benign_obj_then_string_secret",
+				in:   `note="unclosed x-api-key: [{"msg": "a]b"}, "SECRET_2"]`,
+				want: `note="unclosed x-api-key: [{"msg": "a]b"}, "[REDACTED]"]`,
+			},
+			{
+				name: "unbalanced_quote_nested_string_array_close_bracket",
+				in:   `note="unclosed x-api-key: [["SEC]RET_1"], "SECRET_2"]`,
+				want: `note="unclosed x-api-key: [["[REDACTED]"], "[REDACTED]"]`,
+			},
+			{
+				name: "array_nested_wrapper_keys_compact_and_spaced_multifield",
+				in:   `x-api-key:[{"healthy":true,"msg":"ok"},{"value":"SEC_VAL"},{"val":"SEC_V","key":"SEC_K","raw":"SEC_R"}]`,
+				want: `x-api-key:[{"healthy":true,"msg":"ok"},{"value":"[REDACTED]"},{"val":"[REDACTED]","key":"[REDACTED]","raw":"[REDACTED]"}]`,
+			},
+			{
+				name: "array_nested_wrapper_obj_spaced_and_tabbed",
+				in:   "x-api-key:\t[ { \"healthy\" : true , \"msg\" : \"a]b\" } , { \"value\" : \"SECRET_SPACED\" } ]",
+				want: "x-api-key:\t[ { \"healthy\" : true , \"msg\" : \"a]b\" } , { \"value\" : \"[REDACTED]\" } ]",
+			},
+			{
+				name: "nested_2d_array_wrapper_obj",
+				in:   `x-api-key: [[{"value": "SECRET_2D"}]]`,
+				want: `x-api-key: [[{"value": "[REDACTED]"}]]`,
+			},
+			{
+				name: "escaped_in_quote_array_nested_wrapper_obj",
+				in:   `{"msg":"x-api-key: [{\"healthy\":true,\"msg\":\"a]b\"},{\"value\":\"SECRET_ESC\"}]"}`,
+				want: `{"msg":"x-api-key: [{\"healthy\":true,\"msg\":\"a]b\"},{\"value\":\"[REDACTED]\"}]"}`,
+			},
+			{
+				name: "authorization_array_nested_diagnostic_and_cred_objects",
+				in:   `Authorization: [{"healthy": true, "msg": "a]b"}, {"authorization": "Basic dXNlcjpwYXNz"}]`,
+				want: `Authorization: [{"healthy": true, "msg": "a]b"}, {"authorization": "[REDACTED]"}]`,
+			},
+			{
+				name: "proxy_authorization_array_nested_diagnostic_obj_preserved",
+				in:   `Proxy-Authorization: [{"healthy": true, "msg": "a]b"}]`,
+				want: `Proxy-Authorization: [{"healthy": true, "msg": "a]b"}]`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := SanitizeCollectorDiagnostics(tc.in, nil, nil)
+				if got != tc.want {
+					t.Fatalf("SanitizeCollectorDiagnostics(%q)\n got: %q\nwant: %q", tc.in, got, tc.want)
+				}
+			})
+		}
+	})
+
 	t.Run("direct_helper_backward_compatibility", func(t *testing.T) {
 		plain := `{"value": "abc"}`
 		if end, ok := findBalancedPlainJSONContainerEnd(plain, 0); !ok || end != len(plain) {
@@ -588,4 +740,322 @@ func TestColonHTTPAuthJSONContainerBudgetAccounting(t *testing.T) {
 			t.Fatalf("valid escaped container mutated inQuoteFailBudget: got %d, want %d", stEsc.inQuoteFailBudget, beforeEsc)
 		}
 	})
+}
+
+func TestColonHTTPAuthJSONContainerLastCloseAndInQuoteCap(t *testing.T) {
+	t.Run("unclosed_array_prefix_past_last_close_bracket_pins_lastCloseFor_and_jsonScanState", func(t *testing.T) {
+		var (
+			hookCalls      atomic.Int64
+			totalScanBytes atomic.Int64
+		)
+		prevHook := testColonHTTPAuthJSONScanBytesHook
+		testColonHTTPAuthJSONScanBytesHook = func(n int) {
+			hookCalls.Add(1)
+			totalScanBytes.Add(int64(n))
+		}
+		t.Cleanup(func() {
+			testColonHTTPAuthJSONScanBytesHook = prevHook
+		})
+
+		// `tag=[ok] ` places the line's last ']' at index 7 before all x-api-key
+		// occurrences, while trailing `end=}` ensures a bug using '}' instead of
+		// ']' for '[' containers would fail to short-circuit. Each occurrence
+		// begins with valid RFC 8259 array syntax (`["", 1,1,...`) containing no
+		// ']' and yields 0 spans from scanDirectColonBracketElems so all 10
+		// occurrences run.
+		elem := `x-api-key: ["", ` + strings.Repeat("1,", 200) + " "
+		line := "tag=[ok] " + strings.Repeat(elem, 10) + "end=}"
+
+		spans := collectColonHTTPAuthSchemeSpansInLine(line, 0, nil)
+		if len(spans) != 0 {
+			t.Fatalf("expected 0 spans for unclosed empty-string/numeric array prefixes, got %d", len(spans))
+		}
+		if gotCalls := hookCalls.Load(); gotCalls != 1 {
+			t.Fatalf("expected exactly 1 lazy lastCloseFor(']') hook call across 10 unclosed array prefixes, got %d (scanBytes=%d, len=%d)",
+				gotCalls, totalScanBytes.Load(), len(line))
+		}
+		if gotBytes := totalScanBytes.Load(); gotBytes != int64(len(line)) {
+			t.Fatalf("expected exact scan bytes == len(line) (%d) from single cached LastIndexByte(']'), got %d",
+				len(line), gotBytes)
+		}
+	})
+
+	t.Run("valid_in_quote_container_exact_4096_vs_4097_pins_inQuoteMaxScan", func(t *testing.T) {
+		var totalScanBytes atomic.Int64
+		prevHook := testColonHTTPAuthJSONScanBytesHook
+		testColonHTTPAuthJSONScanBytesHook = func(n int) {
+			totalScanBytes.Add(int64(n))
+		}
+		t.Cleanup(func() {
+			testColonHTTPAuthJSONScanBytesHook = prevHook
+		})
+
+		buildEscapedLine := func(containerLen int, secret string) (line string, start int) {
+			prefix := `{\"pad\":\"`
+			suffix := `\",\"value\":\"` + secret + `\"}`
+			padLen := containerLen - len(prefix) - len(suffix)
+			if padLen < 0 {
+				t.Fatalf("containerLen %d too small for prefix+suffix (%d)", containerLen, len(prefix)+len(suffix))
+			}
+			container := prefix + strings.Repeat("p", padLen) + suffix
+			if len(container) != containerLen {
+				t.Fatalf("constructed container len=%d, want %d", len(container), containerLen)
+			}
+			lead := `msg="x-api-key: `
+			return lead + container + `"`, len(lead)
+		}
+
+		// Pin the literal 4096-byte cap (rather than referencing the constant)
+		// so raising or lowering colonJSONContainerInQuoteMaxScan fails loudly.
+		const wantInQuoteCap = 4096
+
+		// Exact 4096 B container matches in-quote scan cap, deducts 0 budget,
+		// and redacts the wrapper secret end-to-end.
+		const secretAtCap = "in_quote_exact_4096_secret"
+		line4096, start4096 := buildEscapedLine(wantInQuoteCap, secretAtCap)
+		st4096 := newColonJSONContainerScanState(len(line4096))
+		before4096 := st4096.inQuoteFailBudget
+		totalScanBytes.Store(0)
+		cEnd, dec, idxMap, ok := matchSameLineValidJSONContainerEndWithState(line4096, start4096, true, &st4096)
+		if !ok || cEnd != start4096+wantInQuoteCap || idxMap == nil || !strings.Contains(dec, secretAtCap) {
+			t.Fatalf("exact %d B valid in-quote container failed: ok=%v cEnd=%d want=%d idxMap=%v",
+				wantInQuoteCap, ok, cEnd, start4096+wantInQuoteCap, idxMap != nil)
+		}
+		if st4096.inQuoteFailBudget != before4096 {
+			t.Fatalf("exact %d B valid in-quote container mutated budget: got %d, want %d",
+				wantInQuoteCap, st4096.inQuoteFailBudget, before4096)
+		}
+		gotSan4096 := SanitizeCollectorDiagnostics(line4096, nil, nil)
+		if strings.Contains(gotSan4096, secretAtCap) || !strings.Contains(gotSan4096, `\"value\":\"[REDACTED]\"`) {
+			t.Fatalf("exact %d B valid in-quote container secret not redacted", wantInQuoteCap)
+		}
+
+		// 4097 B (> 4096 B) valid in-quote container must abort at the 4096 B
+		// per-call cap, scanning and deducting exactly 4096 bytes.
+		const secretOverCap = "in_quote_over_4096_secret"
+		line4097, start4097 := buildEscapedLine(wantInQuoteCap+1, secretOverCap)
+
+		// Stateless path (state == nil) directly pins perCallCap := colonJSONContainerInQuoteMaxScan.
+		totalScanBytes.Store(0)
+		if _, _, _, ok := matchSameLineValidJSONContainerEnd(line4097, start4097, true); ok {
+			t.Fatalf("%d B valid in-quote container unexpectedly matched past %d B cap (nil state)",
+				wantInQuoteCap+1, wantInQuoteCap)
+		}
+		if got := totalScanBytes.Load(); got != wantInQuoteCap {
+			t.Fatalf("%d B in-quote stateless scan bytes = %d, want exact cap %d",
+				wantInQuoteCap+1, got, wantInQuoteCap)
+		}
+
+		// Stateful path pins budget clamping and exact 4096 B fail deduction.
+		st4097 := newColonJSONContainerScanState(len(line4097))
+		before4097 := st4097.inQuoteFailBudget
+		totalScanBytes.Store(0)
+		if _, _, _, ok := matchSameLineValidJSONContainerEndWithState(line4097, start4097, true, &st4097); ok {
+			t.Fatalf("%d B valid in-quote container unexpectedly matched past %d B cap (with state)",
+				wantInQuoteCap+1, wantInQuoteCap)
+		}
+		wantBudget4097 := before4097 - wantInQuoteCap
+		if st4097.inQuoteFailBudget != wantBudget4097 {
+			t.Fatalf("%d B in-quote budget after cap abort = %d, want %d (before=%d)",
+				wantInQuoteCap+1, st4097.inQuoteFailBudget, wantBudget4097, before4097)
+		}
+		wantTotalScan := int64(len(line4097) + wantInQuoteCap)
+		if got := totalScanBytes.Load(); got != wantTotalScan {
+			t.Fatalf("%d B in-quote stateful total scan bytes = %d, want %d (lastCloseFor %d + cap %d)",
+				wantInQuoteCap+1, got, wantTotalScan, len(line4097), wantInQuoteCap)
+		}
+	})
+}
+
+func TestColonHTTPAuthJSONContainerUnscannedGapAndPendingLineRedaction(t *testing.T) {
+	cases := []struct {
+		name           string
+		raw            string
+		mustNotContain []string
+		mustContain    []string
+	}{
+		{
+			name:           "array_msg_before_key",
+			raw:            `x-api-key: [{"msg": "rejected X-Api-Key: SECRET1", "key": "SECRET2"}]`,
+			mustNotContain: []string{"SECRET1", "SECRET2"},
+			mustContain:    []string{`"msg": "rejected X-Api-Key: [REDACTED]"`, `"key": "[REDACTED]"`},
+		},
+		{
+			name:           "array_key_before_msg",
+			raw:            `x-api-key: [{"key": "SECRET2", "msg": "rejected X-Api-Key: SECRET1"}]`,
+			mustNotContain: []string{"SECRET1", "SECRET2"},
+			mustContain:    []string{`"key": "[REDACTED]"`, `"msg": "rejected X-Api-Key: [REDACTED]"`},
+		},
+		{
+			name:           "array_multi_elem_between_wrappers",
+			raw:            `x-api-key: [{"key": "SECRET0"}, {"msg": "rejected X-Api-Key: SECRET1"}, {"key": "SECRET2"}]`,
+			mustNotContain: []string{"SECRET0", "SECRET1", "SECRET2"},
+			mustContain:    []string{`{"key": "[REDACTED]"}`, `{"msg": "rejected X-Api-Key: [REDACTED]"}`},
+		},
+		{
+			name:           "array_raw_string_and_object_auth_basic_before_value",
+			raw:            `x-api-key: ["RAW_SECRET", {"msg": "Authorization: Basic dXNlcjpwYXNz", "value": "SECRET2"}]`,
+			mustNotContain: []string{"RAW_SECRET", "dXNlcjpwYXNz", "SECRET2"},
+			mustContain:    []string{`["[REDACTED]",`, `"value": "[REDACTED]"`},
+		},
+		{
+			name:           "object_msg_before_key",
+			raw:            `x-api-key: {"msg": "rejected X-Api-Key: SECRET1", "key": "SECRET2"}`,
+			mustNotContain: []string{"SECRET1", "SECRET2"},
+			mustContain:    []string{`"msg": "rejected X-Api-Key: [REDACTED]"`, `"key": "[REDACTED]"`},
+		},
+		{
+			name:           "object_key_before_msg",
+			raw:            `x-api-key: {"key": "SECRET2", "msg": "rejected X-Api-Key: SECRET1"}`,
+			mustNotContain: []string{"SECRET1", "SECRET2"},
+			mustContain:    []string{`"key": "[REDACTED]"`, `"msg": "rejected X-Api-Key: [REDACTED]"`},
+		},
+		{
+			name:           "in_quote_escaped_array_msg_before_key",
+			raw:            `msg="x-api-key: [{\"msg\": \"rejected X-Api-Key: SECRET1\", \"key\": \"SECRET2\"}]"`,
+			mustNotContain: []string{"SECRET1", "SECRET2"},
+			mustContain:    []string{`X-Api-Key: [REDACTED]`, `\"key\": \"[REDACTED]\"`},
+		},
+		{
+			name:           "in_quote_escaped_array_key_before_msg",
+			raw:            `msg="x-api-key: [{\"key\": \"SECRET2\", \"msg\": \"rejected X-Api-Key: SECRET1\"}]"`,
+			mustNotContain: []string{"SECRET1", "SECRET2"},
+			mustContain:    []string{`\"key\": \"[REDACTED]\"`, `X-Api-Key: [REDACTED]`},
+		},
+		{
+			name:           "wrapper_value_with_embedded_colon_header_preserves_benign_fields",
+			raw:            `x-api-key: [{"key": "X-Api-Key: SECRET1", "healthy": true}]`,
+			mustNotContain: []string{"SECRET1"},
+			mustContain:    []string{`"key": "[REDACTED]"`, `"healthy": true`},
+		},
+		{
+			name:           "wrapper_value_with_unclosed_str_wrapper_does_not_overredact_siblings",
+			raw:            `x-api-key: [{"key": "X-Api-Key: Str(SECRET1", "healthy": true, "status": "ok"}]`,
+			mustNotContain: []string{"SECRET1"},
+			mustContain:    []string{`"key": "[REDACTED]"`, `"healthy": true`, `"status": "ok"`},
+		},
+		{
+			name:           "wrapper_value_with_auth_basic_and_sibling_msg_header",
+			raw:            `x-api-key: [{"msg": "X-Api-Key: SECRET1", "value": "Authorization: Basic dXNlcjpwYXNz", "healthy": true}]`,
+			mustNotContain: []string{"SECRET1", "dXNlcjpwYXNz"},
+			mustContain:    []string{`"msg": "X-Api-Key: [REDACTED]"`, `"value": "[REDACTED]"`, `"healthy": true`},
+		},
+		{
+			name:           "wrapper_value_with_bearer_preserves_benign_siblings",
+			raw:            `x-api-key: [{"value": "Bearer bearer_tok_123", "healthy": true}]`,
+			mustNotContain: []string{"bearer_tok_123"},
+			mustContain:    []string{`"value": "[REDACTED]"`, `"healthy": true`},
+		},
+		{
+			name:           "zero_inner_span_container_with_trailing_token_preserves_inner_scan",
+			raw:            `x-api-key: {"msg": "rejected X-Api-Key: SECRET1"}, TRAILING_SECRET`,
+			mustNotContain: []string{"SECRET1", "TRAILING_SECRET"},
+			mustContain:    []string{`"msg": "rejected X-Api-Key: [REDACTED]"`, `[REDACTED]`},
+		},
+		{
+			name:        "benign_object_and_array_untouched",
+			raw:         `x-api-key: [{"healthy": true, "status": "ok"}]`,
+			mustContain: []string{`x-api-key: [{"healthy": true, "status": "ok"}]`},
+		},
+		{
+			name:           "cr_whitespace_inside_array_object_wrapper",
+			raw:            "x-api-key: [\r{\"value\": \"SECRET_CR\"}]",
+			mustNotContain: []string{"SECRET_CR"},
+			mustContain:    []string{`"value": "[REDACTED]"`},
+		},
+		{
+			name:           "cr_whitespace_inside_object_wrapper_key_colon_value",
+			raw:            "x-api-key: {\r\"value\"\r:\r\"SECRET_CR2\"\r}",
+			mustNotContain: []string{"SECRET_CR2"},
+			mustContain:    []string{`"[REDACTED]"`},
+		},
+		{
+			name:           "cr_whitespace_inside_string_array",
+			raw:            "x-api-key: [\r\"SECRET_CR3\"\r]",
+			mustNotContain: []string{"SECRET_CR3"},
+			mustContain:    []string{`"[REDACTED]"`},
+		},
+	}
+
+	assertOutput := func(t *testing.T, label, got string, mustNotContain, mustContain []string) {
+		t.Helper()
+		for _, secret := range mustNotContain {
+			if strings.Contains(got, secret) {
+				t.Fatalf("%s leaked %q in %q", label, secret, got)
+			}
+		}
+		for _, want := range mustContain {
+			if !strings.Contains(got, want) {
+				t.Fatalf("%s missing expected %q in %q", label, want, got)
+			}
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Verify collectColonHTTPAuthSchemeSpansInLine returns sorted, non-overlapping spans.
+			spans := collectColonHTTPAuthSchemeSpansInLine(tc.raw, 0, nil)
+			for i := 1; i < len(spans); i++ {
+				if spans[i].start < spans[i-1].end {
+					t.Fatalf("unsorted or overlapping spans at %d: prev=%+v cur=%+v", i, spans[i-1], spans[i])
+				}
+			}
+
+			// 1. Direct sanitize (both without and with trailing newline) + idempotency.
+			directNoNL := SanitizeCollectorDiagnostics(tc.raw, nil, nil)
+			assertOutput(t, "direct(no-nl)", directNoNL, tc.mustNotContain, tc.mustContain)
+			if idem := SanitizeCollectorDiagnostics(directNoNL, nil, nil); idem != directNoNL {
+				t.Fatalf("direct(no-nl) not idempotent:\n  pass1=%q\n  pass2=%q", directNoNL, idem)
+			}
+
+			directNL := SanitizeCollectorDiagnostics(tc.raw+"\n", nil, nil)
+			assertOutput(t, "direct(nl)", directNL, tc.mustNotContain, tc.mustContain)
+			if idem := SanitizeCollectorDiagnostics(directNL, nil, nil); idem != directNL {
+				t.Fatalf("direct(nl) not idempotent:\n  pass1=%q\n  pass2=%q", directNL, idem)
+			}
+
+			// 2. Streaming BoundedDiagBuffer with trailing newline (single + chunked).
+			var bufNL BoundedDiagBuffer
+			_, _ = bufNL.Write([]byte(tc.raw + "\n"))
+			assertOutput(t, "streamed(nl)", ReadCollectorDiag(&bufNL), tc.mustNotContain, tc.mustContain)
+
+			var bufChunked BoundedDiagBuffer
+			writeDiagBoundaryChunks(t, &bufChunked, tc.raw+"\n", 7)
+			assertOutput(t, "streamed(chunked-nl)", ReadCollectorDiag(&bufChunked), tc.mustNotContain, tc.mustContain)
+
+			// 3. Pending final diagnostic line without trailing newline (collector exit error path).
+			var bufPending BoundedDiagBuffer
+			_, _ = bufPending.Write([]byte("startup ok\n" + tc.raw))
+			assertOutput(t, "streamed(pending-no-nl)", ReadCollectorDiag(&bufPending), tc.mustNotContain, tc.mustContain)
+
+			stdoutDiag, stderrDiag := NewCollectorDiagBuffers()
+			_, _ = stdoutDiag.Write([]byte("collector starting\n"))
+			_, _ = stderrDiag.Write([]byte(tc.raw))
+			combined := ReadCollectorDiag(&CombinedCollectorDiag{Stdout: stdoutDiag, Stderr: stderrDiag})
+			assertOutput(t, "combined(pending-no-nl)", combined, tc.mustNotContain, tc.mustContain)
+		})
+	}
+}
+
+func TestColonHTTPAuthJSONContainerDeferredMaskLargeLineSanity(t *testing.T) {
+	const reps = 400
+	line := `x-api-key: [` + strings.Repeat(`{"msg":"rejected X-Api-Key: SECRET_A","key":"X-Api-Key: SECRET_B"}, `, reps) + `{"value":"SECRET_TAIL"}]`
+	spans := collectColonHTTPAuthSchemeSpansInLine(line, 0, nil)
+	if wantMin := 2*reps + 1; len(spans) != wantMin {
+		t.Fatalf("expected %d sorted non-overlapping spans, got %d", wantMin, len(spans))
+	}
+	for i := 1; i < len(spans); i++ {
+		if spans[i].start < spans[i-1].end {
+			t.Fatalf("unsorted or overlapping spans at %d: prev=%+v cur=%+v", i, spans[i-1], spans[i])
+		}
+	}
+	got := SanitizeCollectorDiagnostics(line, nil, nil)
+	for _, secret := range []string{"SECRET_A", "SECRET_B", "SECRET_TAIL"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("large deferred-mask container leaked %q", secret)
+		}
+	}
+	if idem := SanitizeCollectorDiagnostics(got, nil, nil); idem != got {
+		t.Fatalf("large deferred-mask container output not idempotent")
+	}
 }
