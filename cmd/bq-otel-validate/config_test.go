@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -20,9 +21,12 @@ import (
 	"time"
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
+	bigqueryapi "google.golang.org/api/bigquery/v2"
+	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/validate"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cliauth"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
@@ -1051,4 +1055,699 @@ func TestConfigFlagsInHelp(t *testing.T) {
 			t.Errorf("usage does not contain %q:\n%s", want, errOut.String())
 		}
 	}
+}
+
+func TestConfigDoubleColonConfmapEnforcement(t *testing.T) {
+	t.Run("credentials::json rejected with exit 2 without secret echo", func(t *testing.T) {
+		const secret = "PRIVATE_KEY_DO_NOT_ECHO_4242"
+		_ = startFake(t)
+		config := writeCollectorConfig(t, bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			`credentials::json: '{"type":"service_account","private_key":"`+secret+`"}'`,
+		))
+		code, stdout, stderr := runCommand(t, "-config="+config)
+		if code != 2 || stdout != "" || !strings.Contains(stderr, "credentials::json holds inline credentials") {
+			t.Fatalf("exit %d, stdout %q, stderr %q; want exit 2 rejecting credentials::json", code, stdout, stderr)
+		}
+		if strings.Contains(stderr, secret) {
+			t.Fatalf("stderr leaked inline credential secret: %q", stderr)
+		}
+	})
+
+	t.Run("endpoint::without_authentication rejected with exit 2", func(t *testing.T) {
+		_ = startFake(t)
+		config := writeCollectorConfig(t, bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"endpoint::url: 127.0.0.1:9050",
+			"endpoint::without_authentication: true",
+		))
+		code, stdout, stderr := runCommand(t, "-config="+config)
+		if code != 2 || stdout != "" || !strings.Contains(stderr, "endpoint::without_authentication is set") {
+			t.Fatalf("exit %d, stdout %q, stderr %q; want exit 2 rejecting endpoint::without_authentication", code, stdout, stderr)
+		}
+	})
+
+	t.Run("limits::on_oversize truncate enforces v1.1.0 is_truncated", func(t *testing.T) {
+		_ = startFake(t)
+		config := writeCollectorConfig(t, bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"limits::on_oversize: truncate",
+		))
+		code, stdout, stderr := runCommand(t, "-config="+config, "-checks=schema")
+		if code != 1 || stderr != "" {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s; want exit 1 on v1.0.0 tables", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, "schema "+schema.VersionV1_1) || !strings.Contains(stdout, "is_truncated is missing") {
+			t.Fatalf("stdout did not enforce v1.1.0 is_truncated:\n%s", stdout)
+		}
+	})
+
+	t.Run("top-level exporters::bigquery::credentials::json rejected", func(t *testing.T) {
+		_ = startFake(t)
+		config := writeCollectorConfig(t, "exporters::bigquery::project: "+testProject+"\nexporters::bigquery::dataset: "+testDataset+"\nexporters::bigquery::credentials::json: '{\"type\":\"service_account\"}'\n")
+		code, stdout, stderr := runCommand(t, "-config="+config)
+		if code != 2 || stdout != "" || !strings.Contains(stderr, "credentials::json holds inline credentials") {
+			t.Fatalf("exit %d, stdout %q, stderr %q; want exit 2", code, stdout, stderr)
+		}
+	})
+}
+
+type multiDatasetFake struct {
+	mu       sync.Mutex
+	datasets map[string]map[string]*bigqueryapi.Table
+	write    *bqfake.Server
+}
+
+func startMultiDatasetFake(t *testing.T) *multiDatasetFake {
+	t.Helper()
+	m := &multiDatasetFake{
+		datasets: map[string]map[string]*bigqueryapi.Table{},
+		write:    bqfake.NewServer(t),
+	}
+	srv := httptest.NewServer(m)
+	t.Cleanup(srv.Close)
+
+	oldBigQuery, oldWrite := bigQueryClientOptions, writeClientOptions
+	bigQueryClientOptions = func() []option.ClientOption {
+		return []option.ClientOption{option.WithEndpoint(srv.URL + "/bigquery/v2/"), option.WithoutAuthentication()}
+	}
+	writeClientOptions = m.write.WriteClientOptions
+	t.Cleanup(func() { bigQueryClientOptions, writeClientOptions = oldBigQuery, oldWrite })
+	return m
+}
+
+func (m *multiDatasetFake) seedTable(t *testing.T, project, dataset, id string, ts *storagepb.TableSchema, quarantine bool) {
+	t.Helper()
+	if err := m.write.SeedTable(project, dataset, id, ts); err != nil {
+		t.Fatal(err)
+	}
+	tbl, ok := m.write.Table(project, dataset, id)
+	if !ok {
+		t.Fatalf("bqfake missing %s.%s.%s", project, dataset, id)
+	}
+	md, _, err := schema.DestinationMetadata(ts, project, dataset, id)
+	if quarantine {
+		md, err = schema.QuarantineDestinationMetadata()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if md.TimePartitioning != nil {
+		tbl.TimePartitioning = &bigqueryapi.TimePartitioning{
+			Type: string(md.TimePartitioning.Type), Field: md.TimePartitioning.Field,
+		}
+	}
+	if md.Clustering != nil {
+		tbl.Clustering = &bigqueryapi.Clustering{Fields: md.Clustering.Fields}
+	}
+	tbl.Labels = md.Labels
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := project + "." + dataset
+	if _, ok := m.datasets[key]; !ok {
+		m.datasets[key] = map[string]*bigqueryapi.Table{}
+	}
+	m.datasets[key][id] = tbl
+}
+
+func (m *multiDatasetFake) seedDedupView(project, dataset, table string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := project + "." + dataset
+	if _, ok := m.datasets[key]; !ok {
+		m.datasets[key] = map[string]*bigqueryapi.Table{}
+	}
+	m.datasets[key][table+"_dedup"] = &bigqueryapi.Table{
+		Type: "VIEW",
+		View: &bigqueryapi.ViewDefinition{Query: "SELECT 1"},
+	}
+}
+
+func (m *multiDatasetFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	path := strings.TrimPrefix(r.URL.Path, "/bigquery/v2/projects/")
+	parts := strings.Split(path, "/")
+	if len(parts) < 2 {
+		writeError(w, http.StatusNotFound, "notFound", "not found")
+		return
+	}
+	project := parts[0]
+	if parts[1] == "serviceAccount" && len(parts) == 2 && r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, map[string]string{
+			"email": "bq-" + project + "@bigquery-encryption.iam.gserviceaccount.com",
+		})
+		return
+	}
+	if parts[1] == "jobs" && r.Method == http.MethodPost {
+		var job bigqueryapi.Job
+		_ = json.NewDecoder(r.Body).Decode(&job)
+		job.Status = &bigqueryapi.JobStatus{State: "DONE"}
+		writeJSON(w, http.StatusOK, &job)
+		return
+	}
+	if parts[1] == "datasets" && len(parts) >= 3 {
+		dataset := parts[2]
+		objs, ok := m.datasets[project+"."+dataset]
+		if !ok {
+			writeError(w, http.StatusNotFound, "notFound", "Not found: Dataset "+project+":"+dataset)
+			return
+		}
+		if len(parts) == 3 && r.Method == http.MethodGet {
+			writeJSON(w, http.StatusOK, &bigqueryapi.Dataset{
+				DatasetReference: &bigqueryapi.DatasetReference{ProjectId: project, DatasetId: dataset},
+				Location:         "US",
+			})
+			return
+		}
+		if len(parts) == 5 && parts[3] == "tables" {
+			rawTbl := parts[4]
+			if strings.HasSuffix(rawTbl, ":testIamPermissions") && r.Method == http.MethodPost {
+				var req bigqueryapi.TestIamPermissionsRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				writeJSON(w, http.StatusOK, &bigqueryapi.TestIamPermissionsResponse{Permissions: req.Permissions})
+				return
+			}
+			tbl, exists := objs[rawTbl]
+			if !exists {
+				writeError(w, http.StatusNotFound, "notFound", "Not found: Table "+rawTbl)
+				return
+			}
+			writeJSON(w, http.StatusOK, tbl)
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, "notFound", "not found")
+}
+
+func TestConfigDynamicRoutingValidation(t *testing.T) {
+	seedRoutedTenant := func(t *testing.T, f *multiDatasetFake, project, dataset, spansTbl, logsTbl, metricsTbl string) {
+		t.Helper()
+		f.seedTable(t, project, dataset, spansTbl, schema.SpansTableSchema(), false)
+		f.seedTable(t, project, dataset, logsTbl, schema.LogsTableSchema(), false)
+		f.seedTable(t, project, dataset, metricsTbl, schema.MetricsTableSchema(), false)
+		f.seedDedupView(project, dataset, spansTbl)
+		f.seedDedupView(project, dataset, logsTbl)
+		f.seedDedupView(project, dataset, metricsTbl)
+	}
+
+	for _, syntax := range []struct {
+		name string
+		cfg  func(quarantine bool, dests []string) string
+	}{
+		{
+			name: "nested_yaml",
+			cfg: func(quarantine bool, dests []string) string {
+				lines := []string{
+					"project: " + testProject,
+					"dataset: " + testDataset,
+					fmt.Sprintf("quarantine:\n      enabled: %v", quarantine),
+					"routing:",
+					"  from_resource_attribute: tenant.id",
+					"  allowed_destinations:",
+				}
+				lines = append(lines, dests...)
+				return bigqueryExporterConfig(lines...)
+			},
+		},
+		{
+			name: "double_colon_confmap",
+			cfg: func(quarantine bool, dests []string) string {
+				lines := []string{
+					"project: " + testProject,
+					"dataset: " + testDataset,
+					fmt.Sprintf("quarantine::enabled: %v", quarantine),
+					"routing::from_resource_attribute: tenant.id",
+					"routing::allowed_destinations:",
+				}
+				for _, d := range dests {
+					lines = append(lines, strings.TrimPrefix(d, "  "))
+				}
+				return bigqueryExporterConfig(lines...)
+			},
+		},
+	} {
+		t.Run(syntax.name+"/quarantine_only_static_dataset_and_valid_routed_tenants_pass", func(t *testing.T) {
+			f := startMultiDatasetFake(t)
+			// Static dataset has ONLY otel_quarantine (no static signal tables or companion views).
+			f.seedTable(t, testProject, testDataset, "otel_quarantine", schema.QuarantineTableSchema(), true)
+			seedRoutedTenant(t, f, testProject, "tenant_a", "otel_spans", "otel_logs", "otel_metrics")
+			seedRoutedTenant(t, f, "tenant-b-project", "tenant_b", "custom_b_spans", "otel_logs", "otel_metrics")
+
+			cfgText := syntax.cfg(true, []string{
+				"    - alias: tenant-a",
+				"      project: " + testProject,
+				"      dataset: tenant_a",
+				"    - alias: tenant-b",
+				"      project: tenant-b-project",
+				"      dataset: tenant_b",
+				"      traces_table: custom_b_spans",
+			})
+			config := writeCollectorConfig(t, cfgText)
+			code, stdout, stderr := runCommand(t, "-config="+config)
+			if code != 0 || stderr != "" {
+				t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+			}
+			for _, want := range []string{
+				"Routed destinations: test-project.tenant_a, tenant-b-project.tenant_b",
+				"PASS  schema         quarantine table (test-project.telemetry.otel_quarantine)",
+				"PASS  schema         traces table (test-project.tenant_a.otel_spans)",
+				"PASS  schema         traces table (tenant-b-project.tenant_b.custom_b_spans)",
+				"PASS  views          custom_b_spans_dedup (tenant-b-project.tenant_b.custom_b_spans_dedup)",
+				"CONFORMANT:",
+			} {
+				if !strings.Contains(stdout, want) {
+					t.Errorf("stdout missing %q:\n%s", want, stdout)
+				}
+			}
+			if strings.Contains(stdout, "test-project.telemetry.otel_spans") {
+				t.Errorf("stdout unexpectedly checked unused static signal table:\n%s", stdout)
+			}
+
+			// Verify JSON report also includes routed_destinations and conforms=true.
+			codeJSON, stdoutJSON, stderrJSON := runCommand(t, "-config="+config, "-format=json")
+			if codeJSON != 0 || stderrJSON != "" {
+				t.Fatalf("json exit %d, stderr %q, stdout:\n%s", codeJSON, stderrJSON, stdoutJSON)
+			}
+			var rep struct {
+				Conforms           bool     `json:"conforms"`
+				RoutedDestinations []string `json:"routed_destinations"`
+			}
+			if err := json.Unmarshal([]byte(stdoutJSON), &rep); err != nil {
+				t.Fatalf("unmarshal json: %v\n%s", err, stdoutJSON)
+			}
+			if !rep.Conforms || len(rep.RoutedDestinations) != 2 {
+				t.Errorf("json report = %+v, want conforms=true and 2 routed_destinations", rep)
+			}
+		})
+
+		t.Run(syntax.name+"/missing_routed_destination_fails_even_when_static_dataset_conforms", func(t *testing.T) {
+			f := startMultiDatasetFake(t)
+			// Static dataset is fully conformant, but routed tenant_broken does not exist.
+			seedRoutedTenant(t, f, testProject, testDataset, "otel_spans", "otel_logs", "otel_metrics")
+			f.seedTable(t, testProject, testDataset, "otel_quarantine", schema.QuarantineTableSchema(), true)
+
+			cfgText := syntax.cfg(true, []string{
+				"    - alias: broken",
+				"      project: " + testProject,
+				"      dataset: tenant_broken",
+			})
+			config := writeCollectorConfig(t, cfgText)
+			code, stdout, stderr := runCommand(t, "-config="+config)
+			if code != 1 || stderr != "" {
+				t.Fatalf("exit %d, stderr %q, stdout:\n%s; want exit 1", code, stderr, stdout)
+			}
+			if !strings.Contains(stdout, "FAIL  schema         dataset (test-project.tenant_broken): dataset not found") {
+				t.Errorf("stdout did not report missing routed dataset:\n%s", stdout)
+			}
+			if !strings.Contains(stdout, "NOT CONFORMANT:") {
+				t.Errorf("stdout missing NOT CONFORMANT:\n%s", stdout)
+			}
+		})
+
+		t.Run(syntax.name+"/quarantine_disabled_skips_missing_static_dataset", func(t *testing.T) {
+			f := startMultiDatasetFake(t)
+			// Static dataset test-project.telemetry is NOT created at all.
+			seedRoutedTenant(t, f, testProject, "tenant_only", "otel_spans", "otel_logs", "otel_metrics")
+
+			cfgText := syntax.cfg(false, []string{
+				"    - alias: only",
+				"      project: " + testProject,
+				"      dataset: tenant_only",
+			})
+			config := writeCollectorConfig(t, cfgText)
+			code, stdout, stderr := runCommand(t, "-config="+config)
+			if code != 0 || stderr != "" {
+				t.Fatalf("exit %d, stderr %q, stdout:\n%s; want exit 0", code, stderr, stdout)
+			}
+			if strings.Contains(stdout, "test-project.telemetry") {
+				t.Errorf("stdout unexpectedly probed unused static dataset when quarantine is disabled:\n%s", stdout)
+			}
+		})
+	}
+
+	t.Run("explicit_cli_project_and_dataset_override_routed_config", func(t *testing.T) {
+		f := startMultiDatasetFake(t)
+		// Routed tenant exists and conforms, but explicit CLI destination does NOT exist.
+		seedRoutedTenant(t, f, testProject, "tenant_a", "otel_spans", "otel_logs", "otel_metrics")
+
+		cfgText := bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"quarantine:",
+			"  enabled: false",
+			"routing:",
+			"  from_resource_attribute: tenant.id",
+			"  allowed_destinations:",
+			"    - alias: tenant-a",
+			"      project: "+testProject,
+			"      dataset: tenant_a",
+		)
+		config := writeCollectorConfig(t, cfgText)
+		code, stdout, stderr := runCommand(t, "-config="+config, "-project=missing-cli-proj", "-dataset=missing_cli_ds")
+		wantNote := `bq-otel-validate: note: passing -project and -dataset skips exporter "bigquery" routing.allowed_destinations; validating only missing-cli-proj.missing_cli_ds`
+		if code != 1 || !strings.Contains(stderr, wantNote) {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s; want exit 1 with stderr note %q", code, stderr, stdout, wantNote)
+		}
+		if !strings.Contains(stdout, "FAIL  schema         dataset (missing-cli-proj.missing_cli_ds): dataset not found") {
+			t.Errorf("stdout did not probe explicit CLI destination:\n%s", stdout)
+		}
+		if strings.Contains(stdout, "Routed destinations:") || strings.Contains(stdout, "tenant_a") {
+			t.Errorf("stdout unexpectedly validated routed destinations when -project/-dataset overrode them:\n%s", stdout)
+		}
+	})
+
+	t.Run("explicit_cli_destination_ignores_unset_env_in_overridden_routing", func(t *testing.T) {
+		unsetEnv(t, "UNSET_TENANT_PROJ")
+		f := startMultiDatasetFake(t)
+		seedRoutedTenant(t, f, testProject, testDataset, "otel_spans", "otel_logs", "otel_metrics")
+
+		cfgText := bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"quarantine:",
+			"  enabled: false",
+			"routing:",
+			"  from_resource_attribute: tenant.id",
+			"  allowed_destinations:",
+			"    - alias: tenant-a",
+			"      project: ${env:UNSET_TENANT_PROJ}",
+			"      dataset: tenant_a",
+		)
+		config := writeCollectorConfig(t, cfgText)
+		code, stdout, stderr := runCommand(t, "-config="+config, "-project="+testProject, "-dataset="+testDataset, "-checks=schema")
+		wantNote := `bq-otel-validate: note: passing -project and -dataset skips exporter "bigquery" routing.allowed_destinations; validating only test-project.telemetry`
+		if code != 0 || !strings.Contains(stderr, wantNote) {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s; want exit 0 with stderr note %q", code, stderr, stdout, wantNote)
+		}
+		if !strings.Contains(stdout, "PASS  schema         traces table (test-project.telemetry.otel_spans)") || !strings.Contains(stdout, "CONFORMANT:") {
+			t.Errorf("stdout did not validate explicit CLI destination:\n%s", stdout)
+		}
+
+		// Verify -format=json keeps stdout valid JSON while printing the routing-override note to stderr.
+		codeJSON, stdoutJSON, stderrJSON := runCommand(t, "-config="+config, "-project="+testProject, "-checks=schema", "-format=json")
+		wantSingleNote := `bq-otel-validate: note: passing -project skips exporter "bigquery" routing.allowed_destinations; validating only test-project.telemetry`
+		if codeJSON != 0 || !strings.Contains(stderrJSON, wantSingleNote) {
+			t.Fatalf("json exit %d, stderr %q, stdout:\n%s; want exit 0 with stderr note %q", codeJSON, stderrJSON, stdoutJSON, wantSingleNote)
+		}
+		var rep validate.Report
+		if err := json.Unmarshal([]byte(stdoutJSON), &rep); err != nil {
+			t.Fatalf("stdout is not valid JSON when override note is emitted: %v\n%s", err, stdoutJSON)
+		}
+		if !rep.Conforms || len(rep.RoutedDestinations) != 0 {
+			t.Errorf("JSON report = %+v, want Conforms=true and empty RoutedDestinations", rep)
+		}
+	})
+
+	t.Run("routed_auto_create_tables_rejects_dedup_view_collision", func(t *testing.T) {
+		_ = startMultiDatasetFake(t)
+		cfgText := bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"auto_create:",
+			"  tables: true",
+			"routing:",
+			"  from_resource_attribute: tenant.id",
+			"  allowed_destinations:",
+			"    - alias: collide",
+			"      project: tenant-proj",
+			"      dataset: tenant_ds",
+			"      traces_table: foo",
+			"      logs_table: foo_dedup",
+		)
+		config := writeCollectorConfig(t, cfgText)
+		code, stdout, stderr := runCommand(t, "-config="+config, "-checks=schema")
+		if code != 2 || stdout != "" || !strings.Contains(stderr, "auto-created dedup view") {
+			t.Fatalf("exit %d, stdout %q, stderr %q; want exit 2 with dedup collision error", code, stdout, stderr)
+		}
+	})
+
+	t.Run("routed_config_scopes_signal_and_quarantine_kms_keys_per_project", func(t *testing.T) {
+		const (
+			keySignal     = "projects/kms-proj/locations/us/keyRings/r/cryptoKeys/sig-key"
+			keyQuarantine = "projects/kms-proj/locations/us/keyRings/r/cryptoKeys/quar-key"
+		)
+		_ = startMultiDatasetFake(t)
+		kmsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			keyPath := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/"), ":getIamPolicy")
+			var member string
+			switch keyPath {
+			case keyQuarantine:
+				member = "serviceAccount:bq-" + testProject + "@bigquery-encryption.iam.gserviceaccount.com"
+			case keySignal:
+				member = "serviceAccount:bq-tenant-b-project@bigquery-encryption.iam.gserviceaccount.com"
+			default:
+				http.NotFound(w, r)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"bindings": []map[string]any{{
+					"role":    "roles/cloudkms.cryptoKeyEncrypterDecrypter",
+					"members": []string{member},
+				}},
+			})
+		}))
+		t.Cleanup(kmsSrv.Close)
+		oldKMS := kmsClientOptions
+		kmsClientOptions = func() []option.ClientOption {
+			return []option.ClientOption{option.WithEndpoint(kmsSrv.URL), option.WithoutAuthentication()}
+		}
+		t.Cleanup(func() { kmsClientOptions = oldKMS })
+
+		cfgText := bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"traces:",
+			"  kms_key_name: "+keySignal,
+			"quarantine:",
+			"  enabled: true",
+			"  kms_key_name: "+keyQuarantine,
+			"routing:",
+			"  from_resource_attribute: tenant.id",
+			"  allowed_destinations:",
+			"    - alias: tenant-b",
+			"      project: tenant-b-project",
+			"      dataset: tenant_b",
+		)
+		config := writeCollectorConfig(t, cfgText)
+		code, stdout, stderr := runCommand(t, "-config="+config, "-signals=traces", "-checks=cmek")
+		if code != 0 || stderr != "" {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s; want exit 0", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, "CONFORMANT: 2 passed, 0 warnings, 0 failed, 0 skipped") {
+			t.Errorf("expected 2 passed and 0 warnings for role-scoped CMEK, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("routed_case_only_default_destination_collision_rejected", func(t *testing.T) {
+		_ = startMultiDatasetFake(t)
+		cfgText := bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"quarantine:",
+			"  enabled: false",
+			"routing:",
+			"  from_resource_attribute: tenant.id",
+			"  allowed_destinations:",
+			"    - alias: case-collide-table",
+			"      project: "+testProject,
+			"      dataset: "+testDataset,
+			"      traces_table: OTEL_SPANS",
+		)
+		config := writeCollectorConfig(t, cfgText)
+		code, stdout, stderr := runCommand(t, "-config="+config, "-signals=traces", "-checks=schema")
+		if code != 2 || stdout != "" || !strings.Contains(stderr, "differs only by case from default traces destination") {
+			t.Fatalf("exit %d, stdout %q, stderr %q; want exit 2 with default-destination case-only error", code, stdout, stderr)
+		}
+
+		cfgDatasetCase := bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"quarantine:",
+			"  enabled: false",
+			"routing:",
+			"  from_resource_attribute: tenant.id",
+			"  allowed_destinations:",
+			"    - alias: case-collide-ds",
+			"      project: "+testProject,
+			"      dataset: "+strings.ToUpper(testDataset),
+		)
+		configDS := writeCollectorConfig(t, cfgDatasetCase)
+		code, stdout, stderr = runCommand(t, "-config="+configDS, "-signals=traces", "-checks=schema")
+		if code != 2 || stdout != "" || !strings.Contains(stderr, "differs only by case from default traces destination") {
+			t.Fatalf("exit %d, stdout %q, stderr %q; want exit 2 with default-destination dataset case-only error", code, stdout, stderr)
+		}
+	})
+
+	t.Run("routed_exact_case_default_destination_allowed", func(t *testing.T) {
+		f := startMultiDatasetFake(t)
+		seedRoutedTenant(t, f, testProject, testDataset, "otel_spans", "otel_logs", "otel_metrics")
+		cfgText := bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"quarantine:",
+			"  enabled: false",
+			"routing:",
+			"  from_resource_attribute: tenant.id",
+			"  allowed_destinations:",
+			"    - alias: exact-default",
+			"      project: "+testProject,
+			"      dataset: "+testDataset,
+		)
+		config := writeCollectorConfig(t, cfgText)
+		code, stdout, stderr := runCommand(t, "-config="+config, "-signals=traces", "-checks=schema")
+		if code != 0 || stderr != "" {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s; want exit 0", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, "PASS  schema         traces table (test-project.telemetry.otel_spans)") || !strings.Contains(stdout, "CONFORMANT:") {
+			t.Errorf("stdout did not validate exact-case default routed destination:\n%s", stdout)
+		}
+	})
+
+	t.Run("routed_signals_subset_loads_unselected_tables_for_collision_validation", func(t *testing.T) {
+		t.Run("valid_swapped_traces_and_logs_tables_pass_under_signals_logs", func(t *testing.T) {
+			f := startMultiDatasetFake(t)
+			seedRoutedTenant(t, f, "tenant-a-proj", "tenant_a", "custom_spans", "otel_spans", "otel_metrics")
+			cfgText := bigqueryExporterConfig(
+				"project: "+testProject,
+				"dataset: "+testDataset,
+				"traces:",
+				"  table: custom_spans",
+				"logs:",
+				"  table: otel_spans",
+				"quarantine:",
+				"  enabled: false",
+				"routing:",
+				"  from_resource_attribute: tenant.id",
+				"  allowed_destinations:",
+				"    - alias: tenant-a",
+				"      project: tenant-a-proj",
+				"      dataset: tenant_a",
+			)
+			config := writeCollectorConfig(t, cfgText)
+			code, stdout, stderr := runCommand(t, "-config="+config, "-signals=logs", "-checks=schema")
+			if code != 0 || stderr != "" {
+				t.Fatalf("exit %d, stderr %q, stdout:\n%s; want exit 0", code, stderr, stdout)
+			}
+			if !strings.Contains(stdout, "PASS  schema         logs table (tenant-a-proj.tenant_a.otel_spans)") || !strings.Contains(stdout, "CONFORMANT:") {
+				t.Errorf("stdout did not validate logs table on routed tenant:\n%s", stdout)
+			}
+		})
+
+		t.Run("colliding_unselected_default_tables_rejected_under_signals_logs", func(t *testing.T) {
+			_ = startMultiDatasetFake(t)
+			cfgText := bigqueryExporterConfig(
+				"project: "+testProject,
+				"dataset: "+testDataset,
+				"traces:",
+				"  table: dup_default",
+				"metrics:",
+				"  table: DUP_DEFAULT",
+				"quarantine:",
+				"  enabled: false",
+				"routing:",
+				"  from_resource_attribute: tenant.id",
+				"  allowed_destinations:",
+				"    - alias: tenant-a",
+				"      project: tenant-a-proj",
+				"      dataset: tenant_a",
+			)
+			config := writeCollectorConfig(t, cfgText)
+			code, stdout, stderr := runCommand(t, "-config="+config, "-signals=logs", "-checks=schema")
+			if code != 2 || stdout != "" || !strings.Contains(stderr, "must differ case-insensitively") {
+				t.Fatalf("exit %d, stdout %q, stderr %q; want exit 2 with duplicate table error", code, stdout, stderr)
+			}
+		})
+
+		t.Run("inherited_unselected_traces_table_auto_create_dedup_collision_rejected_under_signals_logs", func(t *testing.T) {
+			_ = startMultiDatasetFake(t)
+			cfgText := bigqueryExporterConfig(
+				"project: "+testProject,
+				"dataset: "+testDataset,
+				"traces:",
+				"  table: foo",
+				"auto_create:",
+				"  tables: true",
+				"quarantine:",
+				"  enabled: false",
+				"routing:",
+				"  from_resource_attribute: tenant.id",
+				"  allowed_destinations:",
+				"    - alias: tenant-a",
+				"      project: tenant-a-proj",
+				"      dataset: tenant_a",
+				"      logs_table: foo_dedup",
+			)
+			config := writeCollectorConfig(t, cfgText)
+			code, stdout, stderr := runCommand(t, "-config="+config, "-signals=logs", "-checks=schema")
+			if code != 2 || stdout != "" || !strings.Contains(stderr, "auto-created dedup view") {
+				t.Fatalf("exit %d, stdout %q, stderr %q; want exit 2 with dedup view collision error", code, stdout, stderr)
+			}
+		})
+	})
+
+	t.Run("invalid_kms_key_name_scalars_rejected_in_non_routed_config_without_echoing_secret", func(t *testing.T) {
+		const (
+			validKey1     = "projects/kms-proj/locations/us/keyRings/r/cryptoKeys/k1"
+			validKey2     = "projects/kms-proj/locations/us/keyRings/r/cryptoKeys/k2"
+			secretInvalid = "SUPER_SECRET_INVALID_KMS_KEY_9942"
+		)
+		cases := []struct {
+			name        string
+			extraLines  []string
+			wantKeyPath string
+		}{
+			{
+				name:        "whitespace_only_default_kms_key_name",
+				extraLines:  []string{`kms_key_name: "   "`},
+				wantKeyPath: "exporters::bigquery::kms_key_name",
+			},
+			{
+				name:        "comma_separated_default_kms_key_name",
+				extraLines:  []string{"kms_key_name: " + validKey1 + "," + validKey2},
+				wantKeyPath: "exporters::bigquery::kms_key_name",
+			},
+			{
+				name:        "whitespace_traces_kms_key_name_with_valid_logs_key",
+				extraLines:  []string{"traces:", `  kms_key_name: "   "`, "logs:", "  kms_key_name: " + validKey1},
+				wantKeyPath: "exporters::bigquery::traces::kms_key_name",
+			},
+			{
+				name:        "malformed_secret_kms_key_name_not_echoed",
+				extraLines:  []string{"kms_key_name: " + secretInvalid},
+				wantKeyPath: "exporters::bigquery::kms_key_name",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_ = startFake(t)
+				lines := append([]string{
+					"project: " + testProject,
+					"dataset: " + testDataset,
+					"quarantine:",
+					"  enabled: false",
+				}, tc.extraLines...)
+				config := writeCollectorConfig(t, bigqueryExporterConfig(lines...))
+				for _, extraArg := range []string{"", "-checks=schema,cmek"} {
+					args := []string{"-config=" + config}
+					if extraArg != "" {
+						args = append(args, extraArg)
+					}
+					code, stdout, stderr := runCommand(t, args...)
+					if code != 2 || stdout != "" {
+						t.Fatalf("args=%v: exit %d, stdout %q, stderr %q; want exit 2", args, code, stdout, stderr)
+					}
+					if !strings.Contains(stderr, tc.wantKeyPath) {
+						t.Errorf("args=%v: stderr = %q, want key path %q", args, stderr, tc.wantKeyPath)
+					}
+					if strings.Contains(stderr, secretInvalid) {
+						t.Errorf("args=%v: stderr leaked raw YAML scalar %q: %q", args, secretInvalid, stderr)
+					}
+				}
+			})
+		}
+	})
 }
