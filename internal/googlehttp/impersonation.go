@@ -5,6 +5,7 @@ package googlehttp
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -49,8 +50,14 @@ func impersonatedCredentialsWithDefaultTimeout(
 	target string,
 	delegates, scopes []string,
 ) *auth.Credentials {
+	if lifetime == nil {
+		lifetime = context.Background()
+	}
 	hardenedClient := hardenImpersonationHTTPClient(client, defaultTimeout)
 	refresh := tokenProviderFunc(func(ctx context.Context) (*auth.Token, error) {
+		if ctx == nil {
+			return nil, errors.New("impersonated credentials: nil context")
+		}
 		if err := lifetime.Err(); err != nil {
 			return nil, err
 		}
@@ -75,11 +82,17 @@ func impersonatedCredentialsWithDefaultTimeout(
 		}
 		return creds.Token(ctx)
 	})
+	universeDomainProvider := auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+		return "googleapis.com", nil
+	})
+	if source != nil {
+		universeDomainProvider = auth.CredentialsPropertyFunc(source.UniverseDomain)
+	}
 	return auth.NewCredentials(&auth.CredentialsOptions{
 		// Expose the library's cache directly, so HTTP auth middleware recognizes it
 		// and does not add a second cache with asynchronous refresh enabled.
 		TokenProvider:          auth.NewCachedTokenProvider(refresh, &auth.CachedTokenProviderOptions{DisableAsyncRefresh: true}),
-		UniverseDomainProvider: auth.CredentialsPropertyFunc(source.UniverseDomain),
+		UniverseDomainProvider: universeDomainProvider,
 	})
 }
 

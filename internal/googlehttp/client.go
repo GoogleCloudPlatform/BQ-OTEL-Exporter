@@ -6,6 +6,7 @@
 package googlehttp
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -49,6 +50,24 @@ var detectDefaultCredentials = credentials.DetectDefault
 // errors deterministically across platforms.
 var statCredentialsFile = os.Stat
 
+// lstatCredentialsFile is replaceable so tests can exercise relative well-known
+// CWD guards deterministically across platforms.
+var lstatCredentialsFile = os.Lstat
+
+// currentUserHomeDir is replaceable so tests can exercise unmapped-UID
+// container environments where user.Current() fails.
+var currentUserHomeDir = func() (string, error) {
+	u, err := user.Current()
+	if err != nil {
+		return "", err
+	}
+	return u.HomeDir, nil
+}
+
+// onGCE is replaceable so tests can exercise GCE metadata fallback gating
+// deterministically without network access.
+var onGCE = credentials.OnGCE
+
 // openCredentialsFile is replaceable so tests can exercise open-time permission
 // errors and TOCTOU swaps deterministically regardless of process privileges.
 var openCredentialsFile = openCredentialsFileOS
@@ -66,6 +85,8 @@ const maxCredentialsFileBytes = 1 << 20
 const maxCredentialsReadAttempts = 2
 
 var errCredentialsFileChanged = errors.New("file changed while opening")
+var errNoDefaultCredentials = errors.New("credentials: could not find default credentials. See https://cloud.google.com/docs/authentication/external/set-up-adc for more information")
+var errRelativeWellKnownCredentials = errors.New("refusing to read relative well-known credentials path")
 
 // credentialsStatError marks an error from the initial pre-open Stat of a
 // credentials path before the file is known to be an existing regular file.
@@ -161,16 +182,24 @@ func credentialsForUniverse(
 		// Let the auth library resolve ambient certificate configuration, then
 		// retain the pool ourselves rather than letting credential detection
 		// allocate an inaccessible token transport.
+		authUniverse := detect.UniverseDomain
+		if authUniverse == "" {
+			authUniverse = clientUniverse
+		}
 		opts := &httptransport.Options{
 			DisableAuthentication: true,
 			BaseRoundTripper:      base,
-			UniverseDomain:        detect.UniverseDomain,
+			UniverseDomain:        authUniverse,
 		}
 		if _, err := newAuthHTTPClient(opts); err != nil {
 			base.CloseIdleConnections()
 			return nil, nil, err
 		}
 		if opts.ClientCertProvider != nil {
+			if authUniverse != "" && authUniverse != "googleapis.com" {
+				base.CloseIdleConnections()
+				return nil, nil, fmt.Errorf("mTLS client certificate is not supported for universe domain %q", authUniverse)
+			}
 			base.TLSClientConfig = CloneTLSConfigWithFloor(base.TLSClientConfig)
 			base.TLSClientConfig.GetClientCertificate = opts.ClientCertProvider
 			detect.TokenURL = credentials.GoogleMTLSTokenURL
@@ -211,18 +240,45 @@ type lazyCredentials struct {
 	err                   error
 }
 
+// takeDetectCredentialsOverrides extracts and clears caller-supplied
+// DetectOptions.CredentialsJSON / CredentialsFile overrides so they flow
+// through bounded file reads, policy validation, and X.509 certificate
+// detection instead of falling through to unbounded reads in DetectDefault.
+//
+//nolint:staticcheck // Intercepting deprecated upstream fields to enforce local bounds and policy.
+func takeDetectCredentialsOverrides(detect *credentials.DetectOptions) (jsonBytes []byte, filePath string) {
+	jsonBytes = detect.CredentialsJSON
+	filePath = detect.CredentialsFile
+	detect.CredentialsJSON = nil
+	detect.CredentialsFile = ""
+	return jsonBytes, filePath
+}
+
 func (l *lazyCredentials) load() (*auth.Credentials, error) {
 	l.once.Do(func() {
 		data := l.data
 		if data == nil {
-			if filename := os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"); filename != "" {
+			detectJSON, detectFile := takeDetectCredentialsOverrides(&l.detect)
+			if len(detectJSON) > 0 && detectFile != "" {
+				l.err = errors.New("credentials: both credentials file and JSON were provided")
+				return
+			}
+			if len(detectJSON) > 0 {
+				data = detectJSON
+			} else if detectFile != "" {
+				data, l.err = readBoundedCredentialsFile(detectFile)
+				if l.err != nil {
+					return
+				}
+			} else if filename := os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"); filename != "" {
 				data, l.err = readBoundedCredentialsFile(filename)
 				if l.err != nil {
 					return
 				}
 			} else {
 				var wellKnownStatErr error
-				if filename := WellKnownCredentialsFile(); filename != "" {
+				filename := WellKnownCredentialsFile()
+				if filename != "" {
 					var err error
 					data, err = readBoundedCredentialsFile(filename)
 					if err != nil {
@@ -238,11 +294,27 @@ func (l *lazyCredentials) load() (*auth.Credentials, error) {
 					}
 				}
 				if data == nil {
+					if filename == "" {
+						if !onGCE() {
+							l.err = errNoDefaultCredentials
+							return
+						}
+						rawWellKnown := rawWellKnownCredentialsFile()
+						if _, err := lstatCredentialsFile(rawWellKnown); err == nil || !isMissingCredentialsPath(err) {
+							l.err = credentialsPathError("open", rawWellKnown, errRelativeWellKnownCredentials)
+							return
+						}
+					}
 					l.creds, l.err = detectDefaultCredentials(&l.detect)
 					if l.err != nil {
 						if wellKnownStatErr != nil {
 							l.err = errors.Join(l.err, wellKnownStatErr)
 						}
+						return
+					}
+					if filename == "" && len(l.creds.JSON()) > 0 {
+						l.creds = nil
+						l.err = credentialsPathError("open", rawWellKnownCredentialsFile(), errRelativeWellKnownCredentials)
 						return
 					}
 					if err := l.checkDetectedPolicy(l.creds.JSON()); err != nil {
@@ -259,30 +331,24 @@ func (l *lazyCredentials) load() (*auth.Credentials, error) {
 			l.err = fmt.Errorf("parsing credentials JSON: %w", err)
 			return
 		}
-		if header.Type == credentials.ExternalAccount {
-			var file struct {
-				Source struct {
-					Certificate json.RawMessage `json:"certificate"`
-				} `json:"credential_source"`
-			}
-			if err := json.Unmarshal(data, &file); err != nil {
-				l.err = err
-				return
-			}
-			if len(file.Source.Certificate) > 0 && string(file.Source.Certificate) != "null" {
-				// A custom client suppresses default workload certificate selection. Let
-				// the typed library resolve both default and explicit locations, regardless
-				// of the separate ambient API certificate setting.
-				l.detect.Client = nil
-				l.closeTokenConnections = true
-			}
-		}
 		switch header.Type {
 		case credentials.ServiceAccount, credentials.AuthorizedUser,
 			credentials.ExternalAccount, credentials.ExternalAccountAuthorizedUser,
 			credentials.ImpersonatedServiceAccount, credentials.GDCHServiceAccount:
 			if l.err = l.checkPolicy(header.Type, data); l.err != nil {
 				return
+			}
+			hasX509Cert, err := hasExternalAccountCertificateSource(header.Type, data)
+			if err != nil {
+				l.err = err
+				return
+			}
+			if hasX509Cert {
+				// A custom client suppresses default workload certificate selection. Let
+				// the typed library resolve both default and explicit locations, regardless
+				// of the separate ambient API certificate setting.
+				l.detect.Client = nil
+				l.closeTokenConnections = true
 			}
 			l.creds, l.err = credentials.NewCredentialsFromJSON(header.Type, data, &l.detect)
 		case "":
@@ -296,26 +362,71 @@ func (l *lazyCredentials) load() (*auth.Credentials, error) {
 	return l.creds, l.err
 }
 
-// WellKnownCredentialsFile returns the gcloud application default credentials
-// file that Credentials reads when GOOGLE_APPLICATION_CREDENTIALS is unset, or
-// "" when no home directory is known.
-func WellKnownCredentialsFile() string {
-	if runtime.GOOS == "windows" {
-		if appData := os.Getenv("APPDATA"); appData != "" {
-			return filepath.Join(appData, "gcloud", "application_default_credentials.json")
+// hasExternalAccountCertificateSource reports whether data is an
+// external_account with a non-null credential_source.certificate, either
+// directly or nested inside an impersonated_service_account chain.
+func hasExternalAccountCertificateSource(credType credentials.CredType, data []byte) (bool, error) {
+	for {
+		switch credType {
+		case credentials.ExternalAccount:
+			var file struct {
+				Source struct {
+					Certificate json.RawMessage `json:"certificate"`
+				} `json:"credential_source"`
+			}
+			if err := json.Unmarshal(data, &file); err != nil {
+				return false, err
+			}
+			cert := bytes.TrimSpace(file.Source.Certificate)
+			return len(cert) > 0 && string(cert) != "null", nil
+		case credentials.ImpersonatedServiceAccount:
+			var file struct {
+				Source json.RawMessage `json:"source_credentials"`
+			}
+			if err := json.Unmarshal(data, &file); err != nil {
+				return false, fmt.Errorf("parsing credentials JSON: %w", err)
+			}
+			src := bytes.TrimSpace(file.Source)
+			if len(src) == 0 || string(src) == "null" {
+				// The typed loader rejects an impersonated credential without a source.
+				return false, nil
+			}
+			var header struct {
+				Type credentials.CredType `json:"type"`
+			}
+			if err := json.Unmarshal(src, &header); err != nil {
+				return false, fmt.Errorf("parsing source_credentials JSON: %w", err)
+			}
+			// Each nested source is strictly shorter than its parent, so the loop ends.
+			credType, data = header.Type, src
+		default:
+			return false, nil
 		}
-		return ""
+	}
+}
+
+func rawWellKnownCredentialsFile() string {
+	if runtime.GOOS == "windows" {
+		return filepath.Join(os.Getenv("APPDATA"), "gcloud", "application_default_credentials.json")
 	}
 	homeDir := os.Getenv("HOME")
 	if homeDir == "" {
-		if current, err := user.Current(); err == nil {
-			homeDir = current.HomeDir
+		if h, err := currentUserHomeDir(); err == nil {
+			homeDir = h
 		}
 	}
-	if homeDir == "" {
+	return filepath.Join(homeDir, ".config", "gcloud", "application_default_credentials.json")
+}
+
+// WellKnownCredentialsFile returns the gcloud application default credentials
+// file that Credentials reads when GOOGLE_APPLICATION_CREDENTIALS is unset, or
+// "" when no absolute home directory is known.
+func WellKnownCredentialsFile() string {
+	path := rawWellKnownCredentialsFile()
+	if !filepath.IsAbs(path) {
 		return ""
 	}
-	return filepath.Join(homeDir, ".config", "gcloud", "application_default_credentials.json")
+	return path
 }
 
 func isMissingCredentialsPath(err error) bool {
@@ -1016,6 +1127,7 @@ func configureAPICertificate(base *http.Transport, opts []option.ClientOption) e
 		return nil
 	}
 	config := &httptransport.Options{DisableAuthentication: true, BaseRoundTripper: base}
+	explicitCertSource := false
 	for _, opt := range opts {
 		if opt == nil {
 			continue
@@ -1034,10 +1146,18 @@ func configureAPICertificate(base *http.Transport, opts []option.ClientOption) e
 			apply.Call([]reflect.Value{settings})
 			source := settings.Elem().FieldByName("ClientCertSource").Interface().(option.ClientCertSource)
 			config.ClientCertProvider = source
+			explicitCertSource = source != nil
 		}
+	}
+	if config.UniverseDomain == "" {
+		config.UniverseDomain = os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN")
 	}
 	if _, err := newAuthHTTPClient(config); err != nil {
 		return err
+	}
+	if !explicitCertSource && config.ClientCertProvider != nil &&
+		config.UniverseDomain != "" && config.UniverseDomain != "googleapis.com" {
+		return fmt.Errorf("mTLS client certificate is not supported for universe domain %q", config.UniverseDomain)
 	}
 	if config.ClientCertProvider != nil {
 		base.TLSClientConfig = CloneTLSConfigWithFloor(base.TLSClientConfig)
