@@ -5,6 +5,7 @@ package googlehttp
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -35,8 +36,9 @@ func hardenImpersonationHTTPClient(client *http.Client, defaultTimeout time.Dura
 // redirect refusal (http.ErrUseLastResponse) when CheckRedirect is nil and a
 // default overall timeout (ImpersonationClientTimeout) when Timeout is not
 // positive; positive caller timeouts and custom CheckRedirect callbacks are
-// preserved. When client is nil, impersonate.NewCredentials builds its own
-// default HTTP client.
+// preserved. source must be non-nil; when source is nil (regardless of whether
+// client is nil or non-nil), Token and UniverseDomain fail closed without
+// consulting ambient ADC or sending requests through client.
 func ImpersonatedCredentials(lifetime context.Context, source *auth.Credentials, client *http.Client, target string, delegates, scopes []string) *auth.Credentials {
 	return impersonatedCredentialsWithDefaultTimeout(lifetime, source, client, ImpersonationClientTimeout, target, delegates, scopes)
 }
@@ -49,8 +51,17 @@ func impersonatedCredentialsWithDefaultTimeout(
 	target string,
 	delegates, scopes []string,
 ) *auth.Credentials {
+	if lifetime == nil {
+		lifetime = context.Background()
+	}
 	hardenedClient := hardenImpersonationHTTPClient(client, defaultTimeout)
 	refresh := tokenProviderFunc(func(ctx context.Context) (*auth.Token, error) {
+		if ctx == nil {
+			return nil, errors.New("impersonated credentials: nil context")
+		}
+		if source == nil {
+			return nil, errors.New("impersonated credentials: source credentials are required")
+		}
 		if err := lifetime.Err(); err != nil {
 			return nil, err
 		}
@@ -75,11 +86,20 @@ func impersonatedCredentialsWithDefaultTimeout(
 		}
 		return creds.Token(ctx)
 	})
+	universeDomainProvider := auth.CredentialsPropertyFunc(func(ctx context.Context) (string, error) {
+		if ctx == nil {
+			return "", errors.New("googlehttp: impersonated credentials: nil context")
+		}
+		if source == nil {
+			return "", errors.New("impersonated credentials: source credentials are required")
+		}
+		return source.UniverseDomain(ctx)
+	})
 	return auth.NewCredentials(&auth.CredentialsOptions{
 		// Expose the library's cache directly, so HTTP auth middleware recognizes it
 		// and does not add a second cache with asynchronous refresh enabled.
 		TokenProvider:          auth.NewCachedTokenProvider(refresh, &auth.CachedTokenProviderOptions{DisableAsyncRefresh: true}),
-		UniverseDomainProvider: auth.CredentialsPropertyFunc(source.UniverseDomain),
+		UniverseDomainProvider: universeDomainProvider,
 	})
 }
 

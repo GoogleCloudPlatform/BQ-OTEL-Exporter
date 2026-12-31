@@ -423,10 +423,11 @@ func TestLazyCredentialsValidationAndTokenPaths(t *testing.T) {
 		}
 		credJSON := `{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr","subject_token_type":"urn:ietf:params:oauth:token-type:mtls","token_url":"https://sts.mtls.googleapis.com/v1/token","credential_source":{"certificate":{"certificate_config_location":"` + filepath.ToSlash(certConfigPath) + `"}}}`
 
+		customClient := &http.Client{}
 		lazy := &lazyCredentials{
 			detect: credentials.DetectOptions{
 				Scopes: []string{"https://www.googleapis.com/auth/bigquery"},
-				Client: &http.Client{},
+				Client: customClient,
 			},
 			data: []byte(credJSON),
 		}
@@ -440,8 +441,8 @@ func TestLazyCredentialsValidationAndTokenPaths(t *testing.T) {
 		if !lazy.closeTokenConnections {
 			t.Fatal("expected external_account with certificate source to enable closeTokenConnections")
 		}
-		if lazy.detect.Client != nil {
-			t.Fatal("expected external_account with certificate source to clear custom detect.Client")
+		if lazy.detect.Client != customClient {
+			t.Fatal("expected external_account with explicit certificate_config_location to preserve custom detect.Client")
 		}
 	})
 
