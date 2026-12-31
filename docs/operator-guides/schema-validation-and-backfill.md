@@ -327,7 +327,7 @@ bq-otel-backfill \
   -dataset=otel \
   -redact \
   -redact-keys=ssn,credit_card,api_key \
-  -redact-value-pattern='\\b\\d{4}\\d{4}\\d{4}\\d{4}\\b' \
+  -redact-value-pattern='\b\d{4}\d{4}\d{4}\d{4}\b' \
   -redact-log-body
 ```
 
