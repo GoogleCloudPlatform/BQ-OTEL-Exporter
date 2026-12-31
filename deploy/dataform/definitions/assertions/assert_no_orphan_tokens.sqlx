@@ -30,7 +30,10 @@
  *
  * Spans are paired with their staged row by (trace_id, service_name, span_id).
  * The 24-hour context window is anchored at stg_run_window.window_start so
- * every action in one Dataform invocation shares the same cutoff.
+ * every action in one Dataform invocation shares the same cutoff; staged also
+ * checks a bounded 7-day lookback in stg_spans_dedup before context_start
+ * ([context_start - 7 days, context_start)) to exclude cross-window duplicate
+ * redeliveries that are dominated by an earlier staged row.
  */
 config {
   type: "assertion",
@@ -59,10 +62,17 @@ WITH RECURSIVE
       AND NOT EXISTS (
         SELECT 1
         FROM ${ref("stg_spans_dedup")} AS prior
-        WHERE prior.start_time < TIMESTAMP_SUB(
-          (SELECT rw.window_start FROM ${ref("stg_run_window")} AS rw),
-          INTERVAL 24 HOUR
+        WHERE prior.start_time >= TIMESTAMP_SUB(
+          TIMESTAMP_SUB(
+            (SELECT rw.window_start FROM ${ref("stg_run_window")} AS rw),
+            INTERVAL 24 HOUR
+          ),
+          INTERVAL 7 DAY
         )
+          AND prior.start_time < TIMESTAMP_SUB(
+            (SELECT rw.window_start FROM ${ref("stg_run_window")} AS rw),
+            INTERVAL 24 HOUR
+          )
           AND prior.trace_id = s.trace_id
           AND prior.service_name IS NOT DISTINCT FROM s.service_name
           AND prior.span_id = s.span_id

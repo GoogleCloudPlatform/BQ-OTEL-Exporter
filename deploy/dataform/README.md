@@ -525,8 +525,11 @@ connects a span to a parent up to 24 hours before it and to children up to 24
 hours after it, and numbers `step_index` over the whole trace. A trace is exact
 when the first event of the trace is at or after `window_start - 24h`, that is,
 when every one of its spans starts in the range the run reads. Spans older than
-that are neither read nor rewritten, so these are corrected only by a full
-refresh:
+that are never rewritten or included in topology reconstruction (incremental
+runs only inspect a bounded 7-day lookback window in `stg_spans_dedup` before
+`window_start` / `window_start - 24h` to suppress cross-window duplicate
+redeliveries and detect prior-dominated duplicate mart rows), so these are
+corrected only by a full refresh:
 
 - a parent that arrives after its trace has left the window,
 - a child that starts more than 24 hours after its parent,
@@ -720,13 +723,15 @@ when the mart is current for the range.
 
 Both assertions are views in `defaultAssertionDataset`. They return the rows
 that break an invariant, and a run fails when either returns a row. They read
-the staging table and the trajectory mart over the rolling window, so they
-check the run that just finished.
+the staging table and the trajectory mart over the rolling 24-hour context
+window anchored at `stg_run_window.window_start` (plus a bounded 7-day lookback
+in `stg_spans_dedup` before `window_start - 24h` for cross-window duplicate
+dominance), so they check the run that just finished.
 
 | Assertion | A row is returned when |
 |:---|:---|
 | `assert_no_orphan_tokens` | a span of the trajectory mart breaks a token invariant. The `violation` column names the rule: `projected_token_differs_from_raw` (a token count is neither `NULL` nor the staged count), `rollup_token_changed` (a span that is not a token leaf has an uncovered count or lost/changed a count, or a partial leaf nulled an uncovered count), `token_leaf_without_tokens` (a token leaf with no count left), `token_double_counted_with_child` (a token leaf whose counts are all covered by emitted descendants up to 32 hops, or a partial leaf that keeps a count an emitted descendant already covers) or `span_missing_from_trajectory` (a staged span that reports tokens is not in the mart) |
-| `assert_no_unhandled_cycles` | a staged span appears in the trajectory mart zero times (`span_missing_from_trajectory`: it is in a parent cycle or deeper than 16 levels, which the trajectory does not emit) or more than once (`span_in_trajectory_more_than_once`) |
+| `assert_no_unhandled_cycles` | a staged span appears in the trajectory mart zero times (`span_missing_from_trajectory`: it is in a parent cycle or deeper than 16 levels, which the trajectory does not emit) or more than once (`span_in_trajectory_more_than_once`, including an emitted mart row in the context window that is dominated by an earlier staged row in the bounded 7-day lookback) |
 
 They check the invariants that make a sum of `gen_ai_usage_*_tokens` over the
 rows with `is_token_leaf` count each token once, and that no span is silently
