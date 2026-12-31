@@ -761,6 +761,15 @@ Query an assertion view to see the offending rows:
 SELECT * FROM `my-project.otel_marts_assertions.assert_no_orphan_tokens`;
 ```
 
+`m_gen_ai_agent_trajectory` uses script variables (`DECLARE window_start`,
+`DECLARE context_start`) for static partition pruning, whereas Dataform compiles
+standalone `type: "assertion"` actions to BigQuery views/queries (which cannot
+declare script variables with `DECLARE`), so both standalone assertions derive
+their bounds from a scalar subquery over `stg_run_window` (evaluated dynamically
+rather than statically pruned at plan time). On long-retention datasets, verify
+bytes scanned by the standalone assertion views via BigQuery dry-run or
+`INFORMATION_SCHEMA.JOBS`.
+
 ## Datasets that require a partition filter
 
 When the exporter tables set `require_partition_filter` (Terraform), the module
@@ -863,6 +872,17 @@ For `m_gen_ai_agent_trajectory`, its incremental `DELETE` is scoped to
 `touched_traces` still present in `stg_spans_dedup`, so fully expired traces
 absent from `stg_spans_dedup` are not deleted, while traces still in
 `stg_spans_dedup` are rewritten (dropping expired spans of straddling traces).
+If an expired trace absent from `stg_spans_dedup` already has multi-row
+duplicate spans inside a `protected: true` `m_gen_ai_agent_trajectory` table,
+`assert_no_unhandled_cycles` (and `m_gen_ai_agent_trajectory` `post_operations`)
+fails closed on `--full-refresh` because `--full-refresh` does not drop a
+`protected: true` table and expired traces absent from `stg_spans_dedup` are
+not auto-rebuilt. To clear those expired duplicates manually before retrying
+`dataform run --tags otel_marts`, query `assert_no_unhandled_cycles` (or
+`GROUP BY trace_id, service_name, span_id HAVING COUNT(*) > 1` on
+`m_gen_ai_agent_trajectory`) to locate the affected `trace_id` values and
+`DATE(start_time)` partitions, then run a partition-scoped deduplication
+(`CREATE TEMP TABLE` with `QUALIFY ROW_NUMBER() OVER (PARTITION BY trace_id, service_name, span_id ORDER BY start_time ASC, end_time DESC, span_name ASC, duration_nano DESC) = 1`, followed by a transactional `DELETE` + `INSERT` scoped to the affected `DATE(start_time)` partitions and `trace_id` values).
 For the opt-in log rollup (disabled by default), running
 `dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true --full-refresh`
 likewise rebuilds the unprotected `stg_logs_run_window` with
@@ -957,7 +977,7 @@ partitioning):
 | `Not found: Dataset ... was not found in location ...` | `defaultLocation` differs from the location of the exporter dataset |
 | `Access Denied: ... bigquery.tables.getData` | The Dataform identity lacks `roles/bigquery.dataViewer` on the exporter dataset |
 | `Transaction is aborted due to concurrent update` | Two runs overlapped. One of them is rolled back; rerun it after the other finishes |
-| An assertion fails | Query the assertion view for the offending rows; a full refresh clears rows left behind by a completeness bound |
+| An assertion fails | Query the assertion view for the offending rows; a full refresh clears rows left behind by a completeness bound on unprotected tables, while expired multi-row duplicates in a `protected: true` `m_gen_ai_agent_trajectory` table require manual partition-scoped deduplication (see [Full refresh and retention](#full-refresh-and-retention)) |
 | A mart lags its view | The row is inside the ingestion delay, or its span arrived after its window left the lookback; see [Refresh model and freshness](#refresh-model-and-freshness) |
 
 ## Dataform core versions

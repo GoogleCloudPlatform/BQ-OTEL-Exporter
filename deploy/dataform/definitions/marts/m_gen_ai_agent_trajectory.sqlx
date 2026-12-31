@@ -39,11 +39,12 @@
  * full refresh. Incremental runs perform one bounded 7-day lookback read of
  * stg_spans_dedup ([context_start - 7 days, context_start)) into the temporary
  * table prior_dominated_spans solely to suppress cross-window duplicate
- * redeliveries, touch and self-heal any already-emitted prior-dominated mart
- * rows in touched_traces during DELETE + INSERT (including on backdated
- * vars.run_timestamp backfills), and detect any remaining duplicate mart rows
- * in post_operations. Full-refresh runs emit an empty typed
- * prior_dominated_spans table without scanning stg_spans_dedup. Spans that
+ * redeliveries, touch and self-heal any already-emitted prior-dominated or
+ * in-context duplicate mart rows in touched_traces during DELETE + INSERT
+ * (including on backdated vars.run_timestamp backfills), and detect any
+ * remaining duplicate mart rows in post_operations. Full-refresh runs emit an
+ * empty typed prior_dominated_spans table (LIMIT 0) without scanning
+ * stg_spans_dedup. Spans that
  * arrive after a trace has left the window are not picked up until a full
  * refresh. Spans in a parent cycle, or deeper than 16 levels, are not emitted
  * by the view and are not emitted here; assert_no_unhandled_cycles reports
@@ -93,7 +94,7 @@ pre_operations {
     CAST(NULL AS STRING) AS trace_id,
     CAST(NULL AS STRING) AS service_name,
     CAST(NULL AS STRING) AS span_id
-  WHERE FALSE`)}
+  LIMIT 0`)}
   ---
   CREATE TEMP TABLE touched_traces AS
   SELECT DISTINCT
@@ -125,13 +126,40 @@ pre_operations {
     m.service_name
   FROM ${self()} AS m
   WHERE m.start_time >= context_start
+    AND (
+      EXISTS (
+        SELECT 1
+        FROM prior_dominated_spans AS prior
+        WHERE prior.trace_id = m.trace_id
+          AND prior.service_name IS NOT DISTINCT FROM m.service_name
+          AND prior.span_id = m.span_id
+      )
+      OR EXISTS (
+        SELECT 1
+        FROM ${ref("stg_spans_dedup")} AS s
+        WHERE s.start_time >= context_start
+          AND s.start_time < m.start_time
+          AND s.trace_id = m.trace_id
+          AND s.service_name IS NOT DISTINCT FROM m.service_name
+          AND s.span_id = m.span_id
+      )
+    )
+  UNION DISTINCT
+  SELECT DISTINCT
+    m.trace_id,
+    m.service_name
+  FROM ${self()} AS m
+  WHERE m.start_time >= context_start
     AND EXISTS (
       SELECT 1
-      FROM prior_dominated_spans AS prior
-      WHERE prior.trace_id = m.trace_id
-        AND prior.service_name IS NOT DISTINCT FROM m.service_name
-        AND prior.span_id = m.span_id
-    )`)}
+      FROM ${ref("stg_spans_dedup")} AS s
+      WHERE s.start_time >= context_start
+        AND s.trace_id = m.trace_id
+        AND s.service_name IS NOT DISTINCT FROM m.service_name
+        AND s.span_id = m.span_id
+    )
+  GROUP BY m.trace_id, m.service_name, m.span_id
+  HAVING COUNT(*) > 1`)}
   ---
   CREATE TEMP TABLE trajectory_rows AS
   WITH

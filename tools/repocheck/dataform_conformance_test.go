@@ -156,9 +156,18 @@ const (
 	// dfxTouchedSelfHealWhere is the WHERE clause of branch 2 of touched_traces
 	// in an incremental run of m_gen_ai_agent_trajectory, without the m. alias:
 	// traces with an already-emitted >= context_start mart row that is now
-	// dominated by an earlier staged span in prior_dominated_spans so DELETE +
-	// INSERT self-heals them on incremental runs and backdated backfills.
-	dfxTouchedSelfHealWhere = "START_TIME >= CONTEXT_START AND EXISTS ( SELECT 1 FROM PRIOR_DOMINATED_SPANS AS PRIOR WHERE PRIOR . TRACE_ID = TRACE_ID AND PRIOR . SERVICE_NAME IS NOT DISTINCT FROM SERVICE_NAME AND PRIOR . SPAN_ID = SPAN_ID )"
+	// dominated by an earlier staged span either in prior_dominated_spans or
+	// earlier inside [context_start, m.start_time) so DELETE + INSERT self-heals
+	// them on incremental runs and backdated backfills.
+	dfxTouchedSelfHealWhere = "START_TIME >= CONTEXT_START AND ( EXISTS ( SELECT 1 FROM PRIOR_DOMINATED_SPANS AS PRIOR WHERE PRIOR . TRACE_ID = TRACE_ID AND PRIOR . SERVICE_NAME IS NOT DISTINCT FROM SERVICE_NAME AND PRIOR . SPAN_ID = SPAN_ID ) OR EXISTS ( SELECT 1 FROM ref." + dfxStaging + " AS S WHERE S . START_TIME >= CONTEXT_START AND S . START_TIME < START_TIME AND S . TRACE_ID = TRACE_ID AND S . SERVICE_NAME IS NOT DISTINCT FROM SERVICE_NAME AND S . SPAN_ID = SPAN_ID ) )"
+
+	// dfxTouchedDuplicateSelfHealWhere is the WHERE clause of branch 3 of
+	// touched_traces in an incremental run of m_gen_ai_agent_trajectory, without
+	// the m. alias: paired with GROUP BY trace_id, service_name, span_id HAVING
+	// COUNT(*) > 1 so traces with a staged span in >= context_start and multiple
+	// matching mart rows (including same-timestamp duplicates) self-heal cleanly
+	// without touching healthy quiescent or expired protected traces.
+	dfxTouchedDuplicateSelfHealWhere = "START_TIME >= CONTEXT_START AND EXISTS ( SELECT 1 FROM ref." + dfxStaging + " AS S WHERE S . START_TIME >= CONTEXT_START AND S . TRACE_ID = TRACE_ID AND S . SERVICE_NAME IS NOT DISTINCT FROM SERVICE_NAME AND S . SPAN_ID = SPAN_ID )"
 
 	// dfxCyclesBranch2Where is the WHERE clause of branch 2 of
 	// assert_no_unhandled_cycles (and the matching post_operations gate): flags
@@ -1455,10 +1464,14 @@ func dfxBranchSig(b *dashBranch) []string {
 	return sig
 }
 
-// dfxQuerySig describes the SELECT branches of a query expression.
+// dfxQuerySig describes the SELECT branches and separating set operators of a
+// query expression.
 func dfxQuerySig(q *dashQuery) []string {
 	var sig []string
 	for i, b := range q.branches {
+		if i > 0 && i-1 < len(q.setOps) {
+			sig = append(sig, q.setOps[i-1])
+		}
 		sig = append(sig, fmt.Sprintf("branch %d", i+1))
 		sig = append(sig, dfxBranchSig(b)...)
 	}
@@ -3156,8 +3169,11 @@ func dfxCheckPriorDominated(a *dfxAction, q *dashQuery, stagingCols []string, in
 		if gotFrom := dashJoin(b.clauses["FROM"]); gotFrom != "" {
 			p.addf("%s: full refresh prior_dominated_spans must not scan any table, got FROM %q", a.name, gotFrom)
 		}
-		if gotWhere := dashJoin(b.clauses["WHERE"]); gotWhere != "FALSE" {
-			p.addf("%s: full refresh prior_dominated_spans WHERE is %q, want %q", a.name, gotWhere, "FALSE")
+		if _, hasWhere := b.clauses["WHERE"]; hasWhere {
+			p.addf("%s: full refresh prior_dominated_spans must not have a WHERE clause without FROM", a.name)
+		}
+		if gotLimit := dashJoin(b.clauses["LIMIT"]); gotLimit != "0" {
+			p.addf("%s: full refresh prior_dominated_spans LIMIT is %q, want %q", a.name, gotLimit, "0")
 		}
 		for _, msg := range dfxResolve(q, tables, "window_start", "context_start") {
 			p.addf("%s: full refresh prior_dominated_spans: %s", a.name, msg)
@@ -3172,6 +3188,9 @@ func dfxCheckPriorDominated(a *dfxAction, q *dashQuery, stagingCols []string, in
 		if len(cand.branches) != len(wantFroms) {
 			p.addf("%s: prior_dominated_spans prior_candidates has %d branch(es), want %d", a.name, len(cand.branches), len(wantFroms))
 		} else {
+			if !slices.Equal(cand.setOps, []string{"UNION DISTINCT"}) {
+				p.addf("%s: prior_dominated_spans prior_candidates set operators are %v, want [UNION DISTINCT]", a.name, cand.setOps)
+			}
 			for i, wantFrom := range wantFroms {
 				cb := cand.branches[i]
 				if cols, err := cb.columns(0); err != nil {
@@ -3255,8 +3274,8 @@ func dfxCheckTouched(a *dfxAction, st *dfxStmt, q *dashQuery, stagingCols []stri
 		}
 		return p
 	}
-	if len(q.branches) != 2 {
-		return []string{fmt.Sprintf("%s has %d branch(es), want 2", prefix, len(q.branches))}
+	if len(q.branches) != 3 {
+		return []string{fmt.Sprintf("%s has %d branch(es), want 3", prefix, len(q.branches))}
 	}
 	if st != nil && len(st.toks) > 5 {
 		bodyToks := st.toks[5:]
@@ -3293,17 +3312,20 @@ func dfxCheckTouched(a *dfxAction, st *dfxStmt, q *dashQuery, stagingCols []stri
 				}
 			}
 		}
-		if unionDistinctCount != 1 {
-			p.addf("%s expected 1 UNION DISTINCT separator, got %d", prefix, unionDistinctCount)
+		if unionDistinctCount != 2 {
+			p.addf("%s expected 2 UNION DISTINCT separators, got %d", prefix, unionDistinctCount)
 		}
 	}
 	specs := []struct {
-		wantFrom  string
-		alias     string
-		wantWhere string
+		wantFrom    string
+		alias       string
+		wantWhere   string
+		wantGroupBy string
+		wantHaving  string
 	}{
 		{wantFrom: "ref." + dfxStaging + " AS S", alias: "s", wantWhere: dfxTouchedWhere},
 		{wantFrom: "SELF AS M", alias: "m", wantWhere: dfxTouchedSelfHealWhere},
+		{wantFrom: "SELF AS M", alias: "m", wantWhere: dfxTouchedDuplicateSelfHealWhere, wantGroupBy: "TRACE_ID , SERVICE_NAME , SPAN_ID", wantHaving: "COUNT ( * ) > 1"},
 	}
 	for i, sp := range specs {
 		b := q.branches[i]
@@ -3320,6 +3342,12 @@ func dfxCheckTouched(a *dfxAction, st *dfxStmt, q *dashQuery, stagingCols []stri
 		}
 		if got := dfxJoinWithout(b.clauses["WHERE"], sp.alias); got != sp.wantWhere {
 			p.addf("%s branch %d: the WHERE of touched_traces is %q, want %q", prefix, i+1, got, sp.wantWhere)
+		}
+		if got := dfxJoinWithout(b.clauses["GROUP BY"], sp.alias); got != sp.wantGroupBy {
+			p.addf("%s branch %d: the GROUP BY of touched_traces is %q, want %q", prefix, i+1, got, sp.wantGroupBy)
+		}
+		if got := dashJoin(b.clauses["HAVING"]); got != sp.wantHaving {
+			p.addf("%s branch %d: the HAVING of touched_traces is %q, want %q", prefix, i+1, got, sp.wantHaving)
 		}
 	}
 	for _, msg := range dfxResolve(q, tables, "window_start", "context_start") {
@@ -4102,9 +4130,11 @@ func dfxCheckAssertion(a *dfxAction, rule dfxAssertionRule, run *dfxRun, tables 
 			"item TRACE_ID", "item SERVICE_NAME", "item SPAN_ID", "item VIOLATION",
 			"FROM ROW_VIOLATIONS",
 			"WHERE VIOLATION IS NOT NULL",
+			"UNION ALL",
 			"branch 2",
 			"item TRACE_ID", "item SERVICE_NAME", "item SPAN_ID", "item VIOLATION",
 			"FROM DOUBLE_COUNTED",
+			"UNION ALL",
 			"branch 3",
 			"item TRACE_ID", "item SERVICE_NAME", "item SPAN_ID", "item VIOLATION",
 			"FROM MISSING",
@@ -4135,9 +4165,21 @@ func dfxCheckAssertion(a *dfxAction, rule dfxAssertionRule, run *dfxRun, tables 
 			if len(pc.branches) != 2 {
 				p.addf("%s: prior_candidates has %d branch(es), want 2", a.name, len(pc.branches))
 			} else {
+				if !slices.Equal(pc.setOps, []string{"UNION DISTINCT"}) {
+					p.addf("%s: prior_candidates set operators are %v, want [UNION DISTINCT]", a.name, pc.setOps)
+				}
 				for i, wantFrom := range []string{"STAGED_RAW", "EMITTED"} {
-					if gotFrom := dashJoin(pc.branches[i].clauses["FROM"]); gotFrom != wantFrom {
+					cb := pc.branches[i]
+					if cols, err := cb.columns(0); err != nil {
+						p.addf("%s: prior_candidates branch %d: %v", a.name, i+1, err)
+					} else if d := dfxDiffColumns(cols, []string{"trace_id", "service_name", "span_id"}); d != "" {
+						p.addf("%s: prior_candidates branch %d outputs %v: %s", a.name, i+1, cols, d)
+					}
+					if gotFrom := dashJoin(cb.clauses["FROM"]); gotFrom != wantFrom {
 						p.addf("%s: prior_candidates branch %d FROM is %q, want %q", a.name, i+1, gotFrom, wantFrom)
+					}
+					if gotWhere := dashJoin(cb.clauses["WHERE"]); gotWhere != "" {
+						p.addf("%s: prior_candidates branch %d WHERE is %q, want empty", a.name, i+1, gotWhere)
 					}
 				}
 			}
@@ -4195,6 +4237,9 @@ func dfxCheckAssertion(a *dfxAction, rule dfxAssertionRule, run *dfxRun, tables 
 		if len(q.branches) != 2 {
 			p.addf("%s: final SELECT has %d branch(es), want 2 (staged LEFT JOIN emitted UNION ALL prior-dominated emitted rows)", a.name, len(q.branches))
 		} else {
+			if !slices.Equal(q.setOps, []string{"UNION ALL"}) {
+				p.addf("%s: final SELECT set operators are %v, want [UNION ALL]", a.name, q.setOps)
+			}
 			fb := q.branches[0]
 			wantFinalItems := []string{
 				"STAGED . TRACE_ID",
@@ -4661,6 +4706,10 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"self-heal prior-dominated duplicate mart rows on incremental runs and `--vars=run_timestamp` backfills",
 		"`--full-refresh` skips the lookback scan with an empty typed `prior_dominated_spans` table",
 		"older hours counted before the `gen_ai.evaluation.name` exclusion can recompute those hours",
+		"`dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true,run_timestamp=<ISO-8601 UTC>`",
+		"To clear those expired duplicates manually before retrying `dataform run --tags otel_marts`",
+		"expired multi-row duplicates in a `protected: true` `m_gen_ai_agent_trajectory` table require manual partition-scoped deduplication",
+		"`m_gen_ai_agent_trajectory` uses script variables (`DECLARE window_start`, `DECLARE context_start`) for static partition pruning, whereas Dataform compiles standalone `type: \"assertion\"` actions to BigQuery views/queries (which cannot declare script variables with `DECLARE`), so both standalone assertions derive their bounds from a scalar subquery over `stg_run_window` (evaluated dynamically rather than statically pruned at plan time).",
 		"never stages or materializes `status_message`", "leaves out `span_status_message`", "`otel_logs.severity_text`", "a conformance test fails when they differ",
 		"`ANY_VALUE`", "`protected: true`",
 	}
@@ -5390,8 +5439,14 @@ var dfxMutations = []dfxMutation{
 		edit: dashReplaceFirst("WHERE s.start_time >= context_start\n        AND EXISTS", "WHERE s.start_time >= window_start\n        AND EXISTS"), want: "the WHERE of the spans WITH table is"},
 	{area: "marts", name: "trajectory_prior_dominated_drops_lower_bound", file: dfxFTraj,
 		edit: dashReplaceFirst("    WHERE prior.start_time >= TIMESTAMP_SUB(context_start, INTERVAL 7 DAY)\n      AND prior.start_time < context_start", "    WHERE prior.start_time < context_start"), want: "the WHERE of prior_dominated_spans is"},
-	{area: "marts", name: "trajectory_prior_dominated_full_refresh_where_true", file: dfxFTraj,
-		edit: dashReplaceFirst("    CAST(NULL AS STRING) AS span_id\n  WHERE FALSE`)}", "    CAST(NULL AS STRING) AS span_id\n  WHERE TRUE`)}"), want: "full refresh prior_dominated_spans WHERE is"},
+	{area: "marts", name: "trajectory_prior_dominated_candidates_intersect_distinct", file: dfxFTraj,
+		edit: dashReplaceFirst("      WHERE start_time >= context_start\n      UNION DISTINCT\n      SELECT trace_id, service_name, span_id\n      FROM ${self()}", "      WHERE start_time >= context_start\n      INTERSECT DISTINCT\n      SELECT trace_id, service_name, span_id\n      FROM ${self()}"), want: "prior_dominated_spans prior_candidates set operators are [INTERSECT DISTINCT], want [UNION DISTINCT]"},
+	{area: "marts", name: "trajectory_post_assert_cycles_final_intersect_distinct", file: dfxFTraj,
+		edit: dashReplaceFirst("    WHERE emitted.emitted_rows IS NULL\n      OR emitted.emitted_rows != 1\n    UNION ALL\n    SELECT\n      emitted.trace_id,", "    WHERE emitted.emitted_rows IS NULL\n      OR emitted.emitted_rows != 1\n    INTERSECT DISTINCT\n    SELECT\n      emitted.trace_id,"), want: "m_gen_ai_agent_trajectory: assert no_unhandled_cycles final SELECT differs from assert_no_unhandled_cycles"},
+	{area: "marts", name: "trajectory_prior_dominated_full_refresh_where_without_from", file: dfxFTraj,
+		edit: dashReplaceFirst("    CAST(NULL AS STRING) AS span_id\n  LIMIT 0`)}", "    CAST(NULL AS STRING) AS span_id\n  WHERE FALSE`)}"), want: "Query without FROM clause cannot have a WHERE clause"},
+	{area: "marts", name: "trajectory_prior_dominated_full_refresh_limit_1", file: dfxFTraj,
+		edit: dashReplaceFirst("    CAST(NULL AS STRING) AS span_id\n  LIMIT 0`)}", "    CAST(NULL AS STRING) AS span_id\n  LIMIT 1`)}"), want: "full refresh prior_dominated_spans LIMIT is"},
 	{area: "marts", name: "trajectory_spans_drops_prior_context_guard", file: dfxFTraj,
 		edit: dashReplaceFirst("        ${when(incremental(), `AND NOT EXISTS (\n          SELECT 1\n          FROM prior_dominated_spans AS prior\n          WHERE prior.trace_id = s.trace_id\n            AND prior.service_name IS NOT DISTINCT FROM s.service_name\n            AND prior.span_id = s.span_id\n        )`)}\n", ""), want: "the WHERE of the spans WITH table is"},
 	{area: "marts", name: "touched_traces_not_distinct", file: dfxFTraj,
@@ -5401,7 +5456,13 @@ var dfxMutations = []dfxMutation{
 	{area: "marts", name: "touched_traces_drops_prior_context_guard", file: dfxFTraj,
 		edit: dashReplaceFirst("    AND NOT EXISTS (\n      SELECT 1\n      FROM prior_dominated_spans AS prior\n      WHERE prior.trace_id = s.trace_id\n        AND prior.service_name IS NOT DISTINCT FROM s.service_name\n        AND prior.span_id = s.span_id\n    )\n  UNION DISTINCT", "\n  UNION DISTINCT"), want: "the WHERE of touched_traces is"},
 	{area: "marts", name: "touched_traces_drops_self_heal_branch", file: dfxFTraj,
-		edit: dashReplaceFirst("\n  UNION DISTINCT\n  SELECT DISTINCT\n    m.trace_id,\n    m.service_name\n  FROM ${self()} AS m\n  WHERE m.start_time >= context_start\n    AND EXISTS (\n      SELECT 1\n      FROM prior_dominated_spans AS prior\n      WHERE prior.trace_id = m.trace_id\n        AND prior.service_name IS NOT DISTINCT FROM m.service_name\n        AND prior.span_id = m.span_id\n    )`)}", "`)}"), want: "touched_traces has 1 branch(es), want 2"},
+		edit: dashReplaceFirst("\n  UNION DISTINCT\n  SELECT DISTINCT\n    m.trace_id,\n    m.service_name\n  FROM ${self()} AS m\n  WHERE m.start_time >= context_start\n    AND (\n      EXISTS (\n        SELECT 1\n        FROM prior_dominated_spans AS prior\n        WHERE prior.trace_id = m.trace_id\n          AND prior.service_name IS NOT DISTINCT FROM m.service_name\n          AND prior.span_id = m.span_id\n      )\n      OR EXISTS (\n        SELECT 1\n        FROM ${ref(\"stg_spans_dedup\")} AS s\n        WHERE s.start_time >= context_start\n          AND s.start_time < m.start_time\n          AND s.trace_id = m.trace_id\n          AND s.service_name IS NOT DISTINCT FROM m.service_name\n          AND s.span_id = m.span_id\n      )\n    )\n  UNION DISTINCT\n  SELECT DISTINCT\n    m.trace_id,\n    m.service_name\n  FROM ${self()} AS m\n  WHERE m.start_time >= context_start\n    AND EXISTS (\n      SELECT 1\n      FROM ${ref(\"stg_spans_dedup\")} AS s\n      WHERE s.start_time >= context_start\n        AND s.trace_id = m.trace_id\n        AND s.service_name IS NOT DISTINCT FROM m.service_name\n        AND s.span_id = m.span_id\n    )\n  GROUP BY m.trace_id, m.service_name, m.span_id\n  HAVING COUNT(*) > 1`)}", "`)}"), want: "touched_traces has 1 branch(es), want 3"},
+	{area: "marts", name: "touched_traces_drops_in_context_earlier_staged_clause", file: dfxFTraj,
+		edit: dashReplaceFirst("\n      OR EXISTS (\n        SELECT 1\n        FROM ${ref(\"stg_spans_dedup\")} AS s\n        WHERE s.start_time >= context_start\n          AND s.start_time < m.start_time\n          AND s.trace_id = m.trace_id\n          AND s.service_name IS NOT DISTINCT FROM m.service_name\n          AND s.span_id = m.span_id\n      )", ""), want: "touched_traces branch 2: the WHERE of touched_traces is"},
+	{area: "marts", name: "touched_traces_drops_duplicate_count_branch", file: dfxFTraj,
+		edit: dashReplaceFirst("\n  UNION DISTINCT\n  SELECT DISTINCT\n    m.trace_id,\n    m.service_name\n  FROM ${self()} AS m\n  WHERE m.start_time >= context_start\n    AND EXISTS (\n      SELECT 1\n      FROM ${ref(\"stg_spans_dedup\")} AS s\n      WHERE s.start_time >= context_start\n        AND s.trace_id = m.trace_id\n        AND s.service_name IS NOT DISTINCT FROM m.service_name\n        AND s.span_id = m.span_id\n    )\n  GROUP BY m.trace_id, m.service_name, m.span_id\n  HAVING COUNT(*) > 1`)}", "`)}"), want: "touched_traces has 2 branch(es), want 3"},
+	{area: "marts", name: "touched_traces_duplicate_branch_having_gt_2", file: dfxFTraj,
+		edit: dashReplaceFirst("HAVING COUNT(*) > 1", "HAVING COUNT(*) > 2"), want: "touched_traces branch 3: the HAVING of touched_traces is"},
 	{area: "marts", name: "touched_traces_uses_union_all", file: dfxFTraj,
 		edit: dashReplaceFirst("\n  UNION DISTINCT\n  SELECT DISTINCT\n    m.trace_id,\n    m.service_name", "\n  UNION ALL\n  SELECT DISTINCT\n    m.trace_id,\n    m.service_name"), want: "touched_traces must join branches with UNION DISTINCT"},
 	{area: "marts", name: "touched_traces_full_refresh_window_changed", file: dfxFTraj,
@@ -5549,6 +5610,16 @@ var dfxMutations = []dfxMutation{
 			dfxFTraj: dashReplaceFirst("    WITH staged AS (\n      SELECT DISTINCT\n        s.trace_id,\n        s.service_name,\n        s.span_id\n      FROM ${ref(\"stg_spans_dedup\")} AS s\n      WHERE s.start_time >= context_start\n        AND NOT EXISTS (\n          SELECT 1\n          FROM prior_dominated_spans AS prior\n          WHERE prior.trace_id = s.trace_id\n            AND prior.service_name IS NOT DISTINCT FROM s.service_name\n            AND prior.span_id = s.span_id\n        )\n    ),", "    WITH staged AS (\n      SELECT DISTINCT\n        s.trace_id,\n        s.service_name,\n        s.span_id\n      FROM ${ref(\"stg_spans_dedup\")} AS s\n      WHERE s.start_time >= context_start\n    ),"),
 		},
 		want: "assert_no_unhandled_cycles: the WHERE of the WITH table staged is"},
+	{area: "assertions", name: "cycles_prior_candidates_except_distinct", file: dfxFCycles,
+		edit: dashReplaceFirst("    SELECT trace_id, service_name, span_id FROM staged_raw\n    UNION DISTINCT\n    SELECT trace_id, service_name, span_id FROM emitted", "    SELECT trace_id, service_name, span_id FROM staged_raw\n    EXCEPT DISTINCT\n    SELECT trace_id, service_name, span_id FROM emitted"), want: "assert_no_unhandled_cycles: prior_candidates set operators are [EXCEPT DISTINCT], want [UNION DISTINCT]"},
+	{area: "assertions", name: "cycles_prior_candidates_extra_where", file: dfxFCycles,
+		edit: dashReplaceFirst("    SELECT trace_id, service_name, span_id FROM emitted\n  ),", "    SELECT trace_id, service_name, span_id FROM emitted\n    WHERE FALSE\n  ),"), want: "assert_no_unhandled_cycles: prior_candidates branch 2 WHERE is"},
+	{area: "assertions", name: "cycles_final_intersect_distinct_paired", file: dfxFCycles,
+		edit: dashReplaceFirst("WHERE emitted.emitted_rows IS NULL\n  OR emitted.emitted_rows != 1\nUNION ALL\nSELECT\n  emitted.trace_id,", "WHERE emitted.emitted_rows IS NULL\n  OR emitted.emitted_rows != 1\nINTERSECT DISTINCT\nSELECT\n  emitted.trace_id,"),
+		also: map[string]func(string) (string, error){
+			dfxFTraj: dashReplaceFirst("    WHERE emitted.emitted_rows IS NULL\n      OR emitted.emitted_rows != 1\n    UNION ALL\n    SELECT\n      emitted.trace_id,", "    WHERE emitted.emitted_rows IS NULL\n      OR emitted.emitted_rows != 1\n    INTERSECT DISTINCT\n    SELECT\n      emitted.trace_id,"),
+		},
+		want: "assert_no_unhandled_cycles: final SELECT set operators are [INTERSECT DISTINCT], want [UNION ALL]"},
 	{area: "assertions", name: "cycles_drops_prior_emitted_branch_paired", file: dfxFCycles,
 		edit: dashReplaceFirst("UNION ALL\nSELECT\n  emitted.trace_id,\n  emitted.service_name,\n  emitted.span_id,\n  emitted.emitted_rows,\n  'span_in_trajectory_more_than_once' AS violation\nFROM emitted\nWHERE EXISTS (\n  SELECT 1\n  FROM prior_dominated_spans AS prior\n  WHERE prior.trace_id = emitted.trace_id\n    AND prior.service_name IS NOT DISTINCT FROM emitted.service_name\n    AND prior.span_id = emitted.span_id\n)\n  OR (\n    emitted.emitted_rows > 1\n    AND NOT EXISTS (\n      SELECT 1\n      FROM staged AS s\n      WHERE s.trace_id = emitted.trace_id\n        AND s.service_name IS NOT DISTINCT FROM emitted.service_name\n        AND s.span_id = emitted.span_id\n    )\n  )", ""),
 		also: map[string]func(string) (string, error){
@@ -5768,6 +5839,14 @@ var dfxMutations = []dfxMutation{
 		edit: dfxReplaceProse("`--full-refresh` skips the lookback scan with an empty typed `prior_dominated_spans` table", "`--full-refresh` scans the 7-day lookback before 1970"), want: "lacks \"`--full-refresh` skips the lookback scan with an empty typed `prior_dominated_spans` table\""},
 	{area: "docs", name: "readme_log_rollup_eval_backfill_note_removed", file: dfxDoc,
 		edit: dfxReplaceProse("older hours counted before the `gen_ai.evaluation.name` exclusion can recompute those hours", "older hours are rewritten automatically on the next incremental run"), want: "lacks \"older hours counted before the `gen_ai.evaluation.name` exclusion can recompute those hours\""},
+	{area: "docs", name: "readme_log_rollup_eval_backfill_cmd_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("`dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true,run_timestamp=<ISO-8601 UTC>`", "`dataform run --tags otel_log_marts --vars=run_timestamp=<ISO-8601 UTC>`"), want: "lacks \"`dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true,run_timestamp=<ISO-8601 UTC>`\""},
+	{area: "docs", name: "readme_expired_protected_dup_recovery_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("To clear those expired duplicates manually before retrying `dataform run --tags otel_marts`", "Re-run `dataform run --tags otel_marts --full-refresh` to clear expired duplicates automatically"), want: "lacks \"To clear those expired duplicates manually before retrying `dataform run --tags otel_marts`\""},
+	{area: "docs", name: "readme_troubleshooting_expired_dup_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("expired multi-row duplicates in a `protected: true` `m_gen_ai_agent_trajectory` table require manual partition-scoped deduplication", "a full refresh clears all assertion failures"), want: "lacks \"expired multi-row duplicates in a `protected: true` `m_gen_ai_agent_trajectory` table require manual partition-scoped deduplication\""},
+	{area: "docs", name: "readme_assertion_scalar_subquery_note_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("`m_gen_ai_agent_trajectory` uses script variables (`DECLARE window_start`, `DECLARE context_start`) for static partition pruning, whereas Dataform compiles standalone `type: \"assertion\"` actions to BigQuery views/queries (which cannot declare script variables with `DECLARE`), so both standalone assertions derive their bounds from a scalar subquery over `stg_run_window` (evaluated dynamically rather than statically pruned at plan time).", "Both standalone assertions declare script variables."), want: "lacks \"`m_gen_ai_agent_trajectory` uses script variables (`DECLARE window_start`, `DECLARE context_start`) for static partition pruning"},
 	{area: "docs", name: "costs_mart_off_by_one_retention_bound_reintroduced", file: dfxFCosts,
 		edit: dfxReplaceProse("more than 26h; leave the default spans_partition_expiration_days = 0 for no expiration, or set spans_partition_expiration_days >= 2 if expiration is enabled, so a 02:05 UTC run during 00:00..02:59 UTC", "at least 28h / spans_partition_expiration_days >= 2 so a 02:05 UTC run during 00:00..03:59 UTC"), want: "still contains off-by-one UTC retention bound"},
 }
@@ -6444,5 +6523,173 @@ func TestDfxFindTopLevelAndGroupIgnoresNestedAnd(t *testing.T) {
 	}
 	if _, _, err := dfxFindTopLevelAndGroup(ambigToks); err == nil || !strings.Contains(err.Error(), "ambiguous multiple top-level") {
 		t.Fatalf("ambiguous top-level AND (...) gave err = %v, want ambiguous error", err)
+	}
+}
+
+func TestDashParseSQLRejectsTablelessWhereAndRecordsSetOps(t *testing.T) {
+	badQueries := []struct {
+		name string
+		sql  string
+		want string
+	}{
+		{
+			name: "where_without_from",
+			sql:  "SELECT CAST(NULL AS STRING) AS trace_id, CAST(NULL AS STRING) AS service_name, CAST(NULL AS STRING) AS span_id WHERE FALSE",
+			want: "Query without FROM clause cannot have a WHERE clause",
+		},
+		{
+			name: "group_by_without_from",
+			sql:  "SELECT 1 AS x GROUP BY x",
+			want: "Query without FROM clause cannot have a GROUP BY clause",
+		},
+		{
+			name: "having_without_from",
+			sql:  "SELECT 1 AS x HAVING COUNT(*) > 0",
+			want: "Query without FROM clause cannot have a HAVING clause",
+		},
+		{
+			name: "qualify_without_from",
+			sql:  "SELECT 1 AS x QUALIFY ROW_NUMBER() OVER () = 1",
+			want: "Query without FROM clause cannot have a QUALIFY clause",
+		},
+		{
+			name: "window_without_from",
+			sql:  "SELECT 1 AS x WINDOW w AS (ORDER BY 1)",
+			want: "Query without FROM clause cannot have a WINDOW clause",
+		},
+		{
+			name: "where_exists_subquery_where_without_from",
+			sql:  "SELECT x FROM a WHERE EXISTS (SELECT 1 WHERE FALSE)",
+			want: "Query without FROM clause cannot have a WHERE clause",
+		},
+		{
+			name: "from_derived_table_where_without_from",
+			sql:  "SELECT x FROM (SELECT 1 AS x WHERE FALSE) AS sub",
+			want: "Query without FROM clause cannot have a WHERE clause",
+		},
+		{
+			name: "where_exists_cte_subquery_where_without_from",
+			sql:  "SELECT x FROM a WHERE EXISTS (WITH c AS (SELECT 1 AS y WHERE FALSE) SELECT y FROM c)",
+			want: "Query without FROM clause cannot have a WHERE clause",
+		},
+		{
+			name: "where_exists_subquery_having_without_from",
+			sql:  "SELECT x FROM a WHERE EXISTS (SELECT 1 HAVING COUNT(*) > 0)",
+			want: "Query without FROM clause cannot have a HAVING clause",
+		},
+		{
+			name: "where_exists_subquery_bare_union",
+			sql:  "SELECT x FROM a WHERE EXISTS (SELECT 1 UNION SELECT 2)",
+			want: "UNION needs ALL or DISTINCT",
+		},
+		{
+			name: "where_scalar_subquery_where_without_from",
+			sql:  "SELECT x FROM a WHERE x >= (SELECT 1 WHERE FALSE)",
+			want: "Query without FROM clause cannot have a WHERE clause",
+		},
+	}
+	for _, tc := range badQueries {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := dashParseSQL(tc.sql); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("dashParseSQL(%q) err = %v, want substring %q", tc.sql, err, tc.want)
+			}
+		})
+	}
+
+	t.Run("window_clause_identifier_resolution", func(t *testing.T) {
+		tables := map[string][]string{"a": {"x", "y"}}
+		validSQL := "SELECT x, ROW_NUMBER() OVER w AS rn, SUM(y) OVER (w ORDER BY y) AS running_y FROM a WINDOW w AS (PARTITION BY x ORDER BY x)"
+		validQ, err := dashParseSQL(validSQL)
+		if err != nil {
+			t.Fatalf("dashParseSQL(valid WINDOW) failed: %v", err)
+		}
+		if probs := dfxResolve(validQ, tables); len(probs) > 0 {
+			t.Fatalf("dfxResolve(valid WINDOW) = %v, want no problems", probs)
+		}
+
+		badWinColSQL := "SELECT x, ROW_NUMBER() OVER w AS rn FROM a WINDOW w AS (PARTITION BY nonexistent_col ORDER BY x)"
+		badWinColQ, err := dashParseSQL(badWinColSQL)
+		if err != nil {
+			t.Fatalf("dashParseSQL(bad WINDOW col) failed: %v", err)
+		}
+		if probs := dfxResolve(badWinColQ, tables); !slices.ContainsFunc(probs, func(s string) bool {
+			return strings.Contains(s, "WINDOW: unknown identifier nonexistent_col")
+		}) {
+			t.Fatalf("dfxResolve(bad WINDOW col) = %v, want WINDOW: unknown identifier nonexistent_col", probs)
+		}
+
+		badOverRefSQL := "SELECT x, ROW_NUMBER() OVER missing_w AS rn FROM a WINDOW w AS (PARTITION BY x)"
+		badOverRefQ, err := dashParseSQL(badOverRefSQL)
+		if err != nil {
+			t.Fatalf("dashParseSQL(bad OVER ref) failed: %v", err)
+		}
+		if probs := dfxResolve(badOverRefQ, tables); !slices.ContainsFunc(probs, func(s string) bool {
+			return strings.Contains(s, "unknown identifier missing_w")
+		}) {
+			t.Fatalf("dfxResolve(bad OVER ref) = %v, want unknown identifier missing_w", probs)
+		}
+
+		bareWinAsColSQL := "SELECT w, ROW_NUMBER() OVER w AS rn FROM a WINDOW w AS (PARTITION BY x)"
+		bareWinAsColQ, err := dashParseSQL(bareWinAsColSQL)
+		if err != nil {
+			t.Fatalf("dashParseSQL(bare window as col) failed: %v", err)
+		}
+		if probs := dfxResolve(bareWinAsColQ, tables); !slices.ContainsFunc(probs, func(s string) bool {
+			return strings.Contains(s, "select item w: unknown identifier w")
+		}) {
+			t.Fatalf("dfxResolve(bare window as col) = %v, want select item w: unknown identifier w", probs)
+		}
+
+		chainedWinSQL := "SELECT x, ROW_NUMBER() OVER w2 AS rn FROM a WINDOW w1 AS (PARTITION BY x), w2 AS (w1 ORDER BY y)"
+		chainedWinQ, err := dashParseSQL(chainedWinSQL)
+		if err != nil {
+			t.Fatalf("dashParseSQL(chained WINDOW) failed: %v", err)
+		}
+		if probs := dfxResolve(chainedWinQ, tables); len(probs) > 0 {
+			t.Fatalf("dfxResolve(chained WINDOW) = %v, want no problems", probs)
+		}
+
+		badBaseWinSQL := "SELECT x, ROW_NUMBER() OVER w2 AS rn FROM a WINDOW w1 AS (PARTITION BY x), w2 AS missing_base"
+		badBaseWinQ, err := dashParseSQL(badBaseWinSQL)
+		if err != nil {
+			t.Fatalf("dashParseSQL(bad base WINDOW) failed: %v", err)
+		}
+		if probs := dfxResolve(badBaseWinQ, tables); !slices.ContainsFunc(probs, func(s string) bool {
+			return strings.Contains(s, "WINDOW: unknown identifier missing_base")
+		}) {
+			t.Fatalf("dfxResolve(bad base WINDOW) = %v, want WINDOW: unknown identifier missing_base", probs)
+		}
+
+		subqueryWinSQL := "SELECT x FROM a WHERE EXISTS (SELECT ROW_NUMBER() OVER w FROM a WINDOW w AS (PARTITION BY x))"
+		subqueryWinQ, err := dashParseSQL(subqueryWinSQL)
+		if err != nil {
+			t.Fatalf("dashParseSQL(subquery WINDOW) failed: %v", err)
+		}
+		if probs := dfxResolve(subqueryWinQ, tables); len(probs) > 0 {
+			t.Fatalf("dfxResolve(subquery WINDOW) = %v, want no problems", probs)
+		}
+	})
+
+	limitZero, err := dashParseSQL("SELECT CAST(NULL AS STRING) AS trace_id, CAST(NULL AS STRING) AS service_name, CAST(NULL AS STRING) AS span_id LIMIT 0")
+	if err != nil {
+		t.Fatalf("tableless LIMIT 0 query failed: %v", err)
+	}
+	if got := dashJoin(limitZero.branches[0].clauses["LIMIT"]); got != "0" {
+		t.Fatalf("LIMIT clause = %q, want %q", got, "0")
+	}
+
+	setOpQ, err := dashParseSQL("SELECT 1 AS x FROM a UNION DISTINCT SELECT 2 AS x FROM b UNION ALL SELECT 3 AS x FROM c INTERSECT DISTINCT SELECT 4 AS x FROM d EXCEPT DISTINCT SELECT 5 AS x FROM e")
+	if err != nil {
+		t.Fatalf("set-operator query failed: %v", err)
+	}
+	wantOps := []string{"UNION DISTINCT", "UNION ALL", "INTERSECT DISTINCT", "EXCEPT DISTINCT"}
+	if !slices.Equal(setOpQ.setOps, wantOps) {
+		t.Fatalf("setOps = %v, want %v", setOpQ.setOps, wantOps)
+	}
+	sig := dfxQuerySig(setOpQ)
+	for _, op := range wantOps {
+		if !slices.Contains(sig, op) {
+			t.Fatalf("dfxQuerySig(%v) missing set operator %q", sig, op)
+		}
 	}
 }
