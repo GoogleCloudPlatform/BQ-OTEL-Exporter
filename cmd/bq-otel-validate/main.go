@@ -243,6 +243,7 @@ func serviceAuthOptions(
 func (d *exporterDefaults) optInDefaults(
 	signals []validate.Signal,
 	quarantine bool,
+	routed bool,
 	explicitChecks bool,
 	selected []validate.Category,
 ) (autoCreatePerms, signalKMSKeys, quarantineKMSKeys []string, err error) {
@@ -279,24 +280,34 @@ func (d *exporterDefaults) optInDefaults(
 	}
 
 	if wantCMEK && !d.explicit["kms-key"] {
-		sigKeys, qKeys, kErr := d.exporter.ScopedKMSKeys(signals, quarantine)
-		if kErr != nil {
-			return nil, nil, nil, d.fail(kErr, "-kms-key")
-		}
 		var keys []string
-		for _, k := range sigKeys {
-			if !slices.Contains(keys, k) {
-				keys = append(keys, k)
+		if routed {
+			sigKeys, qKeys, kErr := d.exporter.ScopedKMSKeys(signals, quarantine)
+			if kErr != nil {
+				return nil, nil, nil, d.fail(kErr, "-kms-key")
 			}
-		}
-		for _, k := range qKeys {
-			if !slices.Contains(keys, k) {
-				keys = append(keys, k)
+			for _, k := range sigKeys {
+				if !slices.Contains(keys, k) {
+					keys = append(keys, k)
+				}
+			}
+			for _, k := range qKeys {
+				if !slices.Contains(keys, k) {
+					keys = append(keys, k)
+				}
+			}
+			if len(keys) > 0 {
+				signalKMSKeys = sigKeys
+				quarantineKMSKeys = qKeys
+			}
+		} else {
+			var kErr error
+			keys, kErr = d.exporter.KMSKeys(signals, quarantine)
+			if kErr != nil {
+				return nil, nil, nil, d.fail(kErr, "-kms-key")
 			}
 		}
 		if len(keys) > 0 {
-			signalKMSKeys = sigKeys
-			quarantineKMSKeys = qKeys
 			joined := strings.Join(keys, ",")
 			if err := d.set("kms-key", func() (string, bool, error) { return joined, true, nil }); err != nil {
 				return nil, nil, nil, err
@@ -435,7 +446,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return usage("%v", err)
 		}
 		var err error
-		autoCreatePerms, signalKMSKeys, quarantineKMSKeys, err = defaults.optInDefaults(sigs, *quarantine, explicitChecks, cats)
+		autoCreatePerms, signalKMSKeys, quarantineKMSKeys, err = defaults.optInDefaults(sigs, *quarantine, len(routedDestinations) > 0, explicitChecks, cats)
 		if err != nil {
 			return usage("%v", err)
 		}

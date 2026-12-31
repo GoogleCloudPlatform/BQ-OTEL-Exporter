@@ -892,3 +892,210 @@ func TestOptInFlagsInHelp(t *testing.T) {
 		}
 	}
 }
+
+func TestOptInCMEKOnlyInheritedDefaultSkipsAutoCreateDataset(t *testing.T) {
+	t.Run("inherited_default_key_skips_unset_auto_create_dataset", func(t *testing.T) {
+		opt := startOptInFakes(t)
+		config := writeCollectorConfig(t, bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"kms_key_name: "+optInKMSKey1,
+			"auto_create:",
+			"  dataset: ${env:CREATE_DATASET_UNSET_ISSUE889}",
+		))
+
+		code, stdout, stderr := runCommand(t,
+			"-config="+config,
+			"-signals=logs",
+			"-quarantine=false",
+			"-checks=cmek",
+			"-auto-create=false",
+		)
+		if code != 0 || stderr != "" {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+		}
+		if opt.kmsCalls != 1 || opt.bqSACalls != 1 || opt.crmCalls != 0 {
+			t.Errorf("calls = kms:%d bqSA:%d crm:%d, want 1, 1, 0", opt.kmsCalls, opt.bqSACalls, opt.crmCalls)
+		}
+		if !strings.Contains(stdout, "PASS  cmek") || !strings.Contains(stdout, "CONFORMANT") {
+			t.Errorf("unexpected stdout:\n%s", stdout)
+		}
+	})
+
+	t.Run("overridden_signal_still_requires_auto_create_dataset_resolution", func(t *testing.T) {
+		startOptInFakes(t)
+		config := writeCollectorConfig(t, bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"kms_key_name: "+optInKMSKey1,
+			"logs:",
+			"  kms_key_name: "+optInKMSKey2,
+			"auto_create:",
+			"  dataset: ${env:CREATE_DATASET_UNSET_ISSUE889}",
+		))
+
+		code, stdout, stderr := runCommand(t,
+			"-config="+config,
+			"-signals=logs",
+			"-quarantine=false",
+			"-checks=cmek",
+			"-auto-create=false",
+		)
+		if code != 2 || stdout != "" || !strings.Contains(stderr, "CREATE_DATASET_UNSET_ISSUE889") {
+			t.Fatalf("exit %d, stdout %q, stderr %q; want exit 2 mentioning CREATE_DATASET_UNSET_ISSUE889", code, stdout, stderr)
+		}
+	})
+
+	t.Run("static_quarantine_inheriting_default_skips_auto_create_dataset_while_routed_reads_it", func(t *testing.T) {
+		opt := startOptInFakes(t)
+		staticCfg := writeCollectorConfig(t, bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"kms_key_name: "+optInKMSKey1,
+			"logs:",
+			"  kms_key_name: "+optInKMSKey2,
+			"quarantine:",
+			"  enabled: true",
+			"auto_create:",
+			"  dataset: ${env:CREATE_DATASET_UNSET_ISSUE889}",
+		))
+		code, stdout, stderr := runCommand(t,
+			"-config="+staticCfg,
+			"-signals=logs",
+			"-checks=cmek",
+			"-auto-create=false",
+		)
+		if code != 0 || stderr != "" {
+			t.Fatalf("static exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+		}
+		if opt.kmsCalls != 2 {
+			t.Errorf("static kmsCalls = %d, want 2", opt.kmsCalls)
+		}
+
+		routedCfg := writeCollectorConfig(t, bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"kms_key_name: "+optInKMSKey1,
+			"logs:",
+			"  kms_key_name: "+optInKMSKey2,
+			"quarantine:",
+			"  enabled: true",
+			"auto_create:",
+			"  dataset: ${env:CREATE_DATASET_UNSET_ISSUE889}",
+			"routing:",
+			"  from_resource_attribute: tenant.id",
+			"  allowed_destinations:",
+			"    - alias: a",
+			"      project: tenant-a",
+			"      dataset: ds_a",
+		))
+		code, stdout, stderr = runCommand(t,
+			"-config="+routedCfg,
+			"-signals=logs",
+			"-checks=cmek",
+			"-auto-create=false",
+		)
+		if code != 2 || stdout != "" || !strings.Contains(stderr, "CREATE_DATASET_UNSET_ISSUE889") {
+			t.Fatalf("routed exit %d, stdout %q, stderr %q; want exit 2 mentioning CREATE_DATASET_UNSET_ISSUE889", code, stdout, stderr)
+		}
+	})
+}
+
+func TestRoutedCLIInterruptedJSONMarksNotConformant(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/serviceAccount") {
+			parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/bigquery/v2/projects/"), "/")
+			proj := parts[0]
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"email": "bq-" + proj + "@bigquery-encryption.iam.gserviceaccount.com"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(bqSrv.Close)
+
+	kmsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"bindings": []map[string]any{{
+				"role":    "roles/cloudkms.cryptoKeyEncrypterDecrypter",
+				"members": []string{"serviceAccount:bq-tenant-a@bigquery-encryption.iam.gserviceaccount.com"},
+			}},
+		})
+	}))
+	t.Cleanup(kmsSrv.Close)
+
+	var closeOnce sync.Once
+	kmsClient := &http.Client{
+		Transport: cliRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			resp, err := kmsSrv.Client().Transport.RoundTrip(r)
+			if err != nil {
+				return nil, err
+			}
+			body, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil {
+				return nil, readErr
+			}
+			// Cancel after tenant A's response has been completely received so
+			// tenant A records PASS and the run stops before tenant B starts.
+			closeOnce.Do(cancel)
+			resp.Body = io.NopCloser(bytes.NewReader(body))
+			return resp, nil
+		}),
+	}
+
+	oldBQ, oldKMS := bigQueryClientOptions, kmsClientOptions
+	bigQueryClientOptions = func() []option.ClientOption {
+		return []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()}
+	}
+	kmsClientOptions = func() []option.ClientOption {
+		return []option.ClientOption{option.WithEndpoint(kmsSrv.URL), option.WithHTTPClient(kmsClient), option.WithoutAuthentication()}
+	}
+	t.Cleanup(func() {
+		bigQueryClientOptions, kmsClientOptions = oldBQ, oldKMS
+	})
+
+	config := writeCollectorConfig(t, bigqueryExporterConfig(
+		"project: host-proj",
+		"dataset: quarantine_ds",
+		"kms_key_name: "+optInKMSKey1,
+		"quarantine:",
+		"  enabled: false",
+		"routing:",
+		"  from_resource_attribute: tenant.id",
+		"  allowed_destinations:",
+		"    - alias: a",
+		"      project: tenant-a",
+		"      dataset: ds_a",
+		"    - alias: b",
+		"      project: tenant-b",
+		"      dataset: ds_b",
+	))
+
+	var out, errOut bytes.Buffer
+	code := run(ctx, []string{"-config=" + config, "-signals=logs", "-checks=cmek", "-format=json"}, &out, &errOut)
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1; stderr=%q stdout:\n%s", code, errOut.String(), out.String())
+	}
+	if !strings.Contains(errOut.String(), "the run did not finish") {
+		t.Errorf("stderr = %q, want 'the run did not finish'", errOut.String())
+	}
+	var wire struct {
+		Conforms   bool `json:"conforms"`
+		Incomplete bool `json:"incomplete"`
+		Summary    struct {
+			Pass int `json:"pass"`
+			Fail int `json:"fail"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &wire); err != nil {
+		t.Fatalf("json.Unmarshal: %v\n%s", err, out.String())
+	}
+	if wire.Conforms || !wire.Incomplete || wire.Summary.Pass != 1 || wire.Summary.Fail != 1 {
+		t.Fatalf("JSON = %+v, want conforms=false incomplete=true pass=1 fail=1\n%s", wire, out.String())
+	}
+}

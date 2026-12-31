@@ -2436,6 +2436,66 @@ func TestExporterSettingsScopedKMSKeys(t *testing.T) {
 		}
 	})
 
+	t.Run("inherited default kms_key_name skips reading auto_create.dataset", func(t *testing.T) {
+		s := exporterSettings(t, testEnv{}, exporterBlock(
+			"kms_key_name: "+keyDefault,
+			"auto_create::dataset: ${env:UNSET_AUTO_CREATE_DATASET}",
+		))
+		sigKeys, qKeys, err := s.ScopedKMSKeys([]Signal{SignalLogs}, false)
+		if err != nil {
+			t.Fatalf("ScopedKMSKeys([logs], false): %v", err)
+		}
+		if !slices.Equal(sigKeys, []string{keyDefault}) || len(qKeys) != 0 {
+			t.Errorf("ScopedKMSKeys([logs], false) = (%v, %v), want ([%s], nil)", sigKeys, qKeys, keyDefault)
+		}
+		sigWithQ, qWithQ, err := s.ScopedKMSKeys([]Signal{SignalLogs}, true)
+		if err != nil {
+			t.Fatalf("ScopedKMSKeys([logs], true): %v", err)
+		}
+		if !slices.Equal(sigWithQ, []string{keyDefault}) || !slices.Equal(qWithQ, []string{keyDefault}) {
+			t.Errorf("ScopedKMSKeys([logs], true) = (%v, %v), want ([%s], [%s])", sigWithQ, qWithQ, keyDefault, keyDefault)
+		}
+		flatKeys, err := s.KMSKeys([]Signal{SignalLogs}, false)
+		if err != nil {
+			t.Fatalf("KMSKeys([logs], false): %v", err)
+		}
+		if !slices.Equal(flatKeys, []string{keyDefault}) {
+			t.Errorf("KMSKeys([logs], false) = %v, want [%s]", flatKeys, keyDefault)
+		}
+	})
+
+	t.Run("static KMSKeys skips auto_create.dataset when quarantine inherits default key while ScopedKMSKeys still reads it", func(t *testing.T) {
+		s := exporterSettings(t, testEnv{}, exporterBlock(
+			"kms_key_name: "+keyDefault,
+			"logs::kms_key_name: "+keyTraces,
+			"auto_create::dataset: ${env:UNSET_AUTO_CREATE_DATASET}",
+		))
+		flatKeys, err := s.KMSKeys([]Signal{SignalLogs}, true)
+		if err != nil {
+			t.Fatalf("KMSKeys([logs], true) should skip auto_create.dataset when default key is already included via quarantine: %v", err)
+		}
+		if !slices.Equal(flatKeys, []string{keyTraces, keyDefault}) {
+			t.Errorf("KMSKeys([logs], true) = %v, want [%s %s]", flatKeys, keyTraces, keyDefault)
+		}
+		if _, _, err := s.ScopedKMSKeys([]Signal{SignalLogs}, true); err == nil || !strings.Contains(err.Error(), "UNSET_AUTO_CREATE_DATASET") {
+			t.Errorf("ScopedKMSKeys([logs], true) error = %v, want fail-closed UNSET_AUTO_CREATE_DATASET error", err)
+		}
+	})
+
+	t.Run("overridden signal and disabled quarantine still read auto_create.dataset fail-closed", func(t *testing.T) {
+		s := exporterSettings(t, testEnv{}, exporterBlock(
+			"kms_key_name: "+keyDefault,
+			"logs::kms_key_name: "+keyTraces,
+			"auto_create::dataset: ${env:UNSET_AUTO_CREATE_DATASET}",
+		))
+		if _, err := s.KMSKeys([]Signal{SignalLogs}, false); err == nil || !strings.Contains(err.Error(), "UNSET_AUTO_CREATE_DATASET") {
+			t.Errorf("KMSKeys([logs], false) error = %v, want fail-closed UNSET_AUTO_CREATE_DATASET error", err)
+		}
+		if _, _, err := s.ScopedKMSKeys([]Signal{SignalLogs}, false); err == nil || !strings.Contains(err.Error(), "UNSET_AUTO_CREATE_DATASET") {
+			t.Errorf("ScopedKMSKeys([logs], false) error = %v, want fail-closed UNSET_AUTO_CREATE_DATASET error", err)
+		}
+	})
+
 	t.Run("malformed whitespace and comma kms_key_name scalars fail closed without echoing value", func(t *testing.T) {
 		const secretVal = "SUPER_SECRET_KMS_SCALAR_9942"
 		cases := []struct {
