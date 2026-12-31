@@ -3450,6 +3450,10 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 		})
 
 		t.Run("backend_timeout_recovers_without_poisoning_cache", func(t *testing.T) {
+			origSleep := sleepMetadataRetry
+			t.Cleanup(func() { sleepMetadataRetry = origSleep })
+			sleepMetadataRetry = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+
 			for _, tc := range []struct {
 				name       string
 				timeoutErr error
@@ -3482,13 +3486,9 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 					)
 					defer closeLazy()
 
-					_, err1 := creds.UniverseDomain(context.Background())
-					if err1 == nil {
-						t.Fatal("first UniverseDomain() = nil, want timeout error")
-					}
-					ud, err2 := creds.UniverseDomain(context.Background())
-					if err2 != nil || ud != "googleapis.com" {
-						t.Fatalf("second UniverseDomain() after %s = %q, %v; want googleapis.com, nil", tc.name, ud, err2)
+					ud, err := creds.UniverseDomain(context.Background())
+					if err != nil || ud != "googleapis.com" {
+						t.Fatalf("UniverseDomain() after %s = %q, %v; want googleapis.com, nil", tc.name, ud, err)
 					}
 					if calls.Load() != 2 {
 						t.Fatalf("backend calls = %d, want 2", calls.Load())
@@ -3498,6 +3498,10 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 		})
 
 		t.Run("caches_after_bounded_consecutive_backend_timeouts", func(t *testing.T) {
+			origSleep := sleepMetadataRetry
+			t.Cleanup(func() { sleepMetadataRetry = origSleep })
+			sleepMetadataRetry = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+
 			var calls atomic.Int32
 			origDetect := detectAmbientCredentials
 			t.Cleanup(func() { detectAmbientCredentials = origDetect })
@@ -3519,22 +3523,25 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 			)
 			defer closeLazy()
 
-			for attempt := 1; attempt <= maxTransientUniverseLoadTimeouts; attempt++ {
+			attemptsPerLoad := len(metadataUniverseLoadBackoffs) + 1
+			for wave := 1; wave <= maxTransientUniverseLoadTimeouts; wave++ {
 				_, err := creds.UniverseDomain(context.Background())
 				if err == nil {
-					t.Fatalf("attempt %d: UniverseDomain() = nil, want timeout error", attempt)
+					t.Fatalf("wave %d: UniverseDomain() = nil, want timeout error", wave)
 				}
-				if got := int(calls.Load()); got != attempt {
-					t.Fatalf("attempt %d: backend calls = %d, want %d", attempt, got, attempt)
+				wantCalls := wave * attemptsPerLoad
+				if got := int(calls.Load()); got != wantCalls {
+					t.Fatalf("wave %d: backend calls = %d, want %d", wave, got, wantCalls)
 				}
 			}
 
 			_, err4 := creds.UniverseDomain(context.Background())
 			if err4 == nil {
-				t.Fatal("attempt 4: UniverseDomain() = nil, want cached timeout error")
+				t.Fatal("wave 4: UniverseDomain() = nil, want cached timeout error")
 			}
-			if got := int(calls.Load()); got != maxTransientUniverseLoadTimeouts {
-				t.Fatalf("attempt 4: backend calls = %d, want cached at %d", got, maxTransientUniverseLoadTimeouts)
+			wantCached := maxTransientUniverseLoadTimeouts * attemptsPerLoad
+			if got := int(calls.Load()); got != wantCached {
+				t.Fatalf("wave 4: backend calls = %d, want cached at %d", got, wantCached)
 			}
 		})
 

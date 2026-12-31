@@ -22,6 +22,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -37,6 +38,7 @@ import (
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/credentials"
 	bigqueryapi "google.golang.org/api/bigquery/v2"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 	htransport "google.golang.org/api/transport/http"
 	"google.golang.org/grpc"
@@ -1453,18 +1455,147 @@ func stsAudienceOriginFromEndpoint(raw string) string {
 // network dialers.
 var detectAmbientCredentials = googlehttp.CredentialsWithPolicy
 
-func isTransientTimeoutError(err error) bool {
-	if err == nil {
+// metadataUniverseLoadBackoffs defines the bounded per-load backoff schedule
+// for transient GCE metadata-server universe-domain errors during startup.
+// Five sleeps (6 total attempts, 2.5s total backoff) cover both upstream's
+// 1-second metadata timeout on slow first responses and brief startup TCP
+// connection refusals without unbounded retry loops. Replaced in unit tests
+// for fast deterministic coverage.
+var (
+	metadataUniverseLoadBackoffs = []time.Duration{
+		100 * time.Millisecond,
+		200 * time.Millisecond,
+		400 * time.Millisecond,
+		800 * time.Millisecond,
+		1 * time.Second,
+	}
+	sleepMetadataRetry = sleepMetadataRetryOS
+)
+
+func sleepMetadataRetryOS(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func computeMetadataErrorCode(err error) (int, bool) {
+	rv := reflect.ValueOf(err)
+	if !rv.IsValid() {
+		return 0, false
+	}
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return 0, false
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Struct {
+		return 0, false
+	}
+	rt := rv.Type()
+	if rt.PkgPath() != "cloud.google.com/go/compute/metadata" || rt.Name() != "Error" {
+		return 0, false
+	}
+	codeField := rv.FieldByName("Code")
+	if !codeField.IsValid() || !codeField.CanInt() {
+		return 0, false
+	}
+	return int(codeField.Int()), true
+}
+
+func metadataHTTPStatusCode(err error) (int, bool) {
+	var apiErr *googleapi.Error
+	if errors.As(err, &apiErr) {
+		return apiErr.Code, true
+	}
+	for cur := err; cur != nil; {
+		if sc, ok := cur.(interface{ HTTPStatusCode() int }); ok {
+			return sc.HTTPStatusCode(), true
+		}
+		if code, ok := computeMetadataErrorCode(cur); ok {
+			return code, true
+		}
+		if multi, ok := cur.(interface{ Unwrap() []error }); ok {
+			for _, sub := range multi.Unwrap() {
+				if code, ok := metadataHTTPStatusCode(sub); ok {
+					return code, true
+				}
+			}
+			return 0, false
+		}
+		cur = errors.Unwrap(cur)
+	}
+	return 0, false
+}
+
+func isCredentialsFilePathError(err error) bool {
+	var pathErr *fs.PathError
+	return errors.As(err, &pathErr)
+}
+
+// isTransientMetadataError reports whether err is a transient GCE metadata
+// backend timeout, connection error, or retryable HTTP/gRPC status that may
+// recover during instance or Pod startup. Caller context cancellations,
+// deterministic address/DNS errors, and non-retryable 4xx / policy errors
+// return false.
+func isTransientMetadataError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if code, ok := metadataHTTPStatusCode(err); ok {
+		return code == http.StatusTooManyRequests || (code >= http.StatusInternalServerError && code <= 599)
+	}
+	var addrErr *net.AddrError
+	if errors.As(err, &addrErr) {
+		return false
+	}
+	var invalidAddrErr net.InvalidAddrError
+	if errors.As(err, &invalidAddrErr) {
+		return false
+	}
+	var unknownNetErr net.UnknownNetworkError
+	if errors.As(err, &unknownNetErr) {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return dnsErr.IsTimeout || dnsErr.IsTemporary
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if isTransientSocketErrno(err) {
 		return true
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return true
 	}
-	return status.Code(err) == codes.DeadlineExceeded
+	var tempErr interface{ Temporary() bool }
+	if errors.As(err, &tempErr) && tempErr.Temporary() {
+		return true
+	}
+	switch status.Code(err) {
+	case codes.DeadlineExceeded, codes.Unavailable, codes.ResourceExhausted:
+		return true
+	}
+	return false
+}
+
+type inFlightLoad struct {
+	done           chan struct{}
+	err            error
+	leaderCanceled bool
 }
 
 type lazyAmbientCredentials struct {
@@ -1472,19 +1603,18 @@ type lazyAmbientCredentials struct {
 	detect         credentials.DetectOptions
 	lifetimeCtx    context.Context
 
-	// loadMu serializes one-time credential detection without blocking close().
-	loadMu            sync.Mutex
+	// stateMu protects cached state, in-flight singleflight coordination,
+	// transient failure counts, and shutdown flags; never held across I/O.
+	stateMu           sync.Mutex
+	inFlight          *inFlightLoad
 	transientTimeouts int
-
-	// stateMu protects cached state and shutdown flags and is never held across I/O.
-	stateMu          sync.Mutex
-	cancelLifetime   context.CancelFunc
-	loaded           bool
-	closed           bool
-	creds            *auth.Credentials
-	err              error
-	cleanup          func()
-	resolvedUniverse string
+	cancelLifetime    context.CancelFunc
+	loaded            bool
+	closed            bool
+	creds             *auth.Credentials
+	err               error
+	cleanup           func()
+	resolvedUniverse  string
 }
 
 func (l *lazyAmbientCredentials) effectiveClientUniverse() string {
@@ -1528,33 +1658,71 @@ func (l *lazyAmbientCredentials) storeLoadError(err error) (*auth.Credentials, f
 }
 
 func (l *lazyAmbientCredentials) load(ctx context.Context) (*auth.Credentials, func(), string, error) {
-	l.stateMu.Lock()
-	if l.closed {
+	for {
+		l.stateMu.Lock()
+		if l.closed {
+			l.stateMu.Unlock()
+			return nil, nil, "", errAmbientCredentialsClosed
+		}
+		if l.loaded {
+			creds, cleanup, universe, err := l.creds, l.cleanup, l.resolvedUniverse, l.err
+			l.stateMu.Unlock()
+			return creds, cleanup, universe, err
+		}
+		if err := ctx.Err(); err != nil {
+			l.stateMu.Unlock()
+			return nil, nil, "", err
+		}
+		if call := l.inFlight; call != nil {
+			l.stateMu.Unlock()
+			select {
+			case <-call.done:
+				if l.isClosed() || l.lifetimeCtx.Err() != nil {
+					return nil, nil, "", errAmbientCredentialsClosed
+				}
+				if call.leaderCanceled || call.err == nil {
+					continue
+				}
+				return nil, nil, "", call.err
+			case <-l.lifetimeCtx.Done():
+				return nil, nil, "", errAmbientCredentialsClosed
+			case <-ctx.Done():
+				return nil, nil, "", ctx.Err()
+			}
+		}
+		call := &inFlightLoad{done: make(chan struct{})}
+		l.inFlight = call
 		l.stateMu.Unlock()
-		return nil, nil, "", errAmbientCredentialsClosed
-	}
-	if l.loaded {
-		creds, cleanup, universe, err := l.creds, l.cleanup, l.resolvedUniverse, l.err
-		l.stateMu.Unlock()
+
+		var (
+			creds          *auth.Credentials
+			cleanup        func()
+			universe       string
+			err            error
+			leaderCanceled bool
+			completed      bool
+		)
+		func() {
+			defer func() {
+				l.stateMu.Lock()
+				if completed {
+					call.err = err
+					call.leaderCanceled = leaderCanceled
+				} else {
+					call.leaderCanceled = true
+				}
+				l.inFlight = nil
+				close(call.done)
+				l.stateMu.Unlock()
+			}()
+			creds, cleanup, universe, leaderCanceled, err = l.loadAsLeader(ctx)
+			completed = true
+		}()
 		return creds, cleanup, universe, err
 	}
-	l.stateMu.Unlock()
+}
 
-	l.loadMu.Lock()
-	defer l.loadMu.Unlock()
-
-	l.stateMu.Lock()
-	if l.closed {
-		l.stateMu.Unlock()
-		return nil, nil, "", errAmbientCredentialsClosed
-	}
-	if l.loaded {
-		creds, cleanup, universe, err := l.creds, l.cleanup, l.resolvedUniverse, l.err
-		l.stateMu.Unlock()
-		return creds, cleanup, universe, err
-	}
-	l.stateMu.Unlock()
-
+func (l *lazyAmbientCredentials) loadAsLeader(ctx context.Context) (*auth.Credentials, func(), string, bool, error) {
 	var (
 		policyMu  sync.Mutex
 		seenTop   bool
@@ -1583,36 +1751,92 @@ func (l *lazyAmbientCredentials) load(ctx context.Context) (*auth.Credentials, f
 
 	creds, closeCreds, err := detectAmbientCredentials(l.detect, nil, policy)
 	if err != nil {
-		return l.storeLoadError(fmt.Errorf("loading credentials: %w", err))
+		if l.isClosed() || l.lifetimeCtx.Err() != nil {
+			return nil, nil, "", false, errAmbientCredentialsClosed
+		}
+		c, fn, u, storeErr := l.storeLoadError(fmt.Errorf("loading credentials: %w", err))
+		return c, fn, u, false, storeErr
 	}
 
-	loadCtx, stopLoad := l.withLifetimeCancel(ctx)
-	credUniverse, err := creds.UniverseDomain(loadCtx)
-	loadCtxErr := loadCtx.Err()
-	stopLoad()
-	if err != nil {
+	policyMu.Lock()
+	pErr := policyErr
+	policyMu.Unlock()
+	if pErr != nil {
 		closeCreds()
-		if l.isClosed() {
-			return nil, nil, "", errAmbientCredentialsClosed
+		if l.isClosed() || l.lifetimeCtx.Err() != nil {
+			return nil, nil, "", false, errAmbientCredentialsClosed
+		}
+		c, fn, u, storeErr := l.storeLoadError(fmt.Errorf("loading credentials: %w", pErr))
+		return c, fn, u, false, storeErr
+	}
+
+	backoffs := metadataUniverseLoadBackoffs
+
+	var credUniverse string
+	for attempt := 0; ; attempt++ {
+		loadCtx, stopLoad := l.withLifetimeCancel(ctx)
+		credUniverse, err = creds.UniverseDomain(loadCtx)
+		loadCtxErr := loadCtx.Err()
+		stopLoad()
+		if err == nil {
+			break
+		}
+		if l.isClosed() || l.lifetimeCtx.Err() != nil {
+			closeCreds()
+			return nil, nil, "", false, errAmbientCredentialsClosed
 		}
 		policyMu.Lock()
-		pErr := policyErr
+		info := chainInfo
+		pErr = policyErr
 		policyMu.Unlock()
 		if pErr != nil {
-			return l.storeLoadError(fmt.Errorf("loading credentials: %w", pErr))
+			closeCreds()
+			c, fn, u, storeErr := l.storeLoadError(fmt.Errorf("loading credentials: %w", pErr))
+			return c, fn, u, false, storeErr
 		}
-		if loadCtxErr != nil {
-			return nil, nil, "", err
+		if loadCtxErr != nil || ctx.Err() != nil {
+			closeCreds()
+			return nil, nil, "", true, err
 		}
-		if isTransientTimeoutError(err) {
-			l.transientTimeouts++
-			if l.transientTimeouts < maxTransientUniverseLoadTimeouts {
-				return nil, nil, "", err
+		// Only ambient compute/metadata credentials (no JSON credential file and no
+		// file-system path error from lazy ADC file loading) retry transient
+		// metadata-server failures during startup universe resolution.
+		canRetryMetadata := info == nil && len(creds.JSON()) == 0 && !isCredentialsFilePathError(err)
+		if !canRetryMetadata || !isTransientMetadataError(err) {
+			closeCreds()
+			c, fn, u, storeErr := l.storeLoadError(err)
+			return c, fn, u, false, storeErr
+		}
+		if attempt >= len(backoffs) {
+			closeCreds()
+			l.stateMu.Lock()
+			if l.closed {
+				l.stateMu.Unlock()
+				return nil, nil, "", false, errAmbientCredentialsClosed
 			}
+			l.transientTimeouts++
+			if l.transientTimeouts >= maxTransientUniverseLoadTimeouts {
+				l.err = err
+				l.loaded = true
+			}
+			l.stateMu.Unlock()
+			return nil, nil, "", false, err
 		}
-		return l.storeLoadError(err)
+		waitCtx, stopWait := l.withLifetimeCancel(ctx)
+		sleepErr := sleepMetadataRetry(waitCtx, backoffs[attempt])
+		stopWait()
+		if sleepErr != nil {
+			closeCreds()
+			if l.isClosed() || l.lifetimeCtx.Err() != nil {
+				return nil, nil, "", false, errAmbientCredentialsClosed
+			}
+			return nil, nil, "", true, sleepErr
+		}
 	}
+
+	l.stateMu.Lock()
 	l.transientTimeouts = 0
+	l.stateMu.Unlock()
 
 	policyMu.Lock()
 	info := chainInfo
@@ -1625,7 +1849,8 @@ func (l *lazyAmbientCredentials) load(ctx context.Context) (*auth.Credentials, f
 			closeCreds()
 			creds, closeCreds, err = newGDCHSafeCredentials(capturedType, capturedData, l.detect, info.gdchRoots)
 			if err != nil {
-				return l.storeLoadError(fmt.Errorf("loading credentials: %w", err))
+				c, fn, u, storeErr := l.storeLoadError(fmt.Errorf("loading credentials: %w", err))
+				return c, fn, u, false, storeErr
 			}
 		}
 		if info.nestedSourceUniverse != "" {
@@ -1638,24 +1863,25 @@ func (l *lazyAmbientCredentials) load(ctx context.Context) (*auth.Credentials, f
 	resolvedCredUniverse := defaultUniverse(credUniverse)
 	if !strings.EqualFold(expectedUniverse, resolvedCredUniverse) {
 		closeCreds()
-		return l.storeLoadError(fmt.Errorf(
+		c, fn, u, storeErr := l.storeLoadError(fmt.Errorf(
 			"the configured universe domain (%q) does not match the universe domain found in the credentials (%q)",
 			expectedUniverse, resolvedCredUniverse,
 		))
+		return c, fn, u, false, storeErr
 	}
 
 	l.stateMu.Lock()
 	if l.closed {
 		l.stateMu.Unlock()
 		closeCreds()
-		return nil, nil, "", errAmbientCredentialsClosed
+		return nil, nil, "", false, errAmbientCredentialsClosed
 	}
 	l.creds = creds
 	l.cleanup = closeCreds
 	l.resolvedUniverse = expectedUniverse
 	l.loaded = true
 	l.stateMu.Unlock()
-	return creds, closeCreds, expectedUniverse, nil
+	return creds, closeCreds, expectedUniverse, false, nil
 }
 
 func (l *lazyAmbientCredentials) close() {
