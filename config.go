@@ -89,6 +89,34 @@ var (
 	// BigQuery label keys and values follow Google Cloud resource label rules.
 	labelKeyPattern   = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
 	labelValuePattern = regexp.MustCompile(`^[a-z0-9_-]{0,63}$`)
+
+	// ownedCompanionViewNames lists every companion view managed when
+	// auto_create.companion_views is enabled.
+	ownedCompanionViewNames = []string{
+		schema.SpansAsAllSpansViewName,
+		schema.LogsAsAllLogsViewName,
+		schema.GenAISpansViewName,
+		schema.GenAILogsViewName,
+		schema.GenAIMetricsViewName,
+		schema.GenAIMetricExemplarsViewName,
+		schema.GenAIModelCostsViewName,
+		schema.GenAISessionsViewName,
+		schema.GenAIToolUsageViewName,
+		schema.GenAIAgentTrajectoryViewName,
+		schema.MCPSpansViewName,
+		schema.MCPToolUsageViewName,
+		schema.ServiceSpansViewName,
+		schema.HTTPRequestsViewName,
+		schema.ErrorSummaryViewName,
+	}
+
+	// ownedCompanionTVFNames lists every companion TVF managed when
+	// auto_create.companion_tvfs is enabled.
+	ownedCompanionTVFNames = []string{
+		schema.GenAILogsTVFName,
+		schema.GenAIMetricExemplarsTVFName,
+		schema.GenAIAgentTrajectoryTVFName,
+	}
 )
 
 const (
@@ -784,6 +812,7 @@ func (cfg *Config) ValidateForContract(c schema.Contract) error {
 	errs = append(errs, cfg.validateOffload()...)
 	errs = append(errs, cfg.validateRedaction()...)
 	errs = append(errs, cfg.validateRouting()...)
+	errs = append(errs, cfg.validateAutoCreateObjectCollisions()...)
 
 	if err := cfg.Limits.toTransform().Validate(); err != nil {
 		errs = append(errs, err)
@@ -1431,6 +1460,76 @@ func kmsKeyLocation(value string) string {
 		return ""
 	}
 	return parts[3]
+}
+
+func (cfg *Config) validateAutoCreateObjectCollisions() []error {
+	return cfg.validateAutoCreateObjectCollisionsWith(ownedCompanionViewNames, ownedCompanionTVFNames)
+}
+
+func (cfg *Config) validateAutoCreateObjectCollisionsWith(companionViews, companionTVFs []string) []error {
+	if !cfg.AutoCreate.Tables && !cfg.AutoCreate.CompanionViews && !cfg.AutoCreate.CompanionTVFs {
+		return nil
+	}
+	signalTables := []struct {
+		name  string
+		table string
+	}{
+		{"traces.table", cfg.Traces.Table},
+		{"logs.table", cfg.Logs.Table},
+		{"metrics.table", cfg.Metrics.Table},
+	}
+	var errs []error
+	if cfg.AutoCreate.Tables {
+		for _, src := range signalTables {
+			if !idPattern.MatchString(src.table) {
+				continue
+			}
+			dedupView := src.table + "_dedup"
+			for _, dst := range signalTables {
+				if dst.name == src.name {
+					continue
+				}
+				if tableNamesCollide(dedupView, dst.table) {
+					errs = append(errs, fmt.Errorf(
+						"%s (%q) auto-created dedup view %q collides case-insensitively with %s (%q)",
+						src.name, src.table, dedupView, dst.name, dst.table))
+				}
+			}
+			if cfg.Quarantine.Enabled && tableNamesCollide(dedupView, cfg.Quarantine.Table) {
+				errs = append(errs, fmt.Errorf(
+					"%s (%q) auto-created dedup view %q collides case-insensitively with quarantine.table (%q)",
+					src.name, src.table, dedupView, cfg.Quarantine.Table))
+			}
+		}
+	}
+	checkOwnedObjects := func(kind string, names []string) {
+		for _, objName := range names {
+			for _, st := range signalTables {
+				if tableNamesCollide(st.table, objName) {
+					errs = append(errs, fmt.Errorf(
+						"%s (%q) collides case-insensitively with auto-created %s %q",
+						st.name, st.table, kind, objName))
+				}
+				if cfg.AutoCreate.Tables && idPattern.MatchString(st.table) && tableNamesCollide(st.table+"_dedup", objName) {
+					errs = append(errs, fmt.Errorf(
+						"%s (%q) auto-created dedup view %q collides case-insensitively with auto-created %s %q",
+						st.name, st.table, st.table+"_dedup", kind, objName))
+				}
+			}
+			if cfg.Quarantine.Enabled && tableNamesCollide(cfg.Quarantine.Table, objName) {
+				errs = append(errs, fmt.Errorf(
+					"quarantine.table (%q) collides case-insensitively with auto-created %s %q",
+					cfg.Quarantine.Table, kind, objName))
+			}
+		}
+	}
+	if cfg.AutoCreate.CompanionViews {
+		checkOwnedObjects("companion view", companionViews)
+	}
+	if cfg.AutoCreate.CompanionTVFs {
+		checkOwnedObjects("companion TVF", companionTVFs)
+	}
+	return errs
 }
 
 func (cfg *Config) validateOffload() []error {
