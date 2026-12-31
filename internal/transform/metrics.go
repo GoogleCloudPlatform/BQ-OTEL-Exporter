@@ -278,7 +278,7 @@ func checkMetricTopStrings(desc metricDescriptor, l Limits) *Violation {
 		// smaller than the leading UTF-8 rune of a non-empty metric name
 		// (including invalid UTF-8 bytes replaced by 3-byte U+FFFD).
 		if desc.rawName != "" && desc.name == "" {
-			actual := max(len(desc.rawName), len(sanitize(desc.rawName)))
+			actual := max(len(desc.rawName), sanitizedUTF8Len(desc.rawName))
 			return &Violation{ReasonValueSize, "metric_name", l.MaxValueBytes, actual}
 		}
 		return nil
@@ -459,10 +459,9 @@ func PreserveMetricOrdinalPeers(md pmetric.Metrics, candidateIndices, retryableI
 // ResolveMetricPointFingerprints computes the point_fingerprint for every data
 // point in md in the exact flattened (ResourceMetrics -> ScopeMetrics ->
 // Metrics -> DataPoints) walk order of MetricRows, without allocating Row maps
-// or JSON strings. Data points whose resource, scope, metadata, attributes, or
-// exemplar filtered_attributes exceed Limits.MaxNestingDepth (defaulting to
-// DefaultLimits().MaxNestingDepth when <= 0) produce "" without unbounded
-// recursion.
+// or JSON strings. Data points that fail metric contract or Limits validation
+// (with any unset numeric limit defaulting to DefaultLimits()) produce ""
+// without hashing, unbounded recursion, or advancing intra-batch ordinals.
 func ResolveMetricPointFingerprints(md pmetric.Metrics, opts Options) []string {
 	return resolveMetricPointFingerprints(md, nil, opts)
 }
@@ -490,10 +489,7 @@ func resolveMetricPointFingerprints(md pmetric.Metrics, only map[int]bool, opts 
 		return out
 	}
 
-	depthLimits := opts.Limits
-	if depthLimits.MaxNestingDepth <= 0 {
-		depthLimits.MaxNestingDepth = DefaultLimits().MaxNestingDepth
-	}
+	lim := effectiveResolveLimits(opts.Limits)
 
 	v1Fingerprints := fingerprinterV1{}
 	v1Hash := sha256.New()
@@ -501,23 +497,38 @@ func resolveMetricPointFingerprints(md pmetric.Metrics, only map[int]bool, opts 
 
 	for _, rm := range md.ResourceMetrics().All() {
 		resource := rm.Resource()
-		resTooDeep := depthLimits.exceedsMaxDepthMap(resource.Attributes())
-		svc, _ := truncateResolvedString(sanitize(stringAttr(resource.Attributes(), serviceNameAttr)), opts.Limits)
+		resChecked := false
+		var resBad *Violation
+		checkRes := func() *Violation {
+			if !resChecked {
+				resBad = lim.checkMapMode(resource.Attributes(), "resource.attributes", true)
+				resChecked = true
+			}
+			return resBad
+		}
+		svc, _ := truncateResolvedString(sanitize(stringAttr(resource.Attributes(), serviceNameAttr)), lim)
 
 		for _, sm := range rm.ScopeMetrics().All() {
 			scope := sm.Scope()
-			scopeTooDeep := resTooDeep || depthLimits.exceedsMaxDepthMap(scope.Attributes())
+			scopeChecked := false
+			var scopeBad *Violation
+			checkScope := func() (*Violation, *Violation) {
+				rb := checkRes()
+				if !scopeChecked {
+					if rb == nil {
+						scopeBad = lim.checkMapMode(scope.Attributes(), "instrumentation_scope.attributes", true)
+					}
+					scopeChecked = true
+				}
+				return rb, scopeBad
+			}
 			var origin metricOrigin
 			hasOrigin := false
 			ensureOrigin := func() metricOrigin {
 				if !hasOrigin {
-					var originDigest [32]byte
-					if !scopeTooDeep {
-						originDigest = hashOriginV1(v1Hash, resource, rm.SchemaUrl(), scope, sm.SchemaUrl(), opts.onSHA256)
-					}
 					origin = metricOrigin{
 						svc:      svc,
-						v1Digest: originDigest,
+						v1Digest: hashOriginV1(v1Hash, resource, rm.SchemaUrl(), scope, sm.SchemaUrl(), opts.onSHA256),
 					}
 					hasOrigin = true
 				}
@@ -525,26 +536,54 @@ func resolveMetricPointFingerprints(md pmetric.Metrics, only map[int]bool, opts 
 			}
 
 			for _, m := range sm.Metrics().All() {
-				metaTooDeep := scopeTooDeep || depthLimits.exceedsMaxDepthMap(m.Metadata())
-				metricName, _ := truncateResolvedString(sanitize(m.Name()), opts.Limits)
-				metricUnit, _ := truncateResolvedString(sanitize(m.Unit()), opts.Limits)
+				metricName, _ := truncateResolvedString(sanitize(m.Name()), lim)
+				metricDesc, _ := truncateResolvedString(sanitize(m.Description()), lim)
+				metricUnit, _ := truncateResolvedString(sanitize(m.Unit()), lim)
 				desc := metricDescriptor{
 					name:    metricName,
+					rawName: m.Name(),
+					desc:    metricDesc,
+					rawDesc: m.Description(),
 					unit:    metricUnit,
+					rawUnit: m.Unit(),
+					hasMeta: m.Metadata().Len() > 0,
 					rawMeta: m.Metadata(),
+				}
+				envChecked := false
+				var envLim metricEnvelopeLimits
+				getEnvLim := func() metricEnvelopeLimits {
+					if !envChecked {
+						rb, sb := checkScope()
+						var metaBad, topStrBad *Violation
+						if rb == nil && sb == nil {
+							metaBad = lim.checkMapMode(m.Metadata(), "metric_metadata", true)
+						}
+						if rb == nil && sb == nil && metaBad == nil {
+							topStrBad = checkMetricTopStrings(desc, lim)
+						}
+						envLim = metricEnvelopeLimits{
+							resBad:    rb,
+							scopeBad:  sb,
+							metaBad:   metaBad,
+							topStrBad: topStrBad,
+						}
+						envChecked = true
+					}
+					return envLim
 				}
 				appendFP := func(
 					ts, startTS pcommon.Timestamp,
 					flags pmetric.DataPointFlags,
 					attrs pcommon.Map,
 					exemplars pmetric.ExemplarSlice,
+					checkPoint func(metricEnvelopeLimits) *Violation,
 					writeValue func(hash.Hash),
 				) {
 					idx++
 					if only != nil && !only[idx] {
 						return
 					}
-					if metaTooDeep || pointExceedsMaxDepth(depthLimits, attrs, exemplars) {
+					if checkPoint(getEnvLim()) != nil {
 						out = append(out, "")
 						return
 					}
@@ -559,7 +598,9 @@ func resolveMetricPointFingerprints(md pmetric.Metrics, only map[int]bool, opts 
 				case pmetric.MetricTypeGauge:
 					desc.metricType = MetricTypeGauge
 					for _, dp := range m.Gauge().DataPoints().All() {
-						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), func(hh hash.Hash) {
+						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), func(el metricEnvelopeLimits) *Violation {
+							return checkNumberPoint(dp, desc, el, lim)
+						}, func(hh hash.Hash) {
 							writeHashNumberValueV1(hh, dp)
 						})
 					}
@@ -570,7 +611,9 @@ func resolveMetricPointFingerprints(md pmetric.Metrics, only map[int]bool, opts 
 					monotonic := m.Sum().IsMonotonic()
 					desc.monotonic = &monotonic
 					for _, dp := range m.Sum().DataPoints().All() {
-						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), func(hh hash.Hash) {
+						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), func(el metricEnvelopeLimits) *Violation {
+							return checkNumberPoint(dp, desc, el, lim)
+						}, func(hh hash.Hash) {
 							writeHashNumberValueV1(hh, dp)
 						})
 					}
@@ -579,7 +622,9 @@ func resolveMetricPointFingerprints(md pmetric.Metrics, only map[int]bool, opts 
 					desc.metricType = MetricTypeHistogram
 					desc.temporality = temporalityName(m.Histogram().AggregationTemporality())
 					for _, dp := range m.Histogram().DataPoints().All() {
-						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), func(hh hash.Hash) {
+						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), func(el metricEnvelopeLimits) *Violation {
+							return checkHistogramPoint(dp, desc, el, lim)
+						}, func(hh hash.Hash) {
 							writeHashHistogramValueV1(hh, dp)
 						})
 					}
@@ -588,7 +633,9 @@ func resolveMetricPointFingerprints(md pmetric.Metrics, only map[int]bool, opts 
 					desc.metricType = MetricTypeExponentialHistogram
 					desc.temporality = temporalityName(m.ExponentialHistogram().AggregationTemporality())
 					for _, dp := range m.ExponentialHistogram().DataPoints().All() {
-						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), func(hh hash.Hash) {
+						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), func(el metricEnvelopeLimits) *Violation {
+							return checkExpHistogramPoint(dp, desc, el, lim)
+						}, func(hh hash.Hash) {
 							writeHashExpHistogramValueV1(hh, dp)
 						})
 					}
@@ -596,7 +643,9 @@ func resolveMetricPointFingerprints(md pmetric.Metrics, only map[int]bool, opts 
 				case pmetric.MetricTypeSummary:
 					desc.metricType = MetricTypeSummary
 					for _, dp := range m.Summary().DataPoints().All() {
-						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), pmetric.NewExemplarSlice(), func(hh hash.Hash) {
+						appendFP(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), pmetric.NewExemplarSlice(), func(el metricEnvelopeLimits) *Violation {
+							return checkSummaryPoint(dp, desc, el, lim)
+						}, func(hh hash.Hash) {
 							writeHashSummaryValueV1(hh, dp)
 						})
 					}
@@ -1007,33 +1056,62 @@ func PreserveMetricOrdinalPeersForContract(
 	}
 
 	type member struct {
-		idx   int
-		group [32]byte
+		idx     int
+		noPeers bool
+		group   [32]byte
 	}
 	members := make([]member, 0, len(candidateIndices))
 	retried := make(map[[32]byte]bool)
+	depthLimits := effectiveDepthLimits(opts.Limits)
 	h := sha256.New()
 
 	idx := -1
 	for _, rm := range md.ResourceMetrics().All() {
 		resource := rm.Resource()
+		resDepthChecked := false
+		resTooDeep := false
+		checkResTooDeep := func() bool {
+			if !resDepthChecked {
+				resTooDeep = depthLimits.exceedsMaxDepthMap(resource.Attributes())
+				resDepthChecked = true
+			}
+			return resTooDeep
+		}
 		svc, _ := truncateResolvedString(sanitize(stringAttr(resource.Attributes(), serviceNameAttr)), opts.Limits)
 
 		for _, sm := range rm.ScopeMetrics().All() {
 			scope := sm.Scope()
+			scopeDepthChecked := false
+			scopeTooDeep := false
+			checkScopeTooDeep := func() bool {
+				if !scopeDepthChecked {
+					scopeTooDeep = checkResTooDeep() || depthLimits.exceedsMaxDepthMap(scope.Attributes())
+					scopeDepthChecked = true
+				}
+				return scopeTooDeep
+			}
 			origin := metricOrigin{
 				svc: svc,
 			}
 			hasOrigin := false
 			ensureOrigin := func() metricOrigin {
 				if !hasOrigin {
-					origin.v1Digest = hashOriginV1(h, resource, rm.SchemaUrl(), scope, sm.SchemaUrl(), nil)
+					origin.v1Digest = hashOriginV1(h, resource, rm.SchemaUrl(), scope, sm.SchemaUrl(), opts.onSHA256)
 					hasOrigin = true
 				}
 				return origin
 			}
 
 			for _, m := range sm.Metrics().All() {
+				metaDepthChecked := false
+				metaTooDeep := false
+				checkMetaTooDeep := func() bool {
+					if !metaDepthChecked {
+						metaTooDeep = checkScopeTooDeep() || depthLimits.exceedsMaxDepthMap(m.Metadata())
+						metaDepthChecked = true
+					}
+					return metaTooDeep
+				}
 				metricName, _ := truncateResolvedString(sanitize(m.Name()), opts.Limits)
 				metricDesc, _ := truncateResolvedString(sanitize(m.Description()), opts.Limits)
 				metricUnit, _ := truncateResolvedString(sanitize(m.Unit()), opts.Limits)
@@ -1045,22 +1123,35 @@ func PreserveMetricOrdinalPeersForContract(
 					hasMeta: m.Metadata().Len() > 0,
 					rawMeta: m.Metadata(),
 				}
+				addPoint := func(
+					ts, startTS pcommon.Timestamp,
+					flags pmetric.DataPointFlags,
+					attrs pcommon.Map,
+					exemplars pmetric.ExemplarSlice,
+					writeValue func(hash.Hash),
+				) {
+					idx++
+					if !candidate[idx] && !retryable[idx] {
+						return
+					}
+					if checkMetaTooDeep() || pointExceedsMaxDepth(depthLimits, attrs, exemplars) {
+						members = append(members, member{idx: idx, noPeers: true})
+						return
+					}
+					group := hashMetricPointV1(h, ts, startTS, flags, attrs, exemplars, desc, ensureOrigin(), writeValue, 0)
+					members = append(members, member{idx: idx, group: group})
+					if retryable[idx] {
+						retried[group] = true
+					}
+				}
 
 				switch m.Type() {
 				case pmetric.MetricTypeGauge:
 					desc.metricType = MetricTypeGauge
 					for _, dp := range m.Gauge().DataPoints().All() {
-						idx++
-						if !candidate[idx] && !retryable[idx] {
-							continue
-						}
-						group := hashMetricPointV1(h, dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, ensureOrigin(), func(hh hash.Hash) {
+						addPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), func(hh hash.Hash) {
 							writeHashNumberValueV1(hh, dp)
-						}, 0)
-						members = append(members, member{idx: idx, group: group})
-						if retryable[idx] {
-							retried[group] = true
-						}
+						})
 					}
 
 				case pmetric.MetricTypeSum:
@@ -1069,67 +1160,35 @@ func PreserveMetricOrdinalPeersForContract(
 					monotonic := m.Sum().IsMonotonic()
 					desc.monotonic = &monotonic
 					for _, dp := range m.Sum().DataPoints().All() {
-						idx++
-						if !candidate[idx] && !retryable[idx] {
-							continue
-						}
-						group := hashMetricPointV1(h, dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, ensureOrigin(), func(hh hash.Hash) {
+						addPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), func(hh hash.Hash) {
 							writeHashNumberValueV1(hh, dp)
-						}, 0)
-						members = append(members, member{idx: idx, group: group})
-						if retryable[idx] {
-							retried[group] = true
-						}
+						})
 					}
 
 				case pmetric.MetricTypeHistogram:
 					desc.metricType = MetricTypeHistogram
 					desc.temporality = temporalityName(m.Histogram().AggregationTemporality())
 					for _, dp := range m.Histogram().DataPoints().All() {
-						idx++
-						if !candidate[idx] && !retryable[idx] {
-							continue
-						}
-						group := hashMetricPointV1(h, dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, ensureOrigin(), func(hh hash.Hash) {
+						addPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), func(hh hash.Hash) {
 							writeHashHistogramValueV1(hh, dp)
-						}, 0)
-						members = append(members, member{idx: idx, group: group})
-						if retryable[idx] {
-							retried[group] = true
-						}
+						})
 					}
 
 				case pmetric.MetricTypeExponentialHistogram:
 					desc.metricType = MetricTypeExponentialHistogram
 					desc.temporality = temporalityName(m.ExponentialHistogram().AggregationTemporality())
 					for _, dp := range m.ExponentialHistogram().DataPoints().All() {
-						idx++
-						if !candidate[idx] && !retryable[idx] {
-							continue
-						}
-						group := hashMetricPointV1(h, dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, ensureOrigin(), func(hh hash.Hash) {
+						addPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), func(hh hash.Hash) {
 							writeHashExpHistogramValueV1(hh, dp)
-						}, 0)
-						members = append(members, member{idx: idx, group: group})
-						if retryable[idx] {
-							retried[group] = true
-						}
+						})
 					}
 
 				case pmetric.MetricTypeSummary:
 					desc.metricType = MetricTypeSummary
 					for _, dp := range m.Summary().DataPoints().All() {
-						idx++
-						if !candidate[idx] && !retryable[idx] {
-							continue
-						}
-						group := hashMetricPointV1(h, dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), pmetric.NewExemplarSlice(), desc, ensureOrigin(), func(hh hash.Hash) {
+						addPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), pmetric.NewExemplarSlice(), func(hh hash.Hash) {
 							writeHashSummaryValueV1(hh, dp)
-						}, 0)
-						members = append(members, member{idx: idx, group: group})
-						if retryable[idx] {
-							retried[group] = true
-						}
+						})
 					}
 				}
 			}
@@ -1138,7 +1197,7 @@ func PreserveMetricOrdinalPeersForContract(
 
 	out := make([]int, 0, len(members))
 	for _, m := range members {
-		if retryable[m.idx] || retried[m.group] {
+		if retryable[m.idx] || (!m.noPeers && retried[m.group]) {
 			out = append(out, m.idx)
 		}
 	}

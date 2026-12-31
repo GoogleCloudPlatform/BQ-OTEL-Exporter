@@ -9,6 +9,7 @@ package transform // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/int
 
 import (
 	"fmt"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
@@ -45,7 +46,7 @@ type Limits struct {
 	// MaxCollectionSize - 1.
 	MaxCollectionSize int
 	// MaxAttributeKeyBytes bounds one attribute or nested map key, measured in
-	// UTF-8 bytes before encoding.
+	// UTF-8 bytes before encoding (including post-U+FFFD sanitization).
 	MaxAttributeKeyBytes int
 	// MaxValueBytes bounds one string or bytes value (including top-level span
 	// names, span status messages, span event names, and metric names,
@@ -156,14 +157,95 @@ func (v Violation) Error() string {
 	return fmt.Sprintf("%s: %s exceeds limit (%d > %d)", v.Reason, v.FieldPath, v.Actual, v.Limit)
 }
 
-// checkStringBytes enforces MaxValueBytes on a string column (measured in raw
-// UTF-8 bytes before encoding). When OnOversize is "truncate", value-size
-// breaches are deferred to post-offload UTF-8 rune-boundary truncation.
+// sanitizedUTF8Len returns len(strings.ToValidUTF8(s, "\uFFFD")) without
+// allocating. Valid UTF-8 strings return len(s) via utf8.ValidString.
+func sanitizedUTF8Len(s string) int {
+	if utf8.ValidString(s) {
+		return len(s)
+	}
+	n := 0
+	invalid := false
+	for i := 0; i < len(s); {
+		if s[i] < utf8.RuneSelf {
+			n++
+			i++
+			invalid = false
+			continue
+		}
+		_, wid := utf8.DecodeRuneInString(s[i:])
+		if wid == 1 {
+			i++
+			if !invalid {
+				invalid = true
+				n += len("\uFFFD")
+			}
+			continue
+		}
+		invalid = false
+		n += wid
+		i += wid
+	}
+	return n
+}
+
+// exceedsStringLimit reports whether s exceeds maxBytes either as raw bytes
+// or after invalid UTF-8 replacement with U+FFFD (which expands each invalid
+// byte run to 3 bytes). Strings with len(s) <= maxBytes/3 cannot exceed
+// maxBytes even in the worst-case 3x expansion and skip UTF-8 scanning.
+func exceedsStringLimit(s string, maxBytes int) (int, bool) {
+	if maxBytes > 0 && len(s) <= maxBytes/3 {
+		return len(s), false
+	}
+	n := max(len(s), sanitizedUTF8Len(s))
+	return n, n > maxBytes
+}
+
+// effectiveDepthLimits returns l with MaxNestingDepth defaulted to
+// DefaultLimits().MaxNestingDepth when unset (<= 0).
+func effectiveDepthLimits(l Limits) Limits {
+	if l.MaxNestingDepth <= 0 {
+		l.MaxNestingDepth = DefaultLimits().MaxNestingDepth
+	}
+	return l
+}
+
+// effectiveResolveLimits returns l with any unset (<= 0) numeric limit fields
+// populated from DefaultLimits(), preserving configured bounds and OnOversize.
+func effectiveResolveLimits(l Limits) Limits {
+	def := DefaultLimits()
+	if l.MaxAttributeCount <= 0 {
+		l.MaxAttributeCount = def.MaxAttributeCount
+	}
+	if l.MaxEventCount <= 0 {
+		l.MaxEventCount = def.MaxEventCount
+	}
+	if l.MaxLinkCount <= 0 {
+		l.MaxLinkCount = def.MaxLinkCount
+	}
+	if l.MaxNestingDepth <= 0 {
+		l.MaxNestingDepth = def.MaxNestingDepth
+	}
+	if l.MaxCollectionSize <= 0 {
+		l.MaxCollectionSize = def.MaxCollectionSize
+	}
+	if l.MaxAttributeKeyBytes <= 0 {
+		l.MaxAttributeKeyBytes = def.MaxAttributeKeyBytes
+	}
+	if l.MaxValueBytes <= 0 {
+		l.MaxValueBytes = def.MaxValueBytes
+	}
+	return l
+}
+
+// checkStringBytes enforces MaxValueBytes on a string column against both raw
+// bytes and post-U+FFFD sanitized UTF-8 byte length. When OnOversize is
+// "truncate", value-size breaches are deferred to post-offload UTF-8
+// rune-boundary truncation.
 func (l Limits) checkStringBytes(s, path string) *Violation {
 	if l.truncateOversize() {
 		return nil
 	}
-	if n := len(s); n > l.MaxValueBytes {
+	if n, over := exceedsStringLimit(s, l.MaxValueBytes); over {
 		return &Violation{ReasonValueSize, path, l.MaxValueBytes, n}
 	}
 	return nil
@@ -226,8 +308,8 @@ func (l Limits) checkMapMode(m pcommon.Map, path string, checkValueBytes bool) *
 	m.Range(func(k string, v pcommon.Value) bool {
 		// The key is deliberately dropped from the path: it is telemetry
 		// content. The bag name alone tells an operator where to look.
-		if len(k) > l.MaxAttributeKeyBytes {
-			found = &Violation{ReasonAttributeKeySize, path, l.MaxAttributeKeyBytes, len(k)}
+		if n, over := exceedsStringLimit(k, l.MaxAttributeKeyBytes); over {
+			found = &Violation{ReasonAttributeKeySize, path, l.MaxAttributeKeyBytes, n}
 			return false
 		}
 		if found = l.checkValueMode(v, path, 1, checkValueBytes); found != nil {
@@ -273,8 +355,8 @@ func (l Limits) checkValueMode(v pcommon.Value, path string, depth int, checkVal
 		}
 		var found *Violation
 		inner.Range(func(k string, iv pcommon.Value) bool {
-			if len(k) > l.MaxAttributeKeyBytes {
-				found = &Violation{ReasonAttributeKeySize, path, l.MaxAttributeKeyBytes, len(k)}
+			if n, over := exceedsStringLimit(k, l.MaxAttributeKeyBytes); over {
+				found = &Violation{ReasonAttributeKeySize, path, l.MaxAttributeKeyBytes, n}
 				return false
 			}
 			if found = l.checkValueMode(iv, path, depth+1, checkValueBytes); found != nil {

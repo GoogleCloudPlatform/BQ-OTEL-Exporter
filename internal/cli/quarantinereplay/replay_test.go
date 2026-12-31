@@ -5,6 +5,7 @@ package quarantinereplay
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -1288,14 +1289,15 @@ func TestOTLPHTTPSink(t *testing.T) {
 	warning.PartialSuccess().SetErrorMessage("attributes truncated")
 
 	tests := []struct {
-		name          string
-		signal        string
-		script        []scriptedResponse
-		maxAttempts   int
-		wantErr       []string
-		wantPermanent bool
-		wantCalls     int
-		wantDelays    []time.Duration
+		name           string
+		signal         string
+		script         []scriptedResponse
+		maxAttempts    int
+		wantErr        []string
+		wantPermanent  bool
+		wantSplittable bool
+		wantCalls      int
+		wantDelays     []time.Duration
 	}{
 		{
 			name:       "503 then success honors Retry-After",
@@ -1329,12 +1331,13 @@ func TestOTLPHTTPSink(t *testing.T) {
 			wantCalls:     1,
 		},
 		{
-			name:          "413 is permanent",
-			signal:        "traces",
-			script:        []scriptedResponse{{status: 413}},
-			wantErr:       []string{"413"},
-			wantPermanent: true,
-			wantCalls:     1,
+			name:           "413 is splittable and non-permanent",
+			signal:         "traces",
+			script:         []scriptedResponse{{status: 413}},
+			wantErr:        []string{"413"},
+			wantPermanent:  false,
+			wantSplittable: true,
+			wantCalls:      1,
 		},
 		{
 			name:      "401 stops without a retry",
@@ -1514,6 +1517,9 @@ func TestOTLPHTTPSink(t *testing.T) {
 				}
 				if got := isPermanent(err); got != tc.wantPermanent {
 					t.Errorf("isPermanent(%v) = %v, want %v", err, got, tc.wantPermanent)
+				}
+				if got := isSplittableBatch(err); got != tc.wantSplittable {
+					t.Errorf("isSplittableBatch(%v) = %v, want %v", err, got, tc.wantSplittable)
 				}
 			}
 			if got := rc.calls["/otlp/v1/"+tc.signal]; got != tc.wantCalls {
@@ -7246,6 +7252,353 @@ func TestReplayPreservesPriorErrorsOnParseAndReadAborts(t *testing.T) {
 					t.Errorf("err = %q, want substring %q", rerr.Error(), tc.wantParseMsg)
 				}
 			})
+		}
+	})
+}
+
+func TestOTLPHTTP413PreservesCheckpointAndResumes(t *testing.T) {
+	makeLogRecord := func(body string) string {
+		t.Helper()
+		ld := plog.NewLogs()
+		ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr(body)
+		raw, err := (&plog.JSONMarshaler{}).MarshalLogs(ld)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return `{"ingest_time":"2026-10-11T10:00:00Z","signal":"logs","error_code":"OVERSIZE_ROW","raw_payload":` + strconv.Quote(string(raw)) + `}`
+	}
+
+	readBody := func(r *http.Request) ([]byte, int, error) {
+		wire, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, 0, err
+		}
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			gr, err := gzip.NewReader(bytes.NewReader(wire))
+			if err != nil {
+				return nil, len(wire), err
+			}
+			defer func() { _ = gr.Close() }()
+			plain, err := io.ReadAll(gr)
+			return plain, len(wire), err
+		}
+		return wire, len(wire), nil
+	}
+
+	t.Run("default_batch_size_1_preserves_checkpoint_and_recovers_after_limit_raise", func(t *testing.T) {
+		input := makeLogRecord("log-0-"+strings.Repeat("a", 256)) + "\n" +
+			makeLogRecord("log-1-"+strings.Repeat("b", 256)) + "\n"
+
+		var (
+			maxWireBytes atomic.Int64
+			mu           sync.Mutex
+			delivered    []string
+		)
+		maxWireBytes.Store(64)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			plain, wireLen, err := readBody(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if int64(wireLen) > maxWireBytes.Load() {
+				http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			req := plogotlp.NewExportRequest()
+			if err := req.UnmarshalProto(plain); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			for i := 0; i < req.Logs().ResourceLogs().Len(); i++ {
+				sl := req.Logs().ResourceLogs().At(i).ScopeLogs()
+				for j := 0; j < sl.Len(); j++ {
+					lrs := sl.At(j).LogRecords()
+					for k := 0; k < lrs.Len(); k++ {
+						delivered = append(delivered, lrs.At(k).Body().Str())
+					}
+				}
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		sink, err := NewOTLPHTTPSink(srv.URL, OTLPHTTPSinkOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sink.Close()
+
+		ckpt := filepath.Join(t.TempDir(), "http-413-batch1.ckpt")
+		opts := Options{
+			BatchSize:  DefaultBatchSize,
+			Checkpoint: &CheckpointConfig{Path: ckpt, Source: "file:http-413-batch1"},
+		}
+		sum1, err1 := Replay(context.Background(), strings.NewReader(input), sink, opts)
+		if err1 == nil {
+			t.Fatalf("run 1 succeeded (%+v), want HTTP 413 stop error", sum1)
+		}
+		if sum1.ReplayedLogs != 0 || sum1.FailedExport != 1 {
+			t.Fatalf("run 1 sum = %+v, want ReplayedLogs=0 FailedExport=1 (stop at record 0)", sum1)
+		}
+		if _, statErr := os.Stat(ckpt); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("run 1 wrote checkpoint %q (statErr=%v), want untouched on HTTP 413", ckpt, statErr)
+		}
+
+		// Raising the receiver body limit recovers both records on resume.
+		maxWireBytes.Store(64 * 1024)
+		sum2, err2 := Replay(context.Background(), strings.NewReader(input), sink, opts)
+		if err2 != nil {
+			t.Fatalf("run 2 failed: %v (sum=%+v)", err2, sum2)
+		}
+		if sum2.ReplayedLogs != 2 || sum2.SkippedCheckpointed != 0 || sum2.FailedExport != 0 {
+			t.Fatalf("run 2 sum = %+v, want ReplayedLogs=2 SkippedCheckpointed=0 FailedExport=0", sum2)
+		}
+		mu.Lock()
+		got := slices.Clone(delivered)
+		mu.Unlock()
+		if len(got) != 2 || !strings.HasPrefix(got[0], "log-0-") || !strings.HasPrefix(got[1], "log-1-") {
+			t.Fatalf("delivered = %v, want [log-0-... log-1-...]", got)
+		}
+	})
+
+	t.Run("default_batch_size_1_recovers_on_resume_with_gzip", func(t *testing.T) {
+		input := makeLogRecord("gzip-rec-"+strings.Repeat("z", 2048)) + "\n"
+		const wireLimit = 256
+
+		var delivered atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			plain, wireLen, err := readBody(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if wireLen > wireLimit {
+				http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			req := plogotlp.NewExportRequest()
+			if err := req.UnmarshalProto(plain); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			delivered.Add(int64(req.Logs().LogRecordCount()))
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		plainSink, err := NewOTLPHTTPSink(srv.URL, OTLPHTTPSinkOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer plainSink.Close()
+
+		ckpt := filepath.Join(t.TempDir(), "http-413-gzip.ckpt")
+		opts := Options{
+			BatchSize:  DefaultBatchSize,
+			Checkpoint: &CheckpointConfig{Path: ckpt, Source: "file:http-413-gzip"},
+		}
+		if _, err := Replay(context.Background(), strings.NewReader(input), plainSink, opts); err == nil {
+			t.Fatal("uncompressed run succeeded, want HTTP 413")
+		}
+		if _, statErr := os.Stat(ckpt); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("uncompressed 413 wrote checkpoint (statErr=%v), want untouched", statErr)
+		}
+
+		gzipSink, err := NewOTLPHTTPSink(srv.URL, OTLPHTTPSinkOptions{Compression: OTLPCompressionGzip})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer gzipSink.Close()
+
+		sum, err := Replay(context.Background(), strings.NewReader(input), gzipSink, opts)
+		if err != nil || sum.ReplayedLogs != 1 || sum.SkippedCheckpointed != 0 || delivered.Load() != 1 {
+			t.Fatalf("gzip resume = (%+v, %v, delivered=%d), want ReplayedLogs=1 SkippedCheckpointed=0 delivered=1", sum, err, delivered.Load())
+		}
+	})
+
+	t.Run("bisected_multi_record_batch_stops_at_single_413_without_advancing_checkpoint", func(t *testing.T) {
+		names := []string{
+			"s0",
+			"s1",
+			"s2-" + strings.Repeat("x", 1024),
+			"s3",
+		}
+		input := buildNamedSpanRecordsJSONL(t, names)
+
+		var (
+			maxWireBytes atomic.Int64
+			mu           sync.Mutex
+			delivered    []string
+		)
+		maxWireBytes.Store(400)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			plain, wireLen, err := readBody(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if int64(wireLen) > maxWireBytes.Load() {
+				http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			req := ptraceotlp.NewExportRequest()
+			if err := req.UnmarshalProto(plain); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			delivered = append(delivered, extractSpanNames(req.Traces())...)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		sink, err := NewOTLPHTTPSink(srv.URL, OTLPHTTPSinkOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sink.Close()
+
+		ckpt := filepath.Join(t.TempDir(), "http-413-bisect.ckpt")
+		opts := Options{
+			BatchSize:  4,
+			Checkpoint: &CheckpointConfig{Path: ckpt, Source: "file:http-413-bisect"},
+		}
+		sum1, err1 := Replay(context.Background(), strings.NewReader(input), sink, opts)
+		if err1 == nil {
+			t.Fatalf("run 1 succeeded (%+v), want HTTP 413 stop on single oversized record s2", sum1)
+		}
+		if sum1.ReplayedSpans != 2 || sum1.FailedExport != 1 {
+			t.Fatalf("run 1 sum = %+v, want ReplayedSpans=2 (s0,s1) FailedExport=1 (s2)", sum1)
+		}
+
+		maxWireBytes.Store(64 * 1024)
+		sum2, err2 := Replay(context.Background(), strings.NewReader(input), sink, opts)
+		if err2 != nil {
+			t.Fatalf("run 2 failed: %v (sum=%+v)", err2, sum2)
+		}
+		if sum2.SkippedCheckpointed != 2 || sum2.ReplayedSpans != 2 || sum2.FailedExport != 0 {
+			t.Fatalf("run 2 sum = %+v, want SkippedCheckpointed=2 ReplayedSpans=2 FailedExport=0", sum2)
+		}
+		mu.Lock()
+		got := slices.Clone(delivered)
+		mu.Unlock()
+		if !slices.Equal(got, names) {
+			t.Fatalf("delivered = %v, want %v (no loss and no duplicates)", got, names)
+		}
+	})
+}
+
+func TestFilterValidateAndTimeWindowBoundaries(t *testing.T) {
+	t10 := time.Date(2026, 10, 11, 10, 0, 0, 0, time.UTC)
+	t11 := time.Date(2026, 10, 11, 11, 0, 0, 0, time.UTC)
+	plus2 := time.FixedZone("UTC+2", 2*3600)
+
+	for _, tc := range []struct {
+		name    string
+		filter  Filter
+		wantErr bool
+	}{
+		{name: "empty", filter: Filter{}, wantErr: false},
+		{name: "since_only", filter: Filter{Since: t10}, wantErr: false},
+		{name: "until_only", filter: Filter{Until: t10}, wantErr: false},
+		{name: "since_before_until", filter: Filter{Since: t10, Until: t11}, wantErr: false},
+		{name: "since_equal_until_utc", filter: Filter{Since: t10, Until: t10}, wantErr: false},
+		{name: "since_equal_until_cross_tz", filter: Filter{Since: t10, Until: t10.In(plus2)}, wantErr: false},
+		{name: "since_after_until_utc", filter: Filter{Since: t11, Until: t10}, wantErr: true},
+		{name: "since_after_until_cross_tz", filter: Filter{Since: t10.Add(time.Second), Until: t10.In(plus2)}, wantErr: true},
+	} {
+		t.Run("validate/"+tc.name, func(t *testing.T) {
+			err := tc.filter.Validate()
+			if tc.wantErr && err == nil {
+				t.Fatalf("Filter.Validate() = nil, want error for %+v", tc.filter)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Filter.Validate() = %v, want nil for %+v", err, tc.filter)
+			}
+		})
+	}
+
+	raw := sampleSpanJSON(t, "boundary-span")
+	input := `{"ingest_time":"2026-10-11T10:00:00Z","signal":"spans","error_code":"ROW_ERROR","raw_payload":` + strconv.Quote(raw) + "}\n" +
+		`{"ingest_time":"2026-10-11T10:00:01Z","signal":"spans","error_code":"ROW_ERROR","raw_payload":` + strconv.Quote(raw) + "}\n"
+
+	t.Run("Replay_rejects_inverted_window_before_checkpoint_or_export", func(t *testing.T) {
+		var calls int
+		sink := &channelSignalSink{
+			onTrace: func(ptrace.Traces) error {
+				calls++
+				return nil
+			},
+		}
+		ckpt := filepath.Join(t.TempDir(), "inverted.ckpt")
+		sum, err := Replay(context.Background(), strings.NewReader(input), sink, Options{
+			Filter:     Filter{Since: t11, Until: t10},
+			Checkpoint: &CheckpointConfig{Path: ckpt, Source: "file:inv"},
+		})
+		if err == nil || !strings.Contains(err.Error(), "since") || !strings.Contains(err.Error(), "until") {
+			t.Fatalf("Replay(inverted) = (%+v, %v), want invalid time window error", sum, err)
+		}
+		if calls != 0 {
+			t.Fatalf("sink calls = %d, want 0", calls)
+		}
+		if _, statErr := os.Stat(ckpt); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("inverted window touched checkpoint %q (statErr=%v)", ckpt, statErr)
+		}
+	})
+
+	t.Run("Replay_accepts_since_equal_until_inclusive", func(t *testing.T) {
+		var gotSpans int
+		sink := &channelSignalSink{
+			onTrace: func(td ptrace.Traces) error {
+				gotSpans += td.SpanCount()
+				return nil
+			},
+		}
+		sum, err := Replay(context.Background(), strings.NewReader(input), sink, Options{
+			Filter: Filter{Since: t10, Until: t10},
+		})
+		if err != nil {
+			t.Fatalf("Replay(Since==Until) error = %v", err)
+		}
+		if sum.ReplayedSpans != 1 || sum.SkippedFiltered != 1 || gotSpans != 1 {
+			t.Fatalf("sum=%+v gotSpans=%d, want ReplayedSpans=1 SkippedFiltered=1", sum, gotSpans)
+		}
+	})
+
+	t.Run("ReplayBigQuery_rejects_inverted_window_before_network_or_checkpoint", func(t *testing.T) {
+		var requests atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			requests.Add(1)
+			http.Error(w, "unexpected BigQuery request", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		ckpt := filepath.Join(t.TempDir(), "bq-inverted.ckpt")
+		sum, err := ReplayBigQuery(
+			context.Background(),
+			BigQuerySource{Project: "p", Dataset: "d"},
+			NewNopSink(),
+			Options{
+				Filter:     Filter{Since: t11, Until: t10},
+				Checkpoint: &CheckpointConfig{Path: ckpt, Source: "bigquery:p.d.otel_quarantine"},
+			},
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err == nil || !strings.Contains(err.Error(), "since") || !strings.Contains(err.Error(), "until") {
+			t.Fatalf("ReplayBigQuery(inverted) = (%+v, %v), want invalid time window error", sum, err)
+		}
+		if requests.Load() != 0 {
+			t.Fatalf("BigQuery HTTP requests = %d, want 0", requests.Load())
+		}
+		if _, statErr := os.Stat(ckpt); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("ReplayBigQuery(inverted) touched checkpoint %q (statErr=%v)", ckpt, statErr)
 		}
 	})
 }

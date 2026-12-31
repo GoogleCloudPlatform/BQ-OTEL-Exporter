@@ -162,6 +162,9 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		}
 		filter.Until = t
 	}
+	if err := filter.Validate(); err != nil {
+		return usage("%v", err)
+	}
 
 	bqMode := *bqProject != "" || *bqDataset != ""
 	switch {

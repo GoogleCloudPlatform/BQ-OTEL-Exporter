@@ -3815,6 +3815,7 @@ type mode0200ProbeTB interface {
 	Fatalf(format string, args ...any)
 }
 
+// requireMode0200Unreadable skips when a mode 0200 file remains readable (e.g. CAP_DAC_OVERRIDE) and fails on non-fs.ErrPermission errors.
 func requireMode0200Unreadable(t *testing.T, path string) {
 	t.Helper()
 	checkMode0200Unreadable(t, path, os.ReadFile)
@@ -3960,4 +3961,124 @@ func TestCheckMode0200Unreadable(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInvertedSinceUntilPreservesOutputAndBoundary(t *testing.T) {
+	tmpDir := t.TempDir()
+	inPath := filepath.Join(tmpDir, "in.jsonl")
+	raw := spanPayload(t, "window-span")
+	input := `{"ingest_time":"2026-10-11T10:00:00Z","signal":"spans","error_code":"ROW_ERROR","raw_payload":` + strconvQuote(raw) + "}\n" +
+		`{"ingest_time":"2026-10-11T10:00:01Z","signal":"spans","error_code":"ROW_ERROR","raw_payload":` + strconvQuote(raw) + "}\n"
+	if err := os.WriteFile(inPath, []byte(input), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const sentinel = "{\"keep\":true}\n"
+
+	for _, tc := range []struct {
+		name  string
+		since string
+		until string
+	}{
+		{name: "same_tz_inverted", since: "2026-10-11T12:00:00Z", until: "2026-10-11T11:00:00Z"},
+		{name: "cross_tz_inverted", since: "2026-10-11T12:00:01Z", until: "2026-10-11T14:00:00+02:00"},
+	} {
+		t.Run("file_mode/"+tc.name, func(t *testing.T) {
+			outPath := filepath.Join(tmpDir, tc.name+".jsonl")
+			if err := os.WriteFile(outPath, []byte(sentinel), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			code := run([]string{
+				"-input", inPath,
+				"-output", outPath,
+				"-since", tc.since,
+				"-until", tc.until,
+			}, strings.NewReader(""), &stdout, &stderr)
+			if code != 2 {
+				t.Fatalf("run() = %d, want 2 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("stdout = %q, want empty", stdout.String())
+			}
+			if !strings.Contains(stderr.String(), "since") || !strings.Contains(stderr.String(), "until") {
+				t.Errorf("stderr = %q, want time window error mentioning since and until", stderr.String())
+			}
+			got, err := os.ReadFile(outPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != sentinel {
+				t.Fatalf("existing -output mutated to %q, want preserved %q", string(got), sentinel)
+			}
+		})
+	}
+
+	t.Run("bq_mode_inverted_exits_2_and_preserves_output", func(t *testing.T) {
+		outPath := filepath.Join(tmpDir, "bq-keep.jsonl")
+		if err := os.WriteFile(outPath, []byte(sentinel), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var (
+			mu      sync.Mutex
+			bqCalls int
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			bqCalls++
+			mu.Unlock()
+			http.Error(w, "unexpected request", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"-bq-project", "p",
+			"-bq-dataset", "d",
+			"-bigquery-endpoint", srv.URL,
+			"-output", outPath,
+			"-since", "2026-10-11T12:00:00Z",
+			"-until", "2026-10-11T11:00:00Z",
+		}, strings.NewReader(""), &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("run(bq inverted) = %d, want 2 (stderr=%q)", code, stderr.String())
+		}
+		mu.Lock()
+		gotCalls := bqCalls
+		mu.Unlock()
+		if gotCalls != 0 {
+			t.Fatalf("bqCalls = %d, want 0", gotCalls)
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != sentinel {
+			t.Fatalf("existing -output mutated to %q, want preserved %q", string(got), sentinel)
+		}
+	})
+
+	t.Run("since_equal_until_matches_exact_timestamp", func(t *testing.T) {
+		outPath := filepath.Join(tmpDir, "exact.jsonl")
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"-input", inPath,
+			"-output", outPath,
+			"-since", "2026-10-11T10:00:00Z",
+			"-until", "2026-10-11T10:00:00Z",
+		}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("run(Since==Until) = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "replayed_spans=1") || !strings.Contains(stderr.String(), "skipped_filtered=1") {
+			t.Errorf("stderr = %q, want replayed_spans=1 and skipped_filtered=1", stderr.String())
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(got), "window-span") {
+			t.Errorf("output = %q, want replayed window-span", string(got))
+		}
+	})
 }

@@ -5863,6 +5863,9 @@ func TestFaultHandlerContext(t *testing.T) {
 			if !called {
 				t.Fatal("expected onCollectorRestart handler to be called")
 			}
+			if err := phaseCtx.Err(); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("phaseCtx.Err() = %v, want context.DeadlineExceeded before independent HTTP timeout", err)
+			}
 			got := runner.FirstError()
 			if got == nil || !errors.Is(got, context.DeadlineExceeded) {
 				t.Fatalf("FirstError() = %v, want wrapped independent HTTP context.DeadlineExceeded", got)

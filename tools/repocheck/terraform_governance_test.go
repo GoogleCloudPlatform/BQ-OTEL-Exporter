@@ -7,6 +7,8 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -17,6 +19,7 @@ import (
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"gopkg.in/yaml.v3"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/validate"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
@@ -199,7 +202,11 @@ func TestTerraformColumnSecurityVariablesAndResources(t *testing.T) {
 	if strings.Contains(mainTF, "policyTags") {
 		t.Error("main.tf attaches a policy tag other than through local.sensitive_column")
 	}
-	goSchemas := terraformTableSchemas(t)
+	goSchemasByVersion := map[string]map[string]bq.Schema{
+		"1.0.0": terraformTableSchemasForContract(t, schema.ContractV1),
+		"1.1.0": terraformTableSchemasForContract(t, schema.ContractV1_1),
+	}
+	goSchemas := goSchemasByVersion["1.0.0"]
 	merged := regexp.MustCompile(`(?m)^( +)merge\(\{ name = "(\w+)", type = "(\w+)", mode = "(\w+)" \}, local\.sensitive_column\),$`)
 	record := regexp.MustCompile(`(?m)^      name = "(\w+)"$`)
 	attached := 0
@@ -228,6 +235,7 @@ func TestTerraformColumnSecurityVariablesAndResources(t *testing.T) {
 				t.Errorf("main.tf %s tags %s, a %s %s column; only a scalar STRING column takes the tag", table, path, mode, typ)
 			}
 			checkTaggableColumn(t, table, goSchemas[table], path)
+			checkTaggableColumn(t, table, goSchemasByVersion["1.1.0"][table], path)
 		}
 		slices.Sort(got)
 		if !slices.Equal(got, want) {
@@ -242,13 +250,15 @@ func TestTerraformColumnSecurityVariablesAndResources(t *testing.T) {
 		{"v_otel_spans_redacted", "otel_spans"},
 		{"v_otel_logs_redacted", "otel_logs"},
 	} {
-		query := testsupport.FirstCapture(`(?s)\n    query\s+=\s+<<-EOT\n(.*?)\n\s*EOT\n`,
-			testsupport.TerraformBlock(governance, `resource "google_bigquery_table" "`+view.resource+`"`))
-		if query == "" {
+		viewBlock := testsupport.TerraformBlock(governance, `resource "google_bigquery_table" "`+view.resource+`"`)
+		query, ok := testsupport.TerraformHeredocAttribute(viewBlock, "query")
+		if !ok || query == "" {
 			t.Errorf("governance.tf %s has no view query", view.resource)
 			continue
 		}
-		checkRedactedViewQuery(t, view.resource, view.table, query, goSchemas[view.table])
+		for _, schemaVersion := range []string{"1.0.0", "1.1.0"} {
+			checkRedactedViewQuery(t, view.resource, view.table, query, schemaVersion, goSchemasByVersion[schemaVersion][view.table])
+		}
 	}
 }
 
@@ -365,15 +375,15 @@ func hasAll(args, want []string) bool {
 	return true
 }
 
-// terraformTableSchemas returns the exporter's schema of each table main.tf
-// provisions, which main.tf matches.
-func terraformTableSchemas(t *testing.T) map[string]bq.Schema {
+// terraformTableSchemasForContract returns the exporter's schema of each table
+// main.tf provisions for schema contract c.
+func terraformTableSchemasForContract(t *testing.T, c schema.Contract) map[string]bq.Schema {
 	t.Helper()
 	return map[string]bq.Schema{
-		"otel_spans":      testsupport.MustBigQuerySchema(t, schema.SpansTableSchema()),
-		"otel_logs":       testsupport.MustBigQuerySchema(t, schema.LogsTableSchema()),
-		"otel_metrics":    testsupport.MustBigQuerySchema(t, schema.MetricsTableSchema()),
-		"otel_quarantine": testsupport.MustBigQuerySchema(t, schema.QuarantineTableSchema()),
+		"otel_spans":      testsupport.MustBigQuerySchema(t, schema.SpansTableSchemaForContract(c)),
+		"otel_logs":       testsupport.MustBigQuerySchema(t, schema.LogsTableSchemaForContract(c)),
+		"otel_metrics":    testsupport.MustBigQuerySchema(t, schema.MetricsTableSchemaForContract(c)),
+		"otel_quarantine": testsupport.MustBigQuerySchema(t, schema.QuarantineTableSchemaForContract(c)),
 	}
 }
 
@@ -400,20 +410,33 @@ func checkTaggableColumn(t *testing.T, table string, s bq.Schema, path string) {
 	}
 }
 
-// checkRedactedViewQuery fails the test unless query, the query of the
-// redacted view of table, reads the table's dedup view and returns every
-// column of the table but events, links, and object_refs, which it leaves
-// out, with each tagged column and each JSON column, in records too, read as
-// NULL of its type and every other column as stored. Its select list names
-// no column the table does not have.
-func checkRedactedViewQuery(t *testing.T, view, table, query string, s bq.Schema) {
+// checkRedactedViewQuery fails the test unless rawQuery, rendered for
+// schemaVersion, reads the table's dedup view and returns every column of the
+// table for that schema contract except events, links, and object_refs (which
+// it leaves out), with each tagged column and each JSON column, in records
+// too, read as NULL of its type and every other column as stored. Its select
+// list names no column the table does not have and has valid comma separation.
+func checkRedactedViewQuery(t *testing.T, view, table, rawQuery, schemaVersion string, s bq.Schema) {
 	t.Helper()
+	for _, p := range redactedViewQueryProblems(view, table, rawQuery, schemaVersion, s) {
+		t.Error(p)
+	}
+}
+
+func redactedViewQueryProblems(view, table, rawQuery, schemaVersion string, s bq.Schema) []string {
+	label := fmt.Sprintf("%s (schema_version=%s)", view, schemaVersion)
+	query, evalErr := evalTerraformSchemaVersionTernary("google_bigquery_table."+view, rawQuery, schemaVersion)
+	if evalErr != "" {
+		return []string{evalErr}
+	}
+
+	var problems []string
 	if !strings.Contains(query, "google_bigquery_table."+table+"_dedup.table_id") ||
 		strings.Contains(query, "google_bigquery_table."+table+".table_id") {
-		t.Errorf("%s does not read %s_dedup alone:\n%s", view, table, query)
+		problems = append(problems, fmt.Sprintf("%s does not read %s_dedup alone:\n%s", label, table, query))
 	}
 	if strings.Contains(query, "*") {
-		t.Errorf("%s selects a wildcard, which would return a tagged or JSON column:\n%s", view, query)
+		problems = append(problems, fmt.Sprintf("%s selects a wildcard, which would return a tagged or JSON column:\n%s", label, query))
 	}
 	tagged := map[string]bool{}
 	for _, path := range terraformSensitiveColumns[table] {
@@ -430,7 +453,7 @@ func checkRedactedViewQuery(t *testing.T, view, table, query string, s bq.Schema
 			switch {
 			case prefix == "" && slices.Contains(omitted, f.Name):
 				if regexp.MustCompile(`\b` + f.Name + `\b`).MatchString(query) {
-					t.Errorf("%s reads %s, which it must leave out", view, f.Name)
+					problems = append(problems, fmt.Sprintf("%s reads %s, which it must leave out", label, f.Name))
 				}
 			case f.Type == bq.JSONFieldType:
 				nulled[f.Name] = "JSON"
@@ -438,16 +461,16 @@ func checkRedactedViewQuery(t *testing.T, view, table, query string, s bq.Schema
 				nulled[f.Name] = "STRING"
 			case f.Type == bq.RecordFieldType:
 				if !strings.Contains(query, ") AS "+f.Name+",") {
-					t.Errorf("%s does not rebuild the record %s", view, f.Name)
+					problems = append(problems, fmt.Sprintf("%s does not rebuild the record %s", label, f.Name))
 				}
 				walk(path+".", f.Schema)
 			case prefix == "":
 				if !regexp.MustCompile(`(?m)^\s*` + f.Name + `,?$`).MatchString(query) {
-					t.Errorf("%s does not return %s as stored", view, f.Name)
+					problems = append(problems, fmt.Sprintf("%s does not return %s as stored", label, f.Name))
 				}
 			default:
 				if !strings.Contains(query, path+" AS "+f.Name) {
-					t.Errorf("%s does not return %s as stored", view, path)
+					problems = append(problems, fmt.Sprintf("%s does not return %s as stored", label, path))
 				}
 			}
 		}
@@ -457,7 +480,7 @@ func checkRedactedViewQuery(t *testing.T, view, table, query string, s bq.Schema
 		null := regexp.MustCompile(`CAST\(NULL AS ` + typ + `\) AS ` + name + `\b`)
 		mentions := regexp.MustCompile(`\b`+name+`\b`).FindAllStringIndex(query, -1)
 		if nulls := null.FindAllStringIndex(query, -1); len(nulls) == 0 || len(nulls) != len(mentions) {
-			t.Errorf("%s mentions %s %d times, but returns it as CAST(NULL AS %s) %d times:\n%s", view, name, len(mentions), typ, len(nulls), query)
+			problems = append(problems, fmt.Sprintf("%s mentions %s %d times, but returns it as CAST(NULL AS %s) %d times:\n%s", label, name, len(mentions), typ, len(nulls), query))
 		}
 	}
 	known := map[string]bool{}
@@ -469,15 +492,365 @@ func checkRedactedViewQuery(t *testing.T, view, table, query string, s bq.Schema
 		}
 	}
 	collect(s)
-	selectList := query
-	if loc := regexp.MustCompile(`(?m)^\s*FROM\s`).FindStringIndex(query); loc != nil {
-		selectList = query[:loc[0]]
+	fromLoc := regexp.MustCompile(`(?m)^\s*FROM\s`).FindStringIndex(query)
+	if fromLoc == nil {
+		problems = append(problems, fmt.Sprintf("%s has no FROM clause:\n%s", label, query))
+		return problems
+	}
+	selectList := query[:fromLoc[0]]
+	if strings.Contains(selectList, "${") {
+		problems = append(problems, fmt.Sprintf("%s contains unexpanded Terraform interpolation in SELECT list:\n%s", label, selectList))
 	}
 	for _, word := range regexp.MustCompile(`\w+`).FindAllString(selectList, -1) {
 		if !known[word] && !slices.Contains([]string{"SELECT", "STRUCT", "CAST", "NULL", "AS", "STRING", "JSON"}, word) {
-			t.Errorf("%s names %s, which the exporter's %s schema does not have", view, word, table)
+			problems = append(problems, fmt.Sprintf("%s names %s, which the exporter's %s schema does not have", label, word, table))
 		}
 	}
+
+	// Verify comma separation across top-level SELECT expressions so conditional
+	// v1.1.0 columns cannot miss a comma or leave a trailing comma before FROM.
+	var topLevelEnds []string
+	depth := 0
+	sawSelect := false
+	for _, rawLine := range strings.Split(selectList, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if !sawSelect {
+			if line != "SELECT" {
+				problems = append(problems, fmt.Sprintf("%s select list must start with SELECT, got %q", label, line))
+			}
+			sawSelect = true
+			continue
+		}
+		depth += strings.Count(line, "(") - strings.Count(line, ")")
+		if depth < 0 {
+			problems = append(problems, fmt.Sprintf("%s has unbalanced parentheses near %q", label, line))
+			break
+		}
+		if depth == 0 {
+			topLevelEnds = append(topLevelEnds, line)
+		}
+	}
+	if depth != 0 {
+		problems = append(problems, fmt.Sprintf("%s has unclosed parentheses in SELECT list", label))
+	}
+	for i, line := range topLevelEnds {
+		isLast := i == len(topLevelEnds)-1
+		if !isLast && !strings.HasSuffix(line, ",") {
+			problems = append(problems, fmt.Sprintf("%s missing comma after SELECT item %q", label, line))
+		}
+		if isLast && strings.HasSuffix(line, ",") {
+			problems = append(problems, fmt.Sprintf("%s has trailing comma before FROM on %q", label, line))
+		}
+	}
+	return problems
+}
+
+func TestRedactedViewQuerySchemaVersionContractRejectsMutations(t *testing.T) {
+	governance := testsupport.ReadRepoText(t, "deploy/terraform/governance.tf")
+	schemasByVer := map[string]map[string]bq.Schema{
+		"1.0.0": terraformTableSchemasForContract(t, schema.ContractV1),
+		"1.1.0": terraformTableSchemasForContract(t, schema.ContractV1_1),
+	}
+
+	for _, view := range []struct {
+		resource string
+		table    string
+		tailCol  string
+	}{
+		{"v_otel_spans_redacted", "otel_spans", "dropped_links_count"},
+		{"v_otel_logs_redacted", "otel_logs", "insert_id"},
+	} {
+		viewBlock := testsupport.TerraformBlock(governance, `resource "google_bigquery_table" "`+view.resource+`"`)
+		rawQuery, ok := testsupport.TerraformHeredocAttribute(viewBlock, "query")
+		if !ok || rawQuery == "" {
+			t.Fatalf("governance.tf %s missing query heredoc", view.resource)
+		}
+		orig := view.tailCol + `${var.schema_version == "1.1.0" ? ",\n  is_truncated" : ""}`
+		if !strings.Contains(rawQuery, orig) {
+			t.Fatalf("governance.tf %s missing expected v1.1.0 ternary %q", view.resource, orig)
+		}
+
+		cases := []struct {
+			name          string
+			repl          string
+			schemaVersion string
+			wantSub       string
+		}{
+			{
+				name:          "omits_is_truncated_in_v1_1",
+				repl:          view.tailCol,
+				schemaVersion: "1.1.0",
+				wantSub:       "does not return is_truncated as stored",
+			},
+			{
+				name:          "unconditionally_projects_is_truncated_in_v1_0",
+				repl:          view.tailCol + ",\n        is_truncated",
+				schemaVersion: "1.0.0",
+				wantSub:       "names is_truncated, which the exporter's " + view.table + " schema does not have",
+			},
+			{
+				name:          "missing_comma_before_is_truncated_in_v1_1",
+				repl:          view.tailCol + `${var.schema_version == "1.1.0" ? "\n  is_truncated" : ""}`,
+				schemaVersion: "1.1.0",
+				wantSub:       "missing comma after SELECT item",
+			},
+			{
+				name:          "trailing_comma_after_is_truncated_in_v1_1",
+				repl:          view.tailCol + `${var.schema_version == "1.1.0" ? ",\n  is_truncated," : ""}`,
+				schemaVersion: "1.1.0",
+				wantSub:       "trailing comma before FROM",
+			},
+			{
+				name:          "unrecognized_interpolation_rejected",
+				repl:          view.tailCol + `${var.schema_version == "1.2.0" ? ",\n  is_truncated" : ""}`,
+				schemaVersion: "1.1.0",
+				wantSub:       "unexpanded Terraform interpolation",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(view.resource+"/"+tc.name, func(t *testing.T) {
+				mutated := strings.Replace(rawQuery, orig, tc.repl, 1)
+				if mutated == rawQuery {
+					t.Fatalf("mutation %s did not alter query", tc.name)
+				}
+				got := redactedViewQueryProblems(view.resource, view.table, mutated, tc.schemaVersion, schemasByVer[tc.schemaVersion][view.table])
+				if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, tc.wantSub) }) {
+					t.Fatalf("redactedViewQueryProblems(%s) = %v, want substring %q", tc.name, got, tc.wantSub)
+				}
+			})
+		}
+	}
+}
+
+func parseTerraformStringListAttr(block, attr string) ([]string, bool) {
+	code := terraformCode(block)
+	code = regexp.MustCompile(`(?m)^\s*//.*\n`).ReplaceAllString(code, "")
+	m := regexp.MustCompile(`(?s)\b` + regexp.QuoteMeta(attr) + `\s*=\s*\[([^\]]*)\]`).FindStringSubmatch(code)
+	if m == nil {
+		return nil, false
+	}
+	var out []string
+	for _, sm := range regexp.MustCompile(`"([^"]+)"`).FindAllStringSubmatch(m[1], -1) {
+		out = append(out, sm[1])
+	}
+	return out, true
+}
+
+func loadAutoCreatePermissionsForConfig(t *testing.T, autoCreateYAML string) []string {
+	t.Helper()
+	cfgPath := filepath.Join(t.TempDir(), "collector.yaml")
+	content := "exporters:\n  bigquery:\n    project: test-project\n    dataset: otel\n    auto_create:\n" + autoCreateYAML
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("writing temp collector config: %v", err)
+	}
+	settings, err := validate.LoadExporterSettings(cfgPath, "")
+	if err != nil {
+		t.Fatalf("LoadExporterSettings: %v", err)
+	}
+	perms, err := settings.AutoCreatePermissions()
+	if err != nil {
+		t.Fatalf("AutoCreatePermissions: %v", err)
+	}
+	return perms
+}
+
+func terraformAutoCreateRoleProblems(mainTF string, allAutoCreatePerms, tvfOnlyPerms []string) []string {
+	var problems []string
+
+	writerBlock := testsupport.TerraformBlock(mainTF, `resource "google_project_iam_custom_role" "otel_collector_writer"`)
+	if writerBlock == "" {
+		problems = append(problems, `main.tf missing resource "google_project_iam_custom_role" "otel_collector_writer"`)
+	}
+	provBlock := testsupport.TerraformBlock(mainTF, `resource "google_project_iam_custom_role" "otel_collector_provisioner"`)
+	if provBlock == "" {
+		problems = append(problems, `main.tf missing resource "google_project_iam_custom_role" "otel_collector_provisioner"`)
+	}
+	provBinding := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_dataset_iam_member" "otel_collector_provisioner"`)
+	if provBinding == "" {
+		problems = append(problems, `main.tf missing resource "google_bigquery_dataset_iam_member" "otel_collector_provisioner"`)
+	}
+	jobsBlock := testsupport.TerraformBlock(mainTF, `resource "google_project_iam_custom_role" "otel_collector_jobs"`)
+	if jobsBlock == "" {
+		problems = append(problems, `main.tf missing resource "google_project_iam_custom_role" "otel_collector_jobs"`)
+	}
+	if len(problems) > 0 {
+		return problems
+	}
+
+	const wantGate = "var.grant_auto_create ? 1 : 0"
+	for _, gated := range []struct {
+		name  string
+		block string
+	}{
+		{"otel_collector_provisioner role", provBlock},
+		{"otel_collector_provisioner dataset binding", provBinding},
+		{"otel_collector_jobs role", jobsBlock},
+	} {
+		if got := testsupport.TerraformAttribute(gated.block, "count"); got != wantGate {
+			problems = append(problems, fmt.Sprintf("main.tf %s count = %q, want %q", gated.name, got, wantGate))
+		}
+	}
+
+	writerPerms, ok := parseTerraformStringListAttr(writerBlock, "permissions")
+	if !ok {
+		problems = append(problems, "main.tf otel_collector_writer missing permissions list")
+	}
+	provPerms, ok := parseTerraformStringListAttr(provBlock, "permissions")
+	if !ok {
+		problems = append(problems, "main.tf otel_collector_provisioner missing permissions list")
+	}
+	jobsPerms, ok := parseTerraformStringListAttr(jobsBlock, "permissions")
+	if !ok {
+		problems = append(problems, "main.tf otel_collector_jobs missing permissions list")
+	}
+	if len(problems) > 0 {
+		return problems
+	}
+
+	requiredSet := slices.Clone(allAutoCreatePerms)
+	for _, p := range tvfOnlyPerms {
+		if !slices.Contains(requiredSet, p) {
+			requiredSet = append(requiredSet, p)
+		}
+	}
+
+	for _, p := range requiredSet {
+		if slices.Contains(writerPerms, p) {
+			problems = append(problems, fmt.Sprintf("otel_collector_writer must not grant opt-in auto_create permission %q", p))
+		}
+		if p == "bigquery.jobs.create" {
+			if !slices.Contains(jobsPerms, p) {
+				problems = append(problems, fmt.Sprintf("otel_collector_jobs missing required project-scoped permission %q", p))
+			}
+			if slices.Contains(provPerms, p) {
+				problems = append(problems, fmt.Sprintf("otel_collector_provisioner must not grant project-scoped %q", p))
+			}
+			continue
+		}
+		if !slices.Contains(provPerms, p) {
+			problems = append(problems, fmt.Sprintf("otel_collector_provisioner missing required auto_create permission %q", p))
+		}
+	}
+	if slices.Contains(provPerms, "bigquery.datasets.create") || slices.Contains(jobsPerms, "bigquery.datasets.create") {
+		problems = append(problems, "Terraform auto_create roles must not grant bigquery.datasets.create (module provisions dataset)")
+	}
+	return problems
+}
+
+// TestTerraformAutoCreateProvisionerPermissionsContract verifies that when
+// grant_auto_create = true, deploy/terraform/main.tf's otel_collector_provisioner
+// and otel_collector_jobs custom roles grant every BigQuery permission required
+// by the exporter's dataset-scoped auto_create options (including
+// auto_create.companion_tvfs: bigquery.routines.{create,get,update}) while
+// keeping otel_collector_writer free of opt-in auto_create permissions.
+func TestTerraformAutoCreateProvisionerPermissionsContract(t *testing.T) {
+	mainTF := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
+
+	allAutoCreatePerms := loadAutoCreatePermissionsForConfig(t,
+		"      dataset: false\n"+
+			"      tables: true\n"+
+			"      companion_views: true\n"+
+			"      search_indexes: true\n"+
+			"      companion_tvfs: true\n",
+	)
+	tvfOnlyPerms := loadAutoCreatePermissionsForConfig(t,
+		"      dataset: false\n"+
+			"      companion_tvfs: true\n",
+	)
+
+	for _, want := range []string{
+		"bigquery.routines.create",
+		"bigquery.routines.get",
+		"bigquery.routines.update",
+		"bigquery.jobs.create",
+	} {
+		if !slices.Contains(tvfOnlyPerms, want) {
+			t.Fatalf("AutoCreatePermissions(companion_tvfs: true) = %v, missing %q", tvfOnlyPerms, want)
+		}
+	}
+
+	for _, p := range terraformAutoCreateRoleProblems(mainTF, allAutoCreatePerms, tvfOnlyPerms) {
+		t.Error(p)
+	}
+
+	t.Run("rejects_missing_or_leaked_permissions", func(t *testing.T) {
+		provHeader := `resource "google_project_iam_custom_role" "otel_collector_provisioner"`
+		writerHeader := `resource "google_project_iam_custom_role" "otel_collector_writer"`
+		jobsHeader := `resource "google_project_iam_custom_role" "otel_collector_jobs"`
+
+		for _, dropPerm := range []string{
+			"bigquery.routines.create",
+			"bigquery.routines.get",
+			"bigquery.routines.update",
+			"bigquery.tables.create",
+			"bigquery.tables.update",
+			"bigquery.tables.createIndex",
+		} {
+			t.Run("drop_provisioner_"+dropPerm, func(t *testing.T) {
+				mutated := testsupport.ReplaceTerraformBlock(mainTF, provHeader, `    "`+dropPerm+`",`+"\n", "")
+				if mutated == mainTF {
+					t.Fatalf("failed to remove %q from otel_collector_provisioner", dropPerm)
+				}
+				got := terraformAutoCreateRoleProblems(mutated, allAutoCreatePerms, tvfOnlyPerms)
+				wantSub := fmt.Sprintf("otel_collector_provisioner missing required auto_create permission %q", dropPerm)
+				if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, wantSub) }) {
+					t.Fatalf("terraformAutoCreateRoleProblems() = %v, want %q", got, wantSub)
+				}
+			})
+		}
+
+		t.Run("commented_routine_perm_not_counted", func(t *testing.T) {
+			mutated := testsupport.ReplaceTerraformBlock(mainTF, provHeader, `    "bigquery.routines.get",`, `    # "bigquery.routines.get",`)
+			if mutated == mainTF {
+				t.Fatal("failed to comment out bigquery.routines.get")
+			}
+			got := terraformAutoCreateRoleProblems(mutated, allAutoCreatePerms, tvfOnlyPerms)
+			wantSub := `otel_collector_provisioner missing required auto_create permission "bigquery.routines.get"`
+			if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, wantSub) }) {
+				t.Fatalf("terraformAutoCreateRoleProblems() = %v, want %q", got, wantSub)
+			}
+		})
+
+		t.Run("routine_perm_leaked_into_writer_rejected", func(t *testing.T) {
+			mutated := testsupport.ReplaceTerraformBlock(mainTF, writerHeader, `"bigquery.tables.updateData",`, `"bigquery.tables.updateData",`+"\n"+`    "bigquery.routines.get",`)
+			if mutated == mainTF {
+				t.Fatal("failed to inject bigquery.routines.get into otel_collector_writer")
+			}
+			got := terraformAutoCreateRoleProblems(mutated, allAutoCreatePerms, tvfOnlyPerms)
+			wantSub := `otel_collector_writer must not grant opt-in auto_create permission "bigquery.routines.get"`
+			if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, wantSub) }) {
+				t.Fatalf("terraformAutoCreateRoleProblems() = %v, want %q", got, wantSub)
+			}
+		})
+
+		t.Run("missing_jobs_create_rejected", func(t *testing.T) {
+			mutated := testsupport.ReplaceTerraformBlock(mainTF, jobsHeader, `    "bigquery.jobs.create",`+"\n", "")
+			if mutated == mainTF {
+				t.Fatal("failed to remove bigquery.jobs.create from otel_collector_jobs")
+			}
+			got := terraformAutoCreateRoleProblems(mutated, allAutoCreatePerms, tvfOnlyPerms)
+			wantSub := `otel_collector_jobs missing required project-scoped permission "bigquery.jobs.create"`
+			if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, wantSub) }) {
+				t.Fatalf("terraformAutoCreateRoleProblems() = %v, want %q", got, wantSub)
+			}
+		})
+
+		t.Run("ungated_provisioner_rejected", func(t *testing.T) {
+			mutated := testsupport.ReplaceTerraformBlock(mainTF, provHeader, "count       = var.grant_auto_create ? 1 : 0", "count       = 1")
+			if mutated == mainTF {
+				t.Fatal("failed to ungate otel_collector_provisioner")
+			}
+			got := terraformAutoCreateRoleProblems(mutated, allAutoCreatePerms, tvfOnlyPerms)
+			wantSub := "otel_collector_provisioner role count ="
+			if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, wantSub) }) {
+				t.Fatalf("terraformAutoCreateRoleProblems() = %v, want %q", got, wantSub)
+			}
+		})
+	})
 }
 
 func TestTerraformOtelSchemaLabelsContract(t *testing.T) {
@@ -2728,6 +3101,10 @@ func TestTerraformSchemaV1_1NoopContract(t *testing.T) {
 		"google_bigquery_table.otel_logs.schema",
 		"google_bigquery_table.otel_metrics.schema",
 		"google_bigquery_table.otel_quarantine.schema",
+		`!strcontains(google_bigquery_table.v_otel_spans_redacted[0].view[0].query, "is_truncated")`,
+		`!strcontains(google_bigquery_table.v_otel_logs_redacted[0].view[0].query, "is_truncated")`,
+		`strcontains(google_bigquery_table.v_otel_spans_redacted[0].view[0].query, "dropped_links_count,\n  is_truncated\n")`,
+		`strcontains(google_bigquery_table.v_otel_logs_redacted[0].view[0].query, "insert_id,\n  is_truncated\n")`,
 		`"is_truncated"`,
 		`"BOOL"`,
 		`"NULLABLE"`,

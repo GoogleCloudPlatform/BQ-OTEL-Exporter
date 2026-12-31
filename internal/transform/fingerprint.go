@@ -49,14 +49,21 @@ func spanIDString(id pcommon.SpanID) string {
 // Type tags for incremental streaming SHA-256 over OTLP AnyValue / Map without
 // building intermediate JSON strings or *_schema sidecars.
 const (
-	hashTagString = 'S'
-	hashTagInt    = 'I'
-	hashTagDouble = 'D'
-	hashTagBool   = 'B'
-	hashTagBytes  = 'Y'
-	hashTagSlice  = 'A'
-	hashTagMap    = 'M'
-	hashTagEmpty  = 'E'
+	hashTagString     = 'S'
+	hashTagInt        = 'I'
+	hashTagDouble     = 'D'
+	hashTagBool       = 'B'
+	hashTagBytes      = 'Y'
+	hashTagSlice      = 'A'
+	hashTagMap        = 'M'
+	hashTagEmpty      = 'E'
+	hashTagDepthLimit = 'X'
+
+	// maxHashRecursionDepth is a defense-in-depth recursion cap for
+	// writeHashTaggedValue/writeHashTaggedMap so no internal caller can
+	// overflow the goroutine stack on deeply nested OTLP containers even if
+	// an upstream Limits.MaxNestingDepth check is bypassed.
+	maxHashRecursionDepth = 256
 )
 
 type hashMapEntry struct {
@@ -161,6 +168,14 @@ func writeHashFieldTaggedMap(h hash.Hash, name string, m pcommon.Map) {
 }
 
 func writeHashTaggedValue(h hash.Hash, v pcommon.Value) {
+	writeHashTaggedValueDepth(h, v, 1)
+}
+
+func writeHashTaggedValueDepth(h hash.Hash, v pcommon.Value, depth int) {
+	if depth > maxHashRecursionDepth {
+		writeHashByte(h, hashTagDepthLimit)
+		return
+	}
 	switch v.Type() {
 	case pcommon.ValueTypeStr:
 		writeHashByte(h, hashTagString)
@@ -196,11 +211,11 @@ func writeHashTaggedValue(h hash.Hash, v pcommon.Value) {
 		s := v.Slice()
 		writeHashUint64(h, uint64(s.Len()))
 		for i := 0; i < s.Len(); i++ {
-			writeHashTaggedValue(h, s.At(i))
+			writeHashTaggedValueDepth(h, s.At(i), depth+1)
 		}
 
 	case pcommon.ValueTypeMap:
-		writeHashTaggedMap(h, v.Map())
+		writeHashTaggedMapDepth(h, v.Map(), depth)
 
 	default:
 		writeHashByte(h, hashTagEmpty)
@@ -208,9 +223,17 @@ func writeHashTaggedValue(h hash.Hash, v pcommon.Value) {
 }
 
 func writeHashTaggedMap(h hash.Hash, m pcommon.Map) {
+	writeHashTaggedMapDepth(h, m, 0)
+}
+
+func writeHashTaggedMapDepth(h hash.Hash, m pcommon.Map, depth int) {
 	writeHashByte(h, hashTagMap)
 	if m.Len() == 0 {
 		writeHashUint64(h, 0)
+		return
+	}
+	if depth >= maxHashRecursionDepth {
+		writeHashByte(h, hashTagDepthLimit)
 		return
 	}
 	ep := acquireHashEntries(m.Len())
@@ -230,8 +253,12 @@ func writeHashTaggedMap(h hash.Hash, m pcommon.Map) {
 	writeHashUint64(h, uint64(len(entries)))
 	for _, e := range entries {
 		writeHashLenStr(h, e.key)
-		writeHashTaggedValue(h, e.val)
+		writeHashTaggedValueDepth(h, e.val, depth+1)
 	}
+}
+
+func logRecordExceedsMaxDepth(l Limits, lr plog.LogRecord) bool {
+	return l.exceedsMaxDepthMap(lr.Attributes()) || l.exceedsMaxDepthValue(lr.Body(), 1)
 }
 
 func sanitizeFast(s string) string {
@@ -427,19 +454,38 @@ func PreserveLogOrdinalPeersForContract(
 	}
 
 	type member struct {
-		idx      int
-		explicit bool
-		group    [32]byte
+		idx     int
+		noPeers bool
+		group   [32]byte
 	}
 	members := make([]member, 0, len(candidateIndices))
 	retried := make(map[[32]byte]bool)
+	depthLimits := effectiveDepthLimits(opts.Limits)
 	h := sha256.New()
 
 	idx := -1
 	for _, rl := range ld.ResourceLogs().All() {
 		res := rl.Resource()
+		resDepthChecked := false
+		resTooDeep := false
+		checkResTooDeep := func() bool {
+			if !resDepthChecked {
+				resTooDeep = depthLimits.exceedsMaxDepthMap(res.Attributes())
+				resDepthChecked = true
+			}
+			return resTooDeep
+		}
 		for _, sl := range rl.ScopeLogs().All() {
 			scope := sl.Scope()
+			scopeDepthChecked := false
+			scopeTooDeep := false
+			checkScopeTooDeep := func() bool {
+				if !scopeDepthChecked {
+					scopeTooDeep = checkResTooDeep() || depthLimits.exceedsMaxDepthMap(scope.Attributes())
+					scopeDepthChecked = true
+				}
+				return scopeTooDeep
+			}
 			var originDigest [32]byte
 			hasOrigin := false
 			for _, lr := range sl.LogRecords().All() {
@@ -448,7 +494,11 @@ func PreserveLogOrdinalPeersForContract(
 					continue
 				}
 				if id, _ := resolveExplicitInsertID(lr.Attributes(), opts.InsertIDAttribute, opts.Limits); id != "" {
-					members = append(members, member{idx: idx, explicit: true})
+					members = append(members, member{idx: idx, noPeers: true})
+					continue
+				}
+				if checkScopeTooDeep() || logRecordExceedsMaxDepth(depthLimits, lr) {
+					members = append(members, member{idx: idx, noPeers: true})
 					continue
 				}
 				if !hasOrigin {
@@ -466,7 +516,7 @@ func PreserveLogOrdinalPeersForContract(
 
 	out := make([]int, 0, len(members))
 	for _, m := range members {
-		if retryable[m.idx] || (!m.explicit && retried[m.group]) {
+		if retryable[m.idx] || (!m.noPeers && retried[m.group]) {
 			out = append(out, m.idx)
 		}
 	}
@@ -477,9 +527,12 @@ func PreserveLogOrdinalPeersForContract(
 // exact flattened (ResourceLogs -> ScopeLogs -> LogRecords) walk order of
 // LogRows, without allocating Row maps or JSON strings.
 //
-// Records carrying an explicit upstream insert_id attribute resolve to that
-// sanitized string; ID-less records resolve to their synthesized "id1:..."
-// fingerprint when opts.SynthesizeInsertID is true, or "" when false.
+// Records that fail Limits validation (with any unset numeric limit defaulting
+// to DefaultLimits()) produce "" without hashing or advancing intra-batch
+// ordinals. Surviving records carrying an explicit upstream insert_id attribute
+// resolve to that sanitized string; ID-less surviving records resolve to their
+// synthesized "id1:..." fingerprint when opts.SynthesizeInsertID is true, or ""
+// when false.
 func ResolveLogInsertIDs(ld plog.Logs, opts Options) []string {
 	return resolveLogInsertIDs(ld, nil, opts)
 }
@@ -507,6 +560,9 @@ func resolveLogInsertIDs(ld plog.Logs, only map[int]bool, opts Options) []string
 		return out
 	}
 
+	lim := effectiveResolveLimits(opts.Limits)
+	checkValueBytes := opts.PayloadOffloader == nil
+
 	var v1Fingerprints fingerprinterV1
 	var v1Hash hash.Hash
 
@@ -514,9 +570,30 @@ func resolveLogInsertIDs(ld plog.Logs, only map[int]bool, opts Options) []string
 	for _, rl := range ld.ResourceLogs().All() {
 		resource := rl.Resource()
 		resSchemaURL := rl.SchemaUrl()
+		resChecked := false
+		var resBad *Violation
+		checkRes := func() *Violation {
+			if !resChecked {
+				resBad = lim.checkMapMode(resource.Attributes(), "resource.attributes", checkValueBytes)
+				resChecked = true
+			}
+			return resBad
+		}
 		for _, sl := range rl.ScopeLogs().All() {
 			scope := sl.Scope()
 			scopeSchemaURL := sl.SchemaUrl()
+			scopeChecked := false
+			var scopeBad *Violation
+			checkScope := func() (*Violation, *Violation) {
+				rb := checkRes()
+				if !scopeChecked {
+					if rb == nil {
+						scopeBad = lim.checkMapMode(scope.Attributes(), "instrumentation_scope.attributes", checkValueBytes)
+					}
+					scopeChecked = true
+				}
+				return rb, scopeBad
+			}
 			var originDigest [32]byte
 			hasOrigin := false
 			for _, lr := range sl.LogRecords().All() {
@@ -524,7 +601,12 @@ func resolveLogInsertIDs(ld plog.Logs, only map[int]bool, opts Options) []string
 				if only != nil && !only[idx] {
 					continue
 				}
-				resolved, _ := resolveExplicitInsertID(lr.Attributes(), opts.InsertIDAttribute, opts.Limits)
+				rb, sb := checkScope()
+				if checkLogWithEnvelope(lr, rb, sb, lim, checkValueBytes) != nil {
+					out = append(out, "")
+					continue
+				}
+				resolved, _ := resolveExplicitInsertID(lr.Attributes(), opts.InsertIDAttribute, lim)
 				if resolved == "" && opts.SynthesizeInsertID {
 					if v1Hash == nil {
 						v1Hash = sha256.New()

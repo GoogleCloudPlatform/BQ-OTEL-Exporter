@@ -183,9 +183,11 @@ run "cls_v1_0_baseline_apply" {
       alltrue([for f in jsondecode(google_bigquery_table.otel_metrics.schema) : !contains(keys(f), "policyTags")]) &&
       !strcontains(google_bigquery_table.otel_spans_dedup.view[0].query, "is_truncated") &&
       !strcontains(google_bigquery_table.otel_logs_dedup.view[0].query, "is_truncated") &&
-      !strcontains(google_bigquery_table.otel_metrics_dedup.view[0].query, "is_truncated")
+      !strcontains(google_bigquery_table.otel_metrics_dedup.view[0].query, "is_truncated") &&
+      !strcontains(google_bigquery_table.v_otel_spans_redacted[0].view[0].query, "is_truncated") &&
+      !strcontains(google_bigquery_table.v_otel_logs_redacted[0].view[0].query, "is_truncated")
     )
-    error_message = "Applying schema_version = \"1.0.0\" with enable_column_level_security = true must provision 28/24/37/11 schemas with otel_schema_minor = \"0\", keep *_dedup views free of is_truncated, and attach policyTags.names = [output.policy_tag_id] to all four sensitive STRING columns without tagging otel_metrics."
+    error_message = "Applying schema_version = \"1.0.0\" with enable_column_level_security = true must provision 28/24/37/11 schemas with otel_schema_minor = \"0\", keep *_dedup and redacted views free of is_truncated, and attach policyTags.names = [output.policy_tag_id] to all four sensitive STRING columns without tagging otel_metrics."
   }
 }
 
@@ -250,9 +252,13 @@ run "cls_v1_0_to_v1_1_additive_upgrade_apply" {
       ]).policyTags.names == [output.policy_tag_id] &&
       strcontains(google_bigquery_table.otel_spans_dedup.view[0].query, "COALESCE(is_truncated, FALSE) ASC,") &&
       strcontains(google_bigquery_table.otel_logs_dedup.view[0].query, "COALESCE(is_truncated, FALSE) ASC,") &&
-      strcontains(google_bigquery_table.otel_metrics_dedup.view[0].query, "COALESCE(is_truncated, FALSE) ASC,")
+      strcontains(google_bigquery_table.otel_metrics_dedup.view[0].query, "COALESCE(is_truncated, FALSE) ASC,") &&
+      length(google_bigquery_table.v_otel_spans_redacted) == 1 &&
+      length(google_bigquery_table.v_otel_logs_redacted) == 1 &&
+      strcontains(google_bigquery_table.v_otel_spans_redacted[0].view[0].query, "dropped_links_count,\n  is_truncated\n") &&
+      strcontains(google_bigquery_table.v_otel_logs_redacted[0].view[0].query, "insert_id,\n  is_truncated\n")
     )
-    error_message = "Upgrading schema_version from \"1.0.0\" to \"1.1.0\" must update tables in place (retaining all table and policy IDs), append is_truncated (BOOL NULLABLE) at tail indices 28/24/37 while leaving otel_quarantine at 11 columns, prepend COALESCE(is_truncated, FALSE) ASC to all three *_dedup views, set otel_schema_minor = \"1\" alongside user labels, and preserve every CLS policyTags attachment."
+    error_message = "Upgrading schema_version from \"1.0.0\" to \"1.1.0\" must update tables in place (retaining all table and policy IDs), append is_truncated (BOOL NULLABLE) at tail indices 28/24/37 while leaving otel_quarantine at 11 columns, prepend COALESCE(is_truncated, FALSE) ASC to all three *_dedup views, project is_truncated in v_otel_spans_redacted and v_otel_logs_redacted, set otel_schema_minor = \"1\" alongside user labels, and preserve every CLS policyTags attachment."
   }
 }
 
@@ -303,8 +309,12 @@ run "cls_v1_1_noop_replan" {
       ]).policyTags.names == [output.policy_tag_id] &&
       strcontains(google_bigquery_table.otel_spans_dedup.view[0].query, "COALESCE(is_truncated, FALSE) ASC,") &&
       strcontains(google_bigquery_table.otel_logs_dedup.view[0].query, "COALESCE(is_truncated, FALSE) ASC,") &&
-      strcontains(google_bigquery_table.otel_metrics_dedup.view[0].query, "COALESCE(is_truncated, FALSE) ASC,")
+      strcontains(google_bigquery_table.otel_metrics_dedup.view[0].query, "COALESCE(is_truncated, FALSE) ASC,") &&
+      length(google_bigquery_table.v_otel_spans_redacted) == 1 &&
+      length(google_bigquery_table.v_otel_logs_redacted) == 1 &&
+      strcontains(google_bigquery_table.v_otel_spans_redacted[0].view[0].query, "dropped_links_count,\n  is_truncated\n") &&
+      strcontains(google_bigquery_table.v_otel_logs_redacted[0].view[0].query, "insert_id,\n  is_truncated\n")
     )
-    error_message = "Idempotent v1.1.0 re-plan with enable_column_level_security = true must preserve all base table IDs, policy tag and data policy IDs, 29/25/38/11 schemas with is_truncated, v1.1.0 *_dedup view ORDER BY clauses, user and otel_schema_* labels, and every CLS policyTags attachment."
+    error_message = "Idempotent v1.1.0 re-plan with enable_column_level_security = true must preserve all base table IDs, policy tag and data policy IDs, 29/25/38/11 schemas with is_truncated, v1.1.0 *_dedup view ORDER BY clauses, v1.1.0 redacted view is_truncated projections, user and otel_schema_* labels, and every CLS policyTags attachment."
   }
 }

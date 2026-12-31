@@ -518,9 +518,10 @@ func (s *OTLPGRPCSink) callOnce(ctx context.Context, rpcName, unit string, invok
 }
 
 // splittableBatchError wraps an export error caused by aggregate batch size
-// exceeding a gRPC or L7 HTTP/2 proxy message-size limit. Multi-record batches
-// bisect on it without retry backoff, while single-record exports remain
-// non-permanent so checkpointed runs do not drop oversized single records.
+// exceeding an OTLP/HTTP 413, gRPC, or L7 HTTP/2 proxy message-size limit.
+// Multi-record batches bisect on it without retry backoff, while single-record
+// exports remain non-permanent so checkpointed runs do not drop oversized
+// single records.
 type splittableBatchError struct {
 	err error
 }

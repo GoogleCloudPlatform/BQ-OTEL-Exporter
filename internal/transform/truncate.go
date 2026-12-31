@@ -40,10 +40,10 @@ func hasOversizeString(s string, maxBytes int) bool {
 	if len(s) > maxBytes {
 		return true
 	}
-	if !utf8.ValidString(s) {
-		return len(sanitize(s)) > maxBytes
+	if maxBytes > 0 && len(s) <= maxBytes/3 {
+		return false
 	}
-	return false
+	return sanitizedUTF8Len(s) > maxBytes
 }
 
 // truncateBytes returns a freshly copied slice capped to maxBytes when raw

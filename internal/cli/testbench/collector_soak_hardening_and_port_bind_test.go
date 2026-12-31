@@ -1294,10 +1294,7 @@ service:
 				iters40k := calibrateIters(perOp40k, 512)
 				iters5k := calibrateIters(perOp5k, max(512, iters40k*8))
 
-				rounds := 5
-				if raceDetectorEnabled {
-					rounds = 3
-				}
+				const rounds = 5
 				roundRatios := make([]float64, 0, rounds)
 				ns5kSamples := make([]float64, 0, rounds)
 				ns40kSamples := make([]float64, 0, rounds)

@@ -848,6 +848,20 @@ resource "google_bigquery_table" "v_gen_ai_logs" {
   view {
     use_legacy_sql = false
     query          = <<-EOT
+      WITH logs AS (
+        SELECT
+          l.*,
+          ROW_NUMBER() OVER (
+            PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number
+            ORDER BY l.receive_time_unix_nano ASC, l.receive_time ASC, l.log_name ASC, l.insert_id ASC
+          ) AS log_ordinal
+        FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs_dedup.table_id}` AS l
+        WHERE COALESCE(NULLIF(l.event_name, ''), JSON_VALUE(l.attributes, '$."event.name"')) LIKE 'gen_ai.%'
+           OR JSON_VALUE(l.attributes, '$."gen_ai.system"') IS NOT NULL
+           OR JSON_VALUE(l.attributes, '$."gen_ai.provider.name"') IS NOT NULL
+           OR JSON_VALUE(l.attributes, '$."gcp.vertex.agent.invocation_id"') IS NOT NULL
+           OR JSON_VALUE(l.attributes, '$."gen_ai.evaluation.name"') IS NOT NULL
+      )
       SELECT
         l.timestamp,
         l.receive_time,
@@ -917,17 +931,16 @@ resource "google_bigquery_table" "v_gen_ai_logs" {
           LAX_FLOAT64(l.attributes['gen_ai.evaluation.score.value']),
           LAX_FLOAT64(l.attributes['gen_ai.evaluation.score'])
         ) AS gen_ai_evaluation_score
-      FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs_dedup.table_id}` l
-      LEFT JOIN `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_spans_dedup.table_id}` s
+      FROM logs AS l
+      LEFT JOIN `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_spans_dedup.table_id}` AS s
         ON l.trace_id = s.trace_id
         AND l.span_id = s.span_id
         AND l.service_name IS NOT DISTINCT FROM s.service_name
         AND s.start_time BETWEEN TIMESTAMP_SUB(l.timestamp, INTERVAL 24 HOUR) AND TIMESTAMP_ADD(l.timestamp, INTERVAL 1 HOUR)
-      WHERE COALESCE(NULLIF(l.event_name, ''), JSON_VALUE(l.attributes, '$."event.name"')) LIKE 'gen_ai.%'
-         OR JSON_VALUE(l.attributes, '$."gen_ai.system"') IS NOT NULL
-         OR JSON_VALUE(l.attributes, '$."gen_ai.provider.name"') IS NOT NULL
-         OR JSON_VALUE(l.attributes, '$."gcp.vertex.agent.invocation_id"') IS NOT NULL
-         OR JSON_VALUE(l.attributes, '$."gen_ai.evaluation.name"') IS NOT NULL
+      QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number, log_ordinal
+        ORDER BY s.end_time DESC, s.start_time DESC, s.receive_time DESC, s.name ASC
+      ) = 1
     EOT
   }
 }
@@ -2292,6 +2305,24 @@ resource "google_bigquery_routine" "tvf_gen_ai_logs" {
   }
 
   definition_body = <<-EOT
+    WITH logs AS (
+      SELECT
+        l.*,
+        ROW_NUMBER() OVER (
+          PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number
+          ORDER BY l.receive_time_unix_nano ASC, l.receive_time ASC, l.log_name ASC, l.insert_id ASC
+        ) AS log_ordinal
+      FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs_dedup.table_id}` AS l
+      WHERE l.timestamp >= start_ts
+        AND l.timestamp < end_ts
+        AND (
+          COALESCE(NULLIF(l.event_name, ''), JSON_VALUE(l.attributes, '$."event.name"')) LIKE 'gen_ai.%'
+          OR JSON_VALUE(l.attributes, '$."gen_ai.system"') IS NOT NULL
+          OR JSON_VALUE(l.attributes, '$."gen_ai.provider.name"') IS NOT NULL
+          OR JSON_VALUE(l.attributes, '$."gcp.vertex.agent.invocation_id"') IS NOT NULL
+          OR JSON_VALUE(l.attributes, '$."gen_ai.evaluation.name"') IS NOT NULL
+        )
+    )
     SELECT
       l.timestamp,
       l.receive_time,
@@ -2361,7 +2392,7 @@ resource "google_bigquery_routine" "tvf_gen_ai_logs" {
         LAX_FLOAT64(l.attributes['gen_ai.evaluation.score.value']),
         LAX_FLOAT64(l.attributes['gen_ai.evaluation.score'])
       ) AS gen_ai_evaluation_score
-    FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs_dedup.table_id}` AS l
+    FROM logs AS l
     LEFT JOIN (
       SELECT *
       FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_spans_dedup.table_id}`
@@ -2372,15 +2403,10 @@ resource "google_bigquery_routine" "tvf_gen_ai_logs" {
       AND l.span_id = s.span_id
       AND l.service_name IS NOT DISTINCT FROM s.service_name
       AND s.start_time BETWEEN TIMESTAMP_SUB(l.timestamp, INTERVAL 24 HOUR) AND TIMESTAMP_ADD(l.timestamp, INTERVAL 1 HOUR)
-    WHERE l.timestamp >= start_ts
-      AND l.timestamp < end_ts
-      AND (
-        COALESCE(NULLIF(l.event_name, ''), JSON_VALUE(l.attributes, '$."event.name"')) LIKE 'gen_ai.%'
-        OR JSON_VALUE(l.attributes, '$."gen_ai.system"') IS NOT NULL
-        OR JSON_VALUE(l.attributes, '$."gen_ai.provider.name"') IS NOT NULL
-        OR JSON_VALUE(l.attributes, '$."gcp.vertex.agent.invocation_id"') IS NOT NULL
-        OR JSON_VALUE(l.attributes, '$."gen_ai.evaluation.name"') IS NOT NULL
-      )
+    QUALIFY ROW_NUMBER() OVER (
+      PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number, log_ordinal
+      ORDER BY s.end_time DESC, s.start_time DESC, s.receive_time DESC, s.name ASC
+    ) = 1
   EOT
 }
 
@@ -3095,22 +3121,26 @@ resource "google_bigquery_dataset_iam_member" "otel_collector_writer" {
 
 # Optional (var.grant_auto_create): what the exporter's auto_create options
 # need on top of the data path, for a collector that creates or reconciles
-# tables and views or creates search indexes itself. The table permissions
-# stay on this dataset; only running the CREATE SEARCH INDEX query job needs a
-# project-level grant. auto_create.dataset is never needed, because this module
-# creates the dataset.
+# tables, views, search indexes, or companion TVFs itself. The table and
+# routine permissions stay on this dataset; only running CREATE SEARCH INDEX
+# and CREATE OR REPLACE TABLE FUNCTION query jobs needs a project-level grant.
+# auto_create.dataset is never needed, because this module creates the dataset.
 
 resource "google_project_iam_custom_role" "otel_collector_provisioner" {
   count       = var.grant_auto_create ? 1 : 0
   role_id     = var.provisioner_role_id
   title       = "OTel BigQuery Collector Provisioner"
-  description = "Table, view, and search index creation for the BigQuery OTel exporter's auto_create"
+  description = "Table, view, search index, and companion TVF creation for the BigQuery OTel exporter's auto_create"
   permissions = [
     # Create missing tables and views; reconcile additive columns.
     "bigquery.tables.create",
     "bigquery.tables.update",
     # CREATE SEARCH INDEX on the signal tables.
     "bigquery.tables.createIndex",
+    # Create, inspect, and reconcile companion TVFs (auto_create.companion_tvfs).
+    "bigquery.routines.create",
+    "bigquery.routines.get",
+    "bigquery.routines.update",
   ]
 
   lifecycle {
@@ -3132,7 +3162,7 @@ resource "google_project_iam_custom_role" "otel_collector_jobs" {
   count       = var.grant_auto_create ? 1 : 0
   role_id     = var.jobs_role_id
   title       = "OTel BigQuery Collector Jobs"
-  description = "Runs the BigQuery OTel exporter's CREATE SEARCH INDEX query jobs"
+  description = "Runs the BigQuery OTel exporter's CREATE SEARCH INDEX and companion TVF query jobs"
   permissions = [
     "bigquery.jobs.create",
   ]

@@ -669,3 +669,277 @@ func TestGenAIViewNewColumnsAndMainAgentOnlyFilter(t *testing.T) {
 		"gen_ai_inference_usage_dimension": "input",
 	})
 }
+
+// TestGenAILogsSpanCanonicalizationAndDistinctLogPreservation verifies that
+// v_gen_ai_logs and tvf_gen_ai_logs canonicalize duplicate span matches in
+// otel_spans_dedup (preventing Kx row/token/evaluation fan-out) while preserving
+// both insert_id IS NULL logs and distinct non-null insert_id logs sharing the
+// same (timestamp, time_unix_nano, service_name, trace_id, span_id,
+// severity_number).
+func TestGenAILogsSpanCanonicalizationAndDistinctLogPreservation(t *testing.T) {
+	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	winStart := t0.Add(-time.Hour).UnixMicro()
+	winEnd := t0.Add(time.Hour).UnixMicro()
+	const (
+		svc   = "agent-svc"
+		trace = "000000000000000000000000000000a1"
+		span  = "00000000000000b1"
+	)
+
+	makeSpan := func(name string, start, end, receive time.Time, agentName, toolName string) map[string]any {
+		return map[string]any{
+			"start_time":             start.UnixMicro(),
+			"start_time_unix_nano":   start.UnixNano(),
+			"end_time":               end.UnixMicro(),
+			"end_time_unix_nano":     end.UnixNano(),
+			"receive_time":           receive.UnixMicro(),
+			"receive_time_unix_nano": receive.UnixNano(),
+			"trace_id":               trace,
+			"span_id":                span,
+			"service_name":           svc,
+			"name":                   name,
+			"attributes": fmt.Sprintf(
+				`{"gen_ai.operation.name":"chat","gen_ai.agent.name":%q,"gen_ai.tool.name":%q}`,
+				agentName, toolName,
+			),
+		}
+	}
+
+	makeLog := func(at, receive time.Time, insertID any, cacheRead int64, evalScore float64) map[string]any {
+		row := map[string]any{
+			"timestamp":              at.UnixMicro(),
+			"time_unix_nano":         at.UnixNano(),
+			"receive_time":           receive.UnixMicro(),
+			"receive_time_unix_nano": receive.UnixNano(),
+			"service_name":           svc,
+			"trace_id":               trace,
+			"span_id":                span,
+			"severity_number":        int64(9),
+			"event_name":             "gen_ai.choice",
+			"log_name":               "otel",
+			"attributes": fmt.Sprintf(
+				`{"gen_ai.usage.cache_read.input_tokens":%d,"gen_ai.evaluation.name":"groundedness","gen_ai.evaluation.score.value":%.1f}`,
+				cacheRead, evalScore,
+			),
+		}
+		if insertID != nil {
+			row["insert_id"] = insertID
+		}
+		return row
+	}
+
+	// Two otel_spans_dedup survivors sharing (trace_id, service_name, span_id)
+	// within [-24h, +1h] because name/start_time differ. Earlier span ends at
+	// +2s; later span ends at +5s and must win QUALIFY ORDER BY end_time DESC.
+	duplicateSpans := []map[string]any{
+		makeSpan("invoke_agent.client", t0, t0.Add(2*time.Second), t0.Add(3*time.Second), "earlier-agent", "earlier-tool"),
+		makeSpan("invoke_agent.server", t0.Add(time.Second), t0.Add(5*time.Second), t0.Add(6*time.Second), "winning-agent", "winning-tool"),
+	}
+
+	// Tie-break spans with identical end_time, start_time, receive_time so
+	// name ASC must pick "invoke_agent.alpha" over "invoke_agent.zeta".
+	tieBreakSpans := []map[string]any{
+		makeSpan("invoke_agent.zeta", t0, t0.Add(4*time.Second), t0.Add(5*time.Second), "zeta-agent", "zeta-tool"),
+		makeSpan("invoke_agent.alpha", t0, t0.Add(4*time.Second), t0.Add(5*time.Second), "alpha-agent", "alpha-tool"),
+	}
+
+	logAt := t0.Add(5 * time.Second)
+
+	checkBoth := func(t *testing.T, rawLogs, rawSpans []map[string]any, verify func(t *testing.T, surface string, rows []map[string]any)) {
+		t.Helper()
+		for _, tc := range []struct {
+			name string
+			rows []map[string]any
+		}{
+			{name: "v_gen_ai_logs", rows: genAILogsView(t, rawLogs, rawSpans)},
+			{name: "tvf_gen_ai_logs", rows: genAILogsTVF(t, rawLogs, rawSpans, winStart, winEnd)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				verify(t, tc.name, tc.rows)
+			})
+		}
+	}
+
+	t.Run("single_log_with_two_matching_spans_no_fanout", func(t *testing.T) {
+		rawLogs := []map[string]any{
+			makeLog(logAt, logAt.Add(time.Second), "id1:single", 1000, 0.9),
+		}
+		checkBoth(t, rawLogs, duplicateSpans, func(t *testing.T, surface string, rows []map[string]any) {
+			if len(rows) != 1 {
+				t.Fatalf("%s rows = %d, want 1 (no duplicate span fan-out)", surface, len(rows))
+			}
+			if got := sumCol(rows, "gen_ai_usage_cache_read_input_tokens"); got != 1000 {
+				t.Errorf("%s SUM(cache_read) = %d, want 1000", surface, got)
+			}
+			requireCols(t, surface+" winning span", rows[0], map[string]any{
+				"gen_ai_agent_name":                    "winning-agent",
+				"gen_ai_tool_name":                     "winning-tool",
+				"gen_ai_usage_cache_read_input_tokens": int64(1000),
+				"gen_ai_evaluation_name":               "groundedness",
+				"gen_ai_evaluation_score":              0.9,
+			})
+		})
+	})
+
+	t.Run("single_log_name_asc_tiebreak", func(t *testing.T) {
+		rawLogs := []map[string]any{
+			makeLog(logAt, logAt.Add(time.Second), "id1:tie", 500, 0.8),
+		}
+		checkBoth(t, rawLogs, tieBreakSpans, func(t *testing.T, surface string, rows []map[string]any) {
+			if len(rows) != 1 {
+				t.Fatalf("%s rows = %d, want 1", surface, len(rows))
+			}
+			requireCols(t, surface+" name ASC winner", rows[0], map[string]any{
+				"gen_ai_agent_name": "alpha-agent",
+				"gen_ai_tool_name":  "alpha-tool",
+			})
+		})
+	})
+
+	t.Run("two_null_insert_id_logs_at_same_timestamp_preserved", func(t *testing.T) {
+		rawLogs := []map[string]any{
+			makeLog(logAt, logAt.Add(time.Second), nil, 400, 0.7),
+			makeLog(logAt, logAt.Add(time.Second), nil, 600, 0.9),
+		}
+		checkBoth(t, rawLogs, duplicateSpans, func(t *testing.T, surface string, rows []map[string]any) {
+			if len(rows) != 2 {
+				t.Fatalf("%s rows = %d, want 2 (both insert_id IS NULL logs preserved without span fan-out)", surface, len(rows))
+			}
+			if got := sumCol(rows, "gen_ai_usage_cache_read_input_tokens"); got != 1000 {
+				t.Errorf("%s SUM(cache_read) = %d, want 1000 (400+600)", surface, got)
+			}
+			for i, row := range rows {
+				requireCols(t, fmt.Sprintf("%s row[%d]", surface, i), row, map[string]any{
+					"gen_ai_agent_name": "winning-agent",
+					"gen_ai_tool_name":  "winning-tool",
+				})
+			}
+		})
+	})
+
+	t.Run("two_distinct_non_null_insert_id_logs_at_same_timestamp_preserved", func(t *testing.T) {
+		rawLogs := []map[string]any{
+			makeLog(logAt, logAt.Add(time.Second), "id-A", 300, 0.6),
+			makeLog(logAt, logAt.Add(time.Second), "id-B", 700, 0.8),
+		}
+		checkBoth(t, rawLogs, duplicateSpans, func(t *testing.T, surface string, rows []map[string]any) {
+			if len(rows) != 2 {
+				t.Fatalf("%s rows = %d, want 2 (both distinct non-null insert_id logs preserved without span fan-out)", surface, len(rows))
+			}
+			if got := sumCol(rows, "gen_ai_usage_cache_read_input_tokens"); got != 1000 {
+				t.Errorf("%s SUM(cache_read) = %d, want 1000 (300+700)", surface, got)
+			}
+			for i, row := range rows {
+				requireCols(t, fmt.Sprintf("%s row[%d]", surface, i), row, map[string]any{
+					"gen_ai_agent_name": "winning-agent",
+					"gen_ai_tool_name":  "winning-tool",
+				})
+			}
+		})
+	})
+
+	t.Run("mixed_null_empty_non_null_insert_id_and_nullable_severity_preserved", func(t *testing.T) {
+		// Pass non-null before empty before NULL in input order so the same-partition
+		// (severity_number=9) rows exercise compareLogOrdinalCandidate's NULLS FIRST
+		// ordering (NULL < "" < "id-A"), alongside NULL severity_number rows and a
+		// distinct severity_number=17 (ERROR) partition.
+		sev9NonNull := makeLog(logAt, logAt.Add(time.Second), "id-A", 300, 0.9)
+		sev9Empty := makeLog(logAt, logAt.Add(time.Second), "", 200, 0.8)
+		sev9Null := makeLog(logAt, logAt.Add(time.Second), nil, 100, 0.7)
+
+		sevNilNonNull := makeLog(logAt, logAt.Add(time.Second), "id-null-sev", 500, 0.6)
+		delete(sevNilNonNull, "severity_number")
+		sevNilNull := makeLog(logAt, logAt.Add(time.Second), nil, 400, 0.5)
+		delete(sevNilNull, "severity_number")
+
+		sevErr := makeLog(logAt, logAt.Add(time.Second), "id-err", 600, 0.4)
+		sevErr["severity_number"] = int64(17)
+
+		rawLogs := []map[string]any{
+			sev9NonNull,
+			sev9Empty,
+			sev9Null,
+			sevNilNonNull,
+			sevNilNull,
+			sevErr,
+		}
+		checkBoth(t, rawLogs, duplicateSpans, func(t *testing.T, surface string, rows []map[string]any) {
+			if len(rows) != 6 {
+				t.Fatalf("%s rows = %d, want 6 (all mixed insert_id and nullable/distinct severity_number logs preserved without span fan-out)", surface, len(rows))
+			}
+			if got := sumCol(rows, "gen_ai_usage_cache_read_input_tokens"); got != 2100 {
+				t.Errorf("%s SUM(cache_read) = %d, want 2100 (100+200+300+400+500+600)", surface, got)
+			}
+			// Within the severity_number=9 partition (rows 0..2) and the
+			// severity_number IS NULL partition (rows 3..4), compareLogOrdinalCandidate
+			// must sort insert_id NULLS FIRST: NULL (100) < "" (200) < "id-A" (300),
+			// and NULL (400) < "id-null-sev" (500).
+			wantSeq := []struct {
+				sev   any
+				cache int64
+			}{
+				{int64(9), 100},
+				{int64(9), 200},
+				{int64(9), 300},
+				{nil, 400},
+				{nil, 500},
+				{int64(17), 600},
+			}
+			for i, w := range wantSeq {
+				if rows[i]["severity_number"] != w.sev {
+					t.Errorf("%s row[%d] severity_number = %v (%T), want %v (%T)",
+						surface, i, rows[i]["severity_number"], rows[i]["severity_number"], w.sev, w.sev)
+				}
+				requireCols(t, fmt.Sprintf("%s row[%d]", surface, i), rows[i], map[string]any{
+					"gen_ai_usage_cache_read_input_tokens": w.cache,
+					"gen_ai_agent_name":                    "winning-agent",
+					"gen_ai_tool_name":                     "winning-tool",
+				})
+			}
+		})
+	})
+}
+
+// TestCompareLogOrdinalCandidateOrdersNullsAsBigQuery verifies that
+// compareLogOrdinalCandidate matches BigQuery ASC NULLS FIRST semantics across
+// receive_time_unix_nano, receive_time, log_name, and insert_id.
+func TestCompareLogOrdinalCandidateOrdersNullsAsBigQuery(t *testing.T) {
+	row := func(rtNano, rt, logName, insertID any) map[string]any {
+		m := map[string]any{}
+		if rtNano != nil {
+			m["receive_time_unix_nano"] = rtNano
+		}
+		if rt != nil {
+			m["receive_time"] = rt
+		}
+		if logName != nil {
+			m["log_name"] = logName
+		}
+		if insertID != nil {
+			m["insert_id"] = insertID
+		}
+		return m
+	}
+	for _, tc := range []struct {
+		name string
+		a, b map[string]any
+		want int
+	}{
+		{"NULL receive_time_unix_nano before non-null", row(nil, int64(2), "a", "x"), row(int64(1), int64(2), "a", "x"), -1},
+		{"non-null receive_time_unix_nano after NULL", row(int64(1), int64(2), "a", "x"), row(nil, int64(2), "a", "x"), 1},
+		{"earlier receive_time_unix_nano first", row(int64(1), int64(2), "a", "x"), row(int64(2), int64(2), "a", "x"), -1},
+		{"NULL receive_time before non-null", row(int64(1), nil, "a", "x"), row(int64(1), int64(2), "a", "x"), -1},
+		{"non-null receive_time after NULL", row(int64(1), int64(2), "a", "x"), row(int64(1), nil, "a", "x"), 1},
+		{"NULL log_name before empty string", row(int64(1), int64(2), nil, "x"), row(int64(1), int64(2), "", "x"), -1},
+		{"empty log_name before non-empty", row(int64(1), int64(2), "", "x"), row(int64(1), int64(2), "otel", "x"), -1},
+		{"NULL insert_id before empty string", row(int64(1), int64(2), "otel", nil), row(int64(1), int64(2), "otel", ""), -1},
+		{"empty insert_id after NULL", row(int64(1), int64(2), "otel", ""), row(int64(1), int64(2), "otel", nil), 1},
+		{"empty insert_id before non-empty", row(int64(1), int64(2), "otel", ""), row(int64(1), int64(2), "otel", "id-A"), -1},
+		{"non-null insert_id ascending", row(int64(1), int64(2), "otel", "id-A"), row(int64(1), int64(2), "otel", "id-B"), -1},
+		{"both NULL insert_id tie", row(int64(1), int64(2), "otel", nil), row(int64(1), int64(2), "otel", nil), 0},
+	} {
+		if got := compareLogOrdinalCandidate(tc.a, tc.b); got != tc.want {
+			t.Errorf("%s: compareLogOrdinalCandidate = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
