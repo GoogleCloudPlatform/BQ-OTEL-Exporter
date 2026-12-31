@@ -368,106 +368,135 @@ func runRouted(ctx context.Context, cfg Config) (*Report, error) {
 	}
 	cmekProjectsDone := map[string]bool{}
 
-	for _, target := range targets {
+	var (
+		interruptedTarget string
+		uncheckedTargets  []string
+		offloadSkipped    bool
+	)
+	hasTargetChecks := slices.ContainsFunc(cfg.Checks, func(c Category) bool { return c != CategoryOffload })
+	if hasTargetChecks {
+		for i, target := range targets {
+			if ctx.Err() != nil {
+				for _, rem := range targets[i:] {
+					uncheckedTargets = append(uncheckedTargets, rem.project+"."+rem.dataset)
+				}
+				break
+			}
+			targetCfg := cfg
+			targetCfg.Project = target.project
+			targetCfg.Dataset = target.dataset
+			targetCfg.RoutedDestinations = nil
+			if t, ok := target.firstTable[SignalTraces]; ok {
+				targetCfg.TracesTable = t
+			}
+			if t, ok := target.firstTable[SignalLogs]; ok {
+				targetCfg.LogsTable = t
+			}
+			if t, ok := target.firstTable[SignalMetrics]; ok {
+				targetCfg.MetricsTable = t
+			}
+
+			v := &validator{
+				cfg:                targetCfg,
+				client:             clients[target.project],
+				location:           strings.TrimSpace(cfg.Location),
+				tables:             target.tables,
+				checks:             allChecks,
+				dedupViewsOnly:     true,
+				quarantineOnly:     !target.hasSignals,
+				autoCreateCRMCache: crmCache,
+			}
+			project := target.project
+			v.jobsCreateCheck = func(callCtx context.Context) bool {
+				if projectJobsChecked[project] {
+					return projectJobsOK[project]
+				}
+				ok := v.checkJobsCreate(callCtx)
+				projectJobsChecked[project] = true
+				projectJobsOK[project] = ok
+				return ok
+			}
+
+			targetIncomplete := false
+			needsTargetREST := v.enabled(CategorySchema) || v.enabled(CategoryIAM) || (target.hasSignals && v.enabled(CategoryViews))
+			if needsTargetREST && v.checkDataset(ctx) {
+				tablesFetched := true
+				for _, t := range v.tables {
+					if ctx.Err() != nil {
+						tablesFetched = false
+						targetIncomplete = true
+						break
+					}
+					t.md, t.err = v.client.Dataset(v.cfg.Dataset).Table(t.id).Metadata(ctx)
+				}
+				if tablesFetched {
+					if v.enabled(CategorySchema) {
+						for _, t := range v.tables {
+							v.checkTableSchema(t)
+						}
+					}
+					if v.enabled(CategoryViews) && target.hasSignals {
+						if ctx.Err() != nil {
+							targetIncomplete = true
+						} else {
+							v.checkViews(ctx)
+						}
+					}
+					if v.enabled(CategoryIAM) {
+						for _, t := range v.tables {
+							if ctx.Err() != nil {
+								targetIncomplete = true
+								break
+							}
+							v.checkTablePermissions(ctx, t)
+						}
+					}
+				}
+			}
+			if v.enabled(CategoryStorageWrite) {
+				if ctx.Err() != nil {
+					targetIncomplete = true
+				} else {
+					v.checkStorageWrite(ctx)
+				}
+			}
+			if v.enabled(CategoryAutoCreate) {
+				if ctx.Err() != nil {
+					targetIncomplete = true
+				} else {
+					v.checkAutoCreate(ctx)
+				}
+			}
+			if v.enabled(CategoryCMEK) && !cmekProjectsDone[project] {
+				if ctx.Err() != nil {
+					targetIncomplete = true
+				} else {
+					cmekProjectsDone[project] = true
+					if keys := projectKMSKeys[project]; len(keys) > 0 {
+						v.cfg.KMSKeys = keys
+						v.checkCMEK(ctx)
+					}
+				}
+			}
+			if targetIncomplete {
+				interruptedTarget = target.project + "." + target.dataset
+				for _, rem := range targets[i+1:] {
+					uncheckedTargets = append(uncheckedTargets, rem.project+"."+rem.dataset)
+				}
+				break
+			}
+		}
+	}
+
+	if slices.Contains(cfg.Checks, CategoryOffload) {
 		if ctx.Err() != nil {
-			break
-		}
-		targetCfg := cfg
-		targetCfg.Project = target.project
-		targetCfg.Dataset = target.dataset
-		targetCfg.RoutedDestinations = nil
-		if t, ok := target.firstTable[SignalTraces]; ok {
-			targetCfg.TracesTable = t
-		}
-		if t, ok := target.firstTable[SignalLogs]; ok {
-			targetCfg.LogsTable = t
-		}
-		if t, ok := target.firstTable[SignalMetrics]; ok {
-			targetCfg.MetricsTable = t
-		}
-
-		v := &validator{
-			cfg:                targetCfg,
-			client:             clients[target.project],
-			location:           strings.TrimSpace(cfg.Location),
-			tables:             target.tables,
-			checks:             allChecks,
-			dedupViewsOnly:     true,
-			quarantineOnly:     !target.hasSignals,
-			autoCreateCRMCache: crmCache,
-		}
-		project := target.project
-		v.jobsCreateCheck = func(callCtx context.Context) bool {
-			if projectJobsChecked[project] {
-				return projectJobsOK[project]
-			}
-			ok := v.checkJobsCreate(callCtx)
-			projectJobsChecked[project] = true
-			projectJobsOK[project] = ok
-			return ok
-		}
-
-		needsTargetREST := v.enabled(CategorySchema) || v.enabled(CategoryIAM) || (target.hasSignals && v.enabled(CategoryViews))
-		if needsTargetREST && v.checkDataset(ctx) {
-			for _, t := range v.tables {
-				t.md, t.err = v.client.Dataset(v.cfg.Dataset).Table(t.id).Metadata(ctx)
-			}
-			if v.enabled(CategorySchema) {
-				for _, t := range v.tables {
-					v.checkTableSchema(t)
-				}
-			}
-			if v.enabled(CategoryViews) && target.hasSignals {
-				v.checkViews(ctx)
-			}
-			if v.enabled(CategoryIAM) {
-				for _, t := range v.tables {
-					v.checkTablePermissions(ctx, t)
-				}
-			}
-		}
-		if v.enabled(CategoryStorageWrite) {
-			v.checkStorageWrite(ctx)
-		}
-		if v.enabled(CategoryAutoCreate) {
-			v.checkAutoCreate(ctx)
-		}
-		if v.enabled(CategoryCMEK) && !cmekProjectsDone[project] {
-			cmekProjectsDone[project] = true
-			if keys := projectKMSKeys[project]; len(keys) > 0 {
-				v.cfg.KMSKeys = keys
-				v.checkCMEK(ctx)
-			}
+			offloadSkipped = true
+		} else {
+			v := &validator{cfg: cfg, checks: allChecks}
+			v.checkOffload(ctx)
 		}
 	}
 
-	if ctx.Err() == nil && slices.Contains(cfg.Checks, CategoryOffload) {
-		v := &validator{cfg: cfg, checks: allChecks}
-		v.checkOffload(ctx)
-	}
-
-	r := &Report{
-		Project:            cfg.Project,
-		Dataset:            cfg.Dataset,
-		RoutedDestinations: routedLabels,
-		SchemaVersion:      cfg.Contract.String(),
-		Checks:             []Check{},
-	}
-	for _, cat := range allCategories {
-		r.Checks = append(r.Checks, allChecks[cat]...)
-	}
-	for _, c := range r.Checks {
-		switch c.Status {
-		case StatusPass:
-			r.Summary.Pass++
-		case StatusWarn:
-			r.Summary.Warn++
-		case StatusFail:
-			r.Summary.Fail++
-		case StatusSkip:
-			r.Summary.Skip++
-		}
-	}
-	r.Conforms = r.Summary.Fail == 0
-	return r, ctx.Err()
+	ctxErr := ctx.Err()
+	return buildReport(cfg, routedLabels, allChecks, ctxErr, interruptedTarget, uncheckedTargets, offloadSkipped), ctxErr
 }

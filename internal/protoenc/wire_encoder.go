@@ -19,6 +19,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/otlpjson"
@@ -68,6 +69,9 @@ func releaseScratch(s *encScratch) {
 
 func detectCanonicalTableKind(ts *storagepb.TableSchema) (canonicalTableKind, bool) {
 	sig, contract, ok := schema.ClassifyTableSchema(ts)
+	if !ok && ts != nil && hasASCIIUpperField(ts.GetFields()) {
+		sig, contract, ok = schema.ClassifyTableSchema(lowerTableSchemaNames(ts))
+	}
 	if !ok {
 		return tableCustom, false
 	}
@@ -82,6 +86,40 @@ func detectCanonicalTableKind(ts *storagepb.TableSchema) (canonicalTableKind, bo
 	default:
 		return tableCustom, false
 	}
+}
+
+func hasASCIIUpperField(fields []*storagepb.TableFieldSchema) bool {
+	for _, f := range fields {
+		if f == nil {
+			continue
+		}
+		name := f.GetName()
+		for i := 0; i < len(name); i++ {
+			if 'A' <= name[i] && name[i] <= 'Z' {
+				return true
+			}
+		}
+		if hasASCIIUpperField(f.GetFields()) {
+			return true
+		}
+	}
+	return false
+}
+
+func lowerTableSchemaNames(ts *storagepb.TableSchema) *storagepb.TableSchema {
+	cloned := proto.Clone(ts).(*storagepb.TableSchema)
+	var lowerFields func([]*storagepb.TableFieldSchema)
+	lowerFields = func(fields []*storagepb.TableFieldSchema) {
+		for _, f := range fields {
+			if f == nil {
+				continue
+			}
+			f.Name = asciiLower(f.GetName())
+			lowerFields(f.GetFields())
+		}
+	}
+	lowerFields(cloned.GetFields())
+	return cloned
 }
 
 // SupportsStreaming reports whether e is bound to the canonical table schema
@@ -107,6 +145,7 @@ func (e *Encoder) SupportsStreaming(signal string) bool {
 // so Encoder.Encode(transform.Row) runs with zero dynamicpb allocations.
 type wireFieldPlan struct {
 	name     string
+	lower    string
 	num      protowire.Number
 	kind     protoreflect.Kind
 	isList   bool
@@ -116,22 +155,26 @@ type wireFieldPlan struct {
 }
 
 type wireMsgPlan struct {
-	fields []wireFieldPlan
-	byName map[string]struct{}
+	fields    []wireFieldPlan
+	byName    map[string]int
+	byLower   map[string]int
+	hasNested bool
 }
 
 func compileWirePlan(md protoreflect.MessageDescriptor) *wireMsgPlan {
 	fds := md.Fields()
 	n := fds.Len()
 	plan := &wireMsgPlan{
-		fields: make([]wireFieldPlan, 0, n),
-		byName: make(map[string]struct{}, n),
+		fields:  make([]wireFieldPlan, 0, n),
+		byName:  make(map[string]int, n),
+		byLower: make(map[string]int, n),
 	}
 	for i := 0; i < n; i++ {
 		fd := fds.Get(i)
-		name := string(fd.Name())
+		name := fieldColumnName(fd)
 		fp := wireFieldPlan{
 			name:     name,
+			lower:    asciiLower(name),
 			num:      fd.Number(),
 			kind:     fd.Kind(),
 			isList:   fd.IsList(),
@@ -140,13 +183,18 @@ func compileWirePlan(md protoreflect.MessageDescriptor) *wireMsgPlan {
 		}
 		if fd.Kind() == protoreflect.MessageKind && !fd.IsMap() {
 			fp.nested = compileWirePlan(fd.Message())
+			plan.hasNested = true
 		}
 		plan.fields = append(plan.fields, fp)
-		plan.byName[name] = struct{}{}
 	}
 	slices.SortFunc(plan.fields, func(a, b wireFieldPlan) int {
 		return int(a.num - b.num)
 	})
+	for i := range plan.fields {
+		f := &plan.fields[i]
+		plan.byName[f.name] = i
+		plan.byLower[f.lower] = i
+	}
 	return plan
 }
 
@@ -166,12 +214,36 @@ func encodeRowWithPlan(plan *wireMsgPlan, row transform.Row) ([]byte, error) {
 	return out, nil
 }
 
+func fastPathMatchesAll(plan *wireMsgPlan, row transform.Row) bool {
+	matched := 0
+	for i := range plan.fields {
+		f := &plan.fields[i]
+		if _, ok := row[f.name]; ok {
+			matched++
+			continue
+		}
+		if f.lower != f.name {
+			if _, ok := row[f.lower]; ok {
+				matched++
+			}
+		}
+	}
+	return matched == len(row)
+}
+
 func appendWireRow(dst []byte, plan *wireMsgPlan, row transform.Row) ([]byte, error) {
+	if plan.hasNested && len(row) > 0 && !fastPathMatchesAll(plan, row) {
+		return appendWireRowFolded(dst, plan, row)
+	}
+	startLen := len(dst)
 	matched := 0
 	var missingReq string
 	for i := range plan.fields {
 		f := &plan.fields[i]
 		val, ok := row[f.name]
+		if !ok && f.lower != f.name {
+			val, ok = row[f.lower]
+		}
 		if !ok {
 			if f.required && missingReq == "" {
 				missingReq = f.name
@@ -179,87 +251,134 @@ func appendWireRow(dst []byte, plan *wireMsgPlan, row transform.Row) ([]byte, er
 			continue
 		}
 		matched++
-		if f.isList {
-			if f.kind != protoreflect.MessageKind {
-				var err error
-				dst, err = appendRepeatedScalars(dst, f, val)
-				if err != nil {
-					return dst, err
-				}
-				continue
-			}
-			var nested []transform.Row
-			switch v := val.(type) {
-			case nil:
-				continue
-			case []transform.Row:
-				nested = v
-			case []map[string]any:
-				nested = make([]transform.Row, len(v))
-				for j, item := range v {
-					nested[j] = item
-				}
-			default:
-				return dst, fmt.Errorf("column %q: expected a list of rows, got %T", f.name, val)
-			}
-			for j, item := range nested {
-				var err error
-				dst, err = appendEmbeddedMessage(dst, f.num, func(b []byte) ([]byte, error) {
-					return appendWireRow(b, f.nested, item)
-				})
-				if err != nil {
-					return dst, fmt.Errorf("column %q[%d]: %w", f.name, j, err)
-				}
-			}
-			continue
+		var err error
+		dst, err = appendWireField(dst, f, val, &missingReq)
+		if err != nil {
+			return dst, err
 		}
-		if f.kind == protoreflect.MessageKind {
-			var nested transform.Row
-			switch v := val.(type) {
-			case nil:
-			case transform.Row:
-				nested = v
-			case map[string]any:
-				nested = v
-			default:
-				return dst, fmt.Errorf("column %q: expected a row, got %T", f.name, val)
-			}
-			if nested == nil {
-				if f.required && missingReq == "" {
-					missingReq = f.name
-				}
-				continue
-			}
-			var err error
-			dst, err = appendEmbeddedMessage(dst, f.num, func(b []byte) ([]byte, error) {
-				return appendWireRow(b, f.nested, nested)
-			})
-			if err != nil {
-				return dst, fmt.Errorf("column %q: %w", f.name, err)
-			}
-			continue
+	}
+	if matched != len(row) {
+		return appendWireRowFolded(dst[:startLen], plan, row)
+	}
+	if missingReq != "" {
+		return dst, fmt.Errorf("required field %q not set", missingReq)
+	}
+	return dst, nil
+}
+
+func appendWireRowFolded(dst []byte, plan *wireMsgPlan, row transform.Row) ([]byte, error) {
+	keys := make([]string, 0, len(row))
+	for k := range row {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	vals := make([]any, len(plan.fields))
+	present := make([]bool, len(plan.fields))
+	matchedKey := make([]string, len(plan.fields))
+	for _, k := range keys {
+		idx, ok := plan.byName[k]
+		if !ok {
+			idx, ok = plan.byLower[asciiLower(k)]
 		}
-		if val == nil {
-			if f.required {
-				return dst, fmt.Errorf("column %q: required scalar cannot be nil", f.name)
+		if !ok {
+			return dst, fmt.Errorf("column %q is not present in the destination table schema", k)
+		}
+		if present[idx] {
+			return dst, fmt.Errorf("duplicate column %q and %q for schema column %q", matchedKey[idx], k, plan.fields[idx].name)
+		}
+		present[idx] = true
+		matchedKey[idx] = k
+		vals[idx] = row[k]
+	}
+
+	var missingReq string
+	for i := range plan.fields {
+		f := &plan.fields[i]
+		if !present[i] {
+			if f.required && missingReq == "" {
+				missingReq = f.name
 			}
 			continue
 		}
 		var err error
-		dst, err = appendScalarField(dst, f.num, f.kind, val)
+		dst, err = appendWireField(dst, f, vals[i], &missingReq)
 		if err != nil {
-			return dst, fmt.Errorf("column %q: %w", f.name, err)
-		}
-	}
-	if matched != len(row) {
-		for name := range row {
-			if _, ok := plan.byName[name]; !ok {
-				return dst, fmt.Errorf("column %q is not present in the destination table schema", name)
-			}
+			return dst, err
 		}
 	}
 	if missingReq != "" {
 		return dst, fmt.Errorf("required field %q not set", missingReq)
+	}
+	return dst, nil
+}
+
+func appendWireField(dst []byte, f *wireFieldPlan, val any, missingReq *string) ([]byte, error) {
+	if f.isList {
+		if f.kind != protoreflect.MessageKind {
+			return appendRepeatedScalars(dst, f, val)
+		}
+		var nested []transform.Row
+		switch v := val.(type) {
+		case nil:
+			return dst, nil
+		case []transform.Row:
+			nested = v
+		case []map[string]any:
+			nested = make([]transform.Row, len(v))
+			for j, item := range v {
+				nested[j] = item
+			}
+		default:
+			return dst, fmt.Errorf("column %q: expected a list of rows, got %T", f.name, val)
+		}
+		for j, item := range nested {
+			var err error
+			dst, err = appendEmbeddedMessage(dst, f.num, func(b []byte) ([]byte, error) {
+				return appendWireRow(b, f.nested, item)
+			})
+			if err != nil {
+				return dst, fmt.Errorf("column %q[%d]: %w", f.name, j, err)
+			}
+		}
+		return dst, nil
+	}
+	if f.kind == protoreflect.MessageKind {
+		var nested transform.Row
+		switch v := val.(type) {
+		case nil:
+		case transform.Row:
+			nested = v
+		case map[string]any:
+			nested = v
+		default:
+			return dst, fmt.Errorf("column %q: expected a row, got %T", f.name, val)
+		}
+		if nested == nil {
+			if f.required && *missingReq == "" {
+				*missingReq = f.name
+			}
+			return dst, nil
+		}
+		var err error
+		dst, err = appendEmbeddedMessage(dst, f.num, func(b []byte) ([]byte, error) {
+			return appendWireRow(b, f.nested, nested)
+		})
+		if err != nil {
+			return dst, fmt.Errorf("column %q: %w", f.name, err)
+		}
+		return dst, nil
+	}
+	if val == nil {
+		if f.required {
+			return dst, fmt.Errorf("column %q: required scalar cannot be nil", f.name)
+		}
+		return dst, nil
+	}
+	var err error
+	dst, err = appendScalarField(dst, f.num, f.kind, val)
+	if err != nil {
+		return dst, fmt.Errorf("column %q: %w", f.name, err)
 	}
 	return dst, nil
 }
