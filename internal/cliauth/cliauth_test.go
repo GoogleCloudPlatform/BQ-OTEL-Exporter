@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -1629,8 +1630,11 @@ func TestConfigIsZeroWhitespaceSliceHasAuthOptionAndNonSeekableFile(t *testing.T
 	})
 
 	t.Run("non-seekable pipe /dev/fd credentials file works across Validate and option builders", func(t *testing.T) {
-		if runtime.GOOS != "linux" {
-			t.Skip("non-seekable /dev/fd pipe test requires Linux /dev/fd")
+		if runtime.GOOS == "windows" {
+			t.Skip("non-seekable /dev/fd pipe test requires Unix /dev/fd")
+		}
+		if _, err := os.Stat("/dev/fd"); err != nil {
+			t.Skipf("/dev/fd unavailable on %s: %v", runtime.GOOS, err)
 		}
 		privPEM := generateRSAPrivateKeyPEM(t)
 		raw, err := json.Marshal(map[string]any{
@@ -1689,6 +1693,168 @@ func TestConfigIsZeroWhitespaceSliceHasAuthOptionAndNonSeekableFile(t *testing.T
 		}
 		defer closeSt()
 	})
+
+	t.Run("non-seekable pipe /dev/stdin credentials file works across Validate and option builders", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("non-seekable /dev/stdin pipe test requires Unix /dev/stdin")
+		}
+		if _, err := os.Stat("/dev/stdin"); err != nil {
+			t.Skipf("/dev/stdin unavailable on %s: %v", runtime.GOOS, err)
+		}
+		privPEM := generateRSAPrivateKeyPEM(t)
+		raw, err := json.Marshal(map[string]any{
+			"type":           "service_account",
+			"project_id":     "test-proj",
+			"private_key_id": "kid1",
+			"private_key":    privPEM,
+			"client_email":   "sa@test-proj.iam.gserviceaccount.com",
+			"token_uri":      "https://oauth2.googleapis.com/token",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = r.Close() }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.run=^TestDevStdinPipeCredentialsSubprocess$")
+		cmd.Env = append(os.Environ(), "GO_TEST_DEV_STDIN_HELPER=1")
+		cmd.Stdin = r
+		writeErrCh := make(chan error, 1)
+		go func() {
+			_, werr := w.Write(raw)
+			cerr := w.Close()
+			if werr != nil {
+				writeErrCh <- werr
+				return
+			}
+			writeErrCh <- cerr
+		}()
+
+		out, runErr := cmd.CombinedOutput()
+		if werr := <-writeErrCh; werr != nil {
+			t.Fatalf("pipe write: %v", werr)
+		}
+		if runErr != nil {
+			t.Fatalf("/dev/stdin subprocess failed: %v\noutput:\n%s", runErr, string(out))
+		}
+	})
+
+	t.Run("inherited regular file on /dev/stdin and /dev/fd/3 works across Validate and option builders", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("inherited /dev/stdin and /dev/fd/3 regular-file tests require Unix")
+		}
+		if _, err := os.Stat("/dev/stdin"); err != nil {
+			t.Skipf("/dev/stdin unavailable on %s: %v", runtime.GOOS, err)
+		}
+		if _, err := os.Stat("/dev/fd"); err != nil {
+			t.Skipf("/dev/fd unavailable on %s: %v", runtime.GOOS, err)
+		}
+		privPEM := generateRSAPrivateKeyPEM(t)
+		saPath := writeServiceAccountCredFile(t, privPEM, "")
+
+		t.Run("regular_file_dev_stdin", func(t *testing.T) {
+			f, err := os.Open(saPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = f.Close() }()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.run=^TestDevStdinPipeCredentialsSubprocess$")
+			cmd.Env = append(os.Environ(), "GO_TEST_DEV_STDIN_HELPER=1", "GO_TEST_INHERITED_FD_PATH=/dev/stdin")
+			cmd.Stdin = f
+			out, runErr := cmd.CombinedOutput()
+			if runErr != nil {
+				t.Fatalf("/dev/stdin regular-file subprocess failed: %v\noutput:\n%s", runErr, string(out))
+			}
+		})
+
+		t.Run("unlinked_regular_file_dev_stdin_herestring", func(t *testing.T) {
+			raw, err := os.ReadFile(saPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tmpPath := filepath.Join(t.TempDir(), "herestring.json")
+			if err := os.WriteFile(tmpPath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Open(tmpPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = f.Close() }()
+			if err := os.Remove(tmpPath); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.run=^TestDevStdinPipeCredentialsSubprocess$")
+			cmd.Env = append(os.Environ(), "GO_TEST_DEV_STDIN_HELPER=1", "GO_TEST_INHERITED_FD_PATH=/dev/stdin")
+			cmd.Stdin = f
+			out, runErr := cmd.CombinedOutput()
+			if runErr != nil {
+				t.Fatalf("/dev/stdin unlinked regular-file subprocess failed: %v\noutput:\n%s", runErr, string(out))
+			}
+		})
+
+		t.Run("regular_file_dev_fd_3", func(t *testing.T) {
+			f, err := os.Open(saPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = f.Close() }()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.run=^TestDevStdinPipeCredentialsSubprocess$")
+			cmd.Env = append(os.Environ(), "GO_TEST_DEV_STDIN_HELPER=1", "GO_TEST_INHERITED_FD_PATH=/dev/fd/3")
+			cmd.ExtraFiles = []*os.File{f}
+			out, runErr := cmd.CombinedOutput()
+			if runErr != nil {
+				t.Fatalf("/dev/fd/3 regular-file subprocess failed: %v\noutput:\n%s", runErr, string(out))
+			}
+		})
+	})
+}
+
+func TestDevStdinPipeCredentialsSubprocess(t *testing.T) {
+	if os.Getenv("GO_TEST_DEV_STDIN_HELPER") != "1" {
+		t.Skip("helper subprocess test")
+	}
+	credPath := os.Getenv("GO_TEST_INHERITED_FD_PATH")
+	if credPath == "" {
+		credPath = "/dev/stdin"
+	}
+	cfg := &Config{CredentialsFile: credPath}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate(%s): %v", credPath, err)
+	}
+	ctx := context.Background()
+	_, closeBQ, err := cfg.BigQueryRESTOptions(ctx)
+	if err != nil {
+		t.Fatalf("BigQueryRESTOptions(%s): %v", credPath, err)
+	}
+	defer closeBQ()
+
+	_, closeW, err := cfg.BigQueryWriteOptions(ctx)
+	if err != nil {
+		t.Fatalf("BigQueryWriteOptions(%s): %v", credPath, err)
+	}
+	defer closeW()
+
+	_, closeSt, err := cfg.StorageOptions(ctx, nil)
+	if err != nil {
+		t.Fatalf("StorageOptions(%s): %v", credPath, err)
+	}
+	defer closeSt()
 }
 
 func TestNilConfigAndConcurrentCredCacheInit(t *testing.T) {
@@ -2177,11 +2343,9 @@ func (r failingCliauthCredentialsReader) Read([]byte) (int, error) {
 }
 
 func TestReadBoundedCredentialsFileErrorFormatting(t *testing.T) {
-	t.Parallel()
-
 	t.Run("open_io_errors", func(t *testing.T) {
-		t.Parallel()
-		absent := filepath.Join(t.TempDir(), "absent.json")
+		dir := t.TempDir()
+		absent := filepath.Join(dir, "absent.json")
 
 		_, err := readBoundedCredentialsFile(absent)
 		if err == nil {
@@ -2204,57 +2368,69 @@ func TestReadBoundedCredentialsFileErrorFormatting(t *testing.T) {
 			t.Fatalf("readBoundedCredentialsFile(absent) = %q, want prefix %q", err.Error(), "reading -credentials-file: ")
 		}
 
+		existing := filepath.Join(dir, "existing.json")
+		if err := os.WriteFile(existing, []byte(`{"type":"authorized_user"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origOpen := openRegularFile
+		t.Cleanup(func() { openRegularFile = origOpen })
+
 		other := &fs.PathError{Op: "open", Path: "/tmp/other.json", Err: fs.ErrPermission}
-		_, err = readBoundedCredentialsFileWithOpen(absent, func(string) (*os.File, error) { return nil, other })
-		wantOther := fmt.Sprintf("reading -credentials-file %q: %s", absent, other.Error())
+		openRegularFile = func(string) (*os.File, error) { return nil, other }
+		_, err = readBoundedCredentialsFile(existing)
+		wantOther := fmt.Sprintf("reading -credentials-file %q: %s", existing, other.Error())
 		if err == nil || err.Error() != wantOther {
-			t.Fatalf("readBoundedCredentialsFileWithOpen(mismatched) = %v, want %q", err, wantOther)
+			t.Fatalf("readBoundedCredentialsFile(mismatched) = %v, want %q", err, wantOther)
 		}
 		if !errors.Is(err, fs.ErrPermission) {
-			t.Fatalf("readBoundedCredentialsFileWithOpen(mismatched) = %v, want fs.ErrPermission", err)
+			t.Fatalf("readBoundedCredentialsFile(mismatched) = %v, want fs.ErrPermission", err)
 		}
 
 		plainErr := errors.New("open fault")
-		_, err = readBoundedCredentialsFileWithOpen(absent, func(string) (*os.File, error) { return nil, plainErr })
-		wantPlain := fmt.Sprintf("reading -credentials-file %q: open fault", absent)
+		openRegularFile = func(string) (*os.File, error) { return nil, plainErr }
+		_, err = readBoundedCredentialsFile(existing)
+		wantPlain := fmt.Sprintf("reading -credentials-file %q: open fault", existing)
 		if err == nil || err.Error() != wantPlain {
-			t.Fatalf("readBoundedCredentialsFileWithOpen(plain) = %v, want %q", err, wantPlain)
+			t.Fatalf("readBoundedCredentialsFile(plain) = %v, want %q", err, wantPlain)
 		}
 		if !errors.Is(err, plainErr) {
-			t.Fatalf("readBoundedCredentialsFileWithOpen(plain) = %v, want %v", err, plainErr)
+			t.Fatalf("readBoundedCredentialsFile(plain) = %v, want %v", err, plainErr)
 		}
 	})
 
 	t.Run("fstat_io_path_error", func(t *testing.T) {
-		t.Parallel()
 		path := filepath.Join(t.TempDir(), "fstat-err.json")
 		if err := os.WriteFile(path, []byte(`{"type":"authorized_user"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
-		_, err := readBoundedCredentialsFileWithOpen(path, func(name string) (*os.File, error) {
+		origOpen := openRegularFile
+		t.Cleanup(func() { openRegularFile = origOpen })
+		openRegularFile = func(name string) (*os.File, error) {
 			f, openErr := os.Open(name)
 			if openErr != nil {
 				return nil, openErr
 			}
 			_ = f.Close()
 			return f, nil
-		})
+		}
+
+		_, err := readBoundedCredentialsFile(path)
 		if err == nil {
-			t.Fatal("readBoundedCredentialsFileWithOpen(closed f.Stat) = nil, want error")
+			t.Fatal("readBoundedCredentialsFile(closed f.Stat) = nil, want error")
 		}
 		var pathErr *fs.PathError
 		if !errors.As(err, &pathErr) || pathErr.Path != path {
-			t.Fatalf("readBoundedCredentialsFileWithOpen(closed f.Stat) = %v, want *fs.PathError with Path %q", err, path)
+			t.Fatalf("readBoundedCredentialsFile(closed f.Stat) = %v, want *fs.PathError with Path %q", err, path)
 		}
 		if strings.Count(err.Error(), path) != 1 {
-			t.Fatalf("readBoundedCredentialsFileWithOpen(closed f.Stat) = %q, want path once", err.Error())
+			t.Fatalf("readBoundedCredentialsFile(closed f.Stat) = %q, want path once", err.Error())
 		}
 		if strings.Contains(err.Error(), fmt.Sprintf("reading -credentials-file %q:", path)) {
-			t.Fatalf("readBoundedCredentialsFileWithOpen(closed f.Stat) = %q, must not duplicate path", err.Error())
+			t.Fatalf("readBoundedCredentialsFile(closed f.Stat) = %q, must not duplicate path", err.Error())
 		}
 		if !strings.HasPrefix(err.Error(), "reading -credentials-file: ") {
-			t.Fatalf("readBoundedCredentialsFileWithOpen(closed f.Stat) = %q, want prefix %q", err.Error(), "reading -credentials-file: ")
+			t.Fatalf("readBoundedCredentialsFile(closed f.Stat) = %q, want prefix %q", err.Error(), "reading -credentials-file: ")
 		}
 	})
 
