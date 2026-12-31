@@ -215,14 +215,6 @@ func ClassifyOffloadFailure(err error) (errorCode string, permanent bool, op Err
 		case http.StatusForbidden:
 			return "http_403", true, op
 		case http.StatusNotFound:
-			// On OpMetadataGet (only reached after an ifGenerationMatch=0
-			// upload received HTTP 412), HTTP 404 means the pre-existing
-			// object expired or was deleted between the 412 and metadata GET;
-			// retrying the POST upload can now succeed, whereas HTTP 404 on
-			// OpUpload indicates a missing bucket and stays fail-fast permanent.
-			if op == OpMetadataGet {
-				return "http_404", false, op
-			}
 			return "http_404", true, op
 		case http.StatusRequestTimeout:
 			return "http_408", false, op
@@ -536,6 +528,73 @@ func readAndCloseGCSResponseBody(body io.ReadCloser) ([]byte, bool, error) {
 	return buf, truncated, err
 }
 
+var permanentGCSPreconditionMessageIndicators = []string{
+	"org policy",
+	"orgpolicy",
+	"organization policy",
+	"violates constraint",
+	"encryption enforcement",
+	"customer-managed encryption key",
+	"cloud kms",
+}
+
+func hasPermanentGCSPreconditionMessage(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, indicator := range permanentGCSPreconditionMessageIndicators {
+		if strings.Contains(lower, indicator) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPermanentGCSPreconditionFailure reports whether a GCS HTTP 412 response
+// body indicates a permanent upload rejection (such as an organization policy,
+// CMEK, Cloud KMS, or bucket encryption enforcement failure) rather than a
+// conditional ifGenerationMatch=0 object-existence conflict.
+//
+// In the GCS JSON API v1, permanent policy and encryption rejections often
+// share reason "conditionNotMet" with conditional upload conflicts and carry
+// the diagnostic detail in error.message or error.errors[].message. Empty,
+// truncated, unreadable, or non-JSON 412 responses return false so callers
+// fall through to the existing-object metadata lookup and bounded retry path.
+func isPermanentGCSPreconditionFailure(body []byte, truncated bool, readErr error) bool {
+	if readErr != nil || truncated || len(body) == 0 {
+		return false
+	}
+	var payload struct {
+		Error struct {
+			Message string `json:"message"`
+			Errors  []struct {
+				Reason  string `json:"reason"`
+				Message string `json:"message"`
+			} `json:"errors"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return false
+	}
+	if hasPermanentGCSPreconditionMessage(payload.Error.Message) {
+		return true
+	}
+	hasReason := false
+	sawConditionNotMet := false
+	for _, item := range payload.Error.Errors {
+		if hasPermanentGCSPreconditionMessage(item.Message) {
+			return true
+		}
+		reason := strings.TrimSpace(item.Reason)
+		if reason == "" {
+			continue
+		}
+		hasReason = true
+		if strings.EqualFold(reason, "conditionNotMet") {
+			sawConditionNotMet = true
+		}
+	}
+	return hasReason && !sawConditionNotMet
+}
+
 func isMalformedRedirectLocationError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "failed to parse Location header")
 }
@@ -703,11 +762,15 @@ func redactURLError(err error) error {
 // media upload endpoint and returns verified object generation, update
 // timestamp (Unix microseconds), and lowercase-hex MD5 when provided by GCS.
 //
-// When a content-addressed ifGenerationMatch=0 upload returns HTTP 412 and the
-// follow-up metadata GET returns HTTP 404 (for example, when the pre-existing
-// object expired or was deleted between the two calls), WriteObjectWithMetadata
-// retries the upload once before returning the retryable OpMetadataGet 404
-// error.
+// When a content-addressed ifGenerationMatch=0 upload returns HTTP 412
+// indicating a permanent policy or encryption rejection (via error.message /
+// error.errors[].message indicators or explicit non-"conditionNotMet" JSON
+// error reasons), WriteObjectWithMetadata returns a permanent OpUpload HTTP
+// 412 error immediately without performing a metadata lookup or retry.
+// Otherwise, it performs a follow-up metadata GET (OpMetadataGet); if that
+// lookup returns HTTP 404 (for example, when the pre-existing object expired
+// or was deleted between the two calls), WriteObjectWithMetadata retries the
+// upload once in-flight before returning the permanent OpMetadataGet 404 error.
 func (s *GCSBlobStore) WriteObjectWithMetadata(
 	ctx context.Context, bucket, object string, contentType string, data []byte,
 ) (ObjectMetadata, error) {
@@ -735,6 +798,13 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 		body, truncated, readErr := readAndCloseGCSResponseBody(resp.Body)
 
 		if resp.StatusCode == http.StatusPreconditionFailed {
+			if isPermanentGCSPreconditionFailure(body, truncated, readErr) {
+				return ObjectMetadata{}, &GCSHTTPError{
+					StatusCode: resp.StatusCode,
+					Status:     http.StatusText(resp.StatusCode),
+					Operation:  OpUpload,
+				}
+			}
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", ctxErr)
 			}
