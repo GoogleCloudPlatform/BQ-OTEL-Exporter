@@ -2701,8 +2701,12 @@ func TestEnvelopeOffload1000RecordsDedupAndInsertIDFidelity(t *testing.T) {
 		return &countingEnvelopeOffloader{inner: off, conc: 4}, store
 	}
 
+	// Keep MaxValueBytes between len(bigServiceName) (277) and len(bigResAttr) /
+	// len(bigScopeAttr) (300) with MinBytes=200: resource.attributes["service.name"]
+	// is still offloaded while inline service_name satisfies MaxValueBytes, and
+	// bigResAttr/bigScopeAttr still require offload to pass post-offload limits.
 	lim := transform.DefaultLimits()
-	lim.MaxValueBytes = 128
+	lim.MaxValueBytes = 280
 
 	// 1. LogRows 1,000-record verification.
 	spyLogs, storeLogs := newSpy(t)

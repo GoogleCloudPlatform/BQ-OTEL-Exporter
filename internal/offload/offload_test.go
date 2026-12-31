@@ -7079,3 +7079,126 @@ func TestOffloaderUploadCandidatesPreservesDeadlineError(t *testing.T) {
 		}
 	})
 }
+
+func TestOffloaderPredictOffloadedValueLen(t *testing.T) {
+	t.Run("nil_receiver_returns_not_offloaded", func(t *testing.T) {
+		var nilOff *Offloader
+		v := pcommon.NewValueStr(strings.Repeat("x", 1024))
+		if gotLen, ok := nilOff.PredictOffloadedValueLen(schema.SignalLogs, v); ok || gotLen != 0 {
+			t.Fatalf("nil PredictOffloadedValueLen = (%d, %v), want (0, false)", gotLen, ok)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		bucket string
+		prefix string
+		signal string
+		now    time.Time
+	}{
+		{
+			name:   "logs_with_prefix",
+			bucket: "test-bucket",
+			prefix: "otel-offload/v1",
+			signal: schema.SignalLogs,
+			now:    time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC),
+		},
+		{
+			name:   "spans_without_prefix",
+			bucket: "plain-bucket",
+			prefix: "",
+			signal: schema.SignalSpans,
+			now:    time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:   "five_digit_year_date_format",
+			bucket: "future-bucket",
+			prefix: "p",
+			signal: schema.SignalLogs,
+			now:    time.Date(10000, 12, 31, 23, 59, 59, 0, time.UTC),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewMemoryBlobStore()
+			off, err := New(store, Options{
+				Bucket:         tc.bucket,
+				Prefix:         tc.prefix,
+				MinBytes:       64,
+				MaxObjectBytes: 256,
+				Now:            func() time.Time { return tc.now },
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			// Non-eligible boundaries and non-scalar types must predict (0, false) with 0 I/O.
+			for _, notElig := range []struct {
+				label string
+				val   pcommon.Value
+			}{
+				{"str_below_min", pcommon.NewValueStr(strings.Repeat("a", 63))},
+				{"str_above_max", pcommon.NewValueStr(strings.Repeat("a", 257))},
+				{"bytes_below_min", func() pcommon.Value {
+					v := pcommon.NewValueBytes()
+					v.Bytes().FromRaw(bytes.Repeat([]byte{'b'}, 63))
+					return v
+				}()},
+				{"bytes_above_max", func() pcommon.Value {
+					v := pcommon.NewValueBytes()
+					v.Bytes().FromRaw(bytes.Repeat([]byte{'b'}, 257))
+					return v
+				}()},
+				{"int_scalar", pcommon.NewValueInt(42)},
+				{"bool_scalar", pcommon.NewValueBool(true)},
+				{"map_container", pcommon.NewValueMap()},
+				{"slice_container", pcommon.NewValueSlice()},
+			} {
+				if gotLen, ok := off.PredictOffloadedValueLen(tc.signal, notElig.val); ok || gotLen != 0 {
+					t.Fatalf("%s: PredictOffloadedValueLen = (%d, %v), want (0, false)", notElig.label, gotLen, ok)
+				}
+			}
+			if got := store.Count(); got != 0 {
+				t.Fatalf("PredictOffloadedValueLen wrote %d objects, want 0", got)
+			}
+
+			// Exact byte-for-byte placeholder length parity against real offload output
+			// for both string and bytes at MinBytes and MaxObjectBytes boundaries.
+			for _, size := range []int{64, 256} {
+				beforeCount := store.Count()
+				strVal := pcommon.NewValueStr(strings.Repeat("s", size))
+				predStrLen, okStr := off.PredictOffloadedValueLen(tc.signal, strVal)
+				if !okStr {
+					t.Fatalf("str len=%d: predicted not offloaded", size)
+				}
+
+				bytesVal := pcommon.NewValueBytes()
+				bytesVal.Bytes().FromRaw(bytes.Repeat([]byte{0xde}, size))
+				predBytesLen, okBytes := off.PredictOffloadedValueLen(tc.signal, bytesVal)
+				if !okBytes {
+					t.Fatalf("bytes len=%d: predicted not offloaded", size)
+				}
+				if predBytesLen != predStrLen+len(".bin") {
+					t.Fatalf("size=%d: predBytesLen=%d, want predStrLen(%d)+4", size, predBytesLen, predStrLen)
+				}
+				if got := store.Count(); got != beforeCount {
+					t.Fatalf("PredictOffloadedValueLen performed storage writes: %d -> %d", beforeCount, got)
+				}
+
+				res := pcommon.NewResource()
+				res.Attributes().PutStr("k_str", strings.Repeat("s", size))
+				res.Attributes().PutEmptyBytes("k_bytes").FromRaw(bytes.Repeat([]byte{0xde}, size))
+				if _, mutated, err := off.OffloadResource(context.Background(), tc.signal, res); err != nil || !mutated {
+					t.Fatalf("OffloadResource(size=%d) = (mutated=%v, err=%v), want (true, nil)", size, mutated, err)
+				}
+				gotStr, _ := res.Attributes().Get("k_str")
+				gotBytes, _ := res.Attributes().Get("k_bytes")
+				if len(gotStr.Str()) != predStrLen {
+					t.Fatalf("size=%d string placeholder %q len = %d, predicted = %d", size, gotStr.Str(), len(gotStr.Str()), predStrLen)
+				}
+				if len(gotBytes.Str()) != predBytesLen {
+					t.Fatalf("size=%d bytes placeholder %q len = %d, predicted = %d", size, gotBytes.Str(), len(gotBytes.Str()), predBytesLen)
+				}
+			}
+		})
+	}
+}

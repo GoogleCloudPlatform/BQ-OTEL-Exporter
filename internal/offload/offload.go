@@ -1680,7 +1680,47 @@ type offloadCandidate struct {
 	data        []byte
 }
 
-var _ transform.EnvelopePayloadOffloader = (*Offloader)(nil)
+var (
+	_ transform.EnvelopePayloadOffloader      = (*Offloader)(nil)
+	_ transform.PostOffloadValueSizePredictor = (*Offloader)(nil)
+)
+
+// PredictOffloadedValueLen reports, without performing storage I/O or mutating
+// v, whether v is a scalar string or bytes value within [minBytes, maxObjectBytes]
+// and the exact byte length of the "<offloaded:gs://...>" placeholder string
+// that uploadCandidates would write for signal.
+func (o *Offloader) PredictOffloadedValueLen(signal string, v pcommon.Value) (int, bool) {
+	if o == nil {
+		return 0, false
+	}
+	var n, extLen int
+	switch v.Type() {
+	case pcommon.ValueTypeStr:
+		n = len(v.Str())
+	case pcommon.ValueTypeBytes:
+		n = v.Bytes().Len()
+		extLen = len(".bin")
+	default:
+		return 0, false
+	}
+	if n < o.minBytes || n > o.maxObjectBytes {
+		return 0, false
+	}
+	nowFn := o.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	var dateBuf [32]byte
+	dateLen := len(nowFn().UTC().AppendFormat(dateBuf[:0], "2006-01-02"))
+	prefixLen := 0
+	if o.prefix != "" {
+		prefixLen = len(o.prefix) + 1 // "<prefix>/"
+	}
+	// Placeholder format:
+	//   "<offloaded:gs://<bucket>/[<prefix>/]<signal>/<datePart>/<64-hex><ext>>"
+	placeholderLen := len("<offloaded:gs://") + len(o.bucket) + 1 + prefixLen + len(signal) + 1 + dateLen + 1 + sha256.Size*2 + extLen + len(">")
+	return placeholderLen, true
+}
 
 // HasEligibleResource reports whether resource contains any string or bytes
 // value within [minBytes, maxObjectBytes] that would be offloaded.

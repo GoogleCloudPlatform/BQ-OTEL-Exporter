@@ -132,6 +132,13 @@ func (b *barrierEnvelopeOffloader) OffloadLogRecordTracked(ctx context.Context, 
 	return b.inner.OffloadLogRecordTracked(ctx, lr)
 }
 
+func (b *barrierEnvelopeOffloader) PredictOffloadedValueLen(signal string, v pcommon.Value) (int, bool) {
+	if p, ok := b.inner.(transform.PostOffloadValueSizePredictor); ok {
+		return p.PredictOffloadedValueLen(signal, v)
+	}
+	return 0, false
+}
+
 func TestEnvelopeOffloadConcurrentResourcesAndScopes(t *testing.T) {
 	fixedTime := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
 	const numEnvelopes = 4
@@ -297,8 +304,11 @@ func TestEnvelopeOffloadPreservesPreOffloadServiceNameAndDedupIdentity(t *testin
 		return off
 	}
 
+	// Keep MaxValueBytes >= len(bigServiceName) (278) while MinBytes (200) <
+	// len(bigServiceName) so resource.attributes["service.name"] is offloaded
+	// while the inline pre-offload service_name column stays within MaxValueBytes.
 	lim := transform.DefaultLimits()
-	lim.MaxValueBytes = 140
+	lim.MaxValueBytes = 280
 
 	extractResSvcFromJSON := func(t *testing.T, rawJSON string) string {
 		t.Helper()
@@ -638,6 +648,10 @@ func (a *legacyAdapter) OffloadLogTracked(ctx context.Context, lr plog.LogRecord
 	return a.off.OffloadLogTracked(ctx, lr, res, scope)
 }
 
+func (a *legacyAdapter) PredictOffloadedValueLen(signal string, v pcommon.Value) (int, bool) {
+	return a.off.PredictOffloadedValueLen(signal, v)
+}
+
 type deterministicVersionStore struct {
 	inner *offload.MemoryBlobStore
 }
@@ -922,8 +936,11 @@ func TestOffloadServiceNameTwoUTCDatesInsertIDInvariantAndPathParity(t *testing.
 	}
 	logMD := buildTestMessageDescriptor(t, "two_dates_logs", logEnc.Descriptor())
 
+	// Keep MaxValueBytes >= len(bigSvc) (233) while MinBytes (200) < len(bigSvc)
+	// so resource.attributes["service.name"] is offloaded on both UTC dates while
+	// the inline pre-offload service_name column stays within MaxValueBytes.
 	lim := transform.DefaultLimits()
-	lim.MaxValueBytes = 140
+	lim.MaxValueBytes = 256
 
 	newOff := func(t *testing.T, ts time.Time) *offload.Offloader {
 		t.Helper()
@@ -1289,4 +1306,294 @@ func TestEnvelopeOffloadUnmutatedClonesUnderTruncate(t *testing.T) {
 	if v, ok := ss.Scope().Attributes().Get("scope_long"); !ok || v.Str() != wantScopeLong {
 		t.Fatalf("caller scope mutated in place: ok=%v len(scope_long)=%d (want %d)", ok, len(v.Str()), len(wantScopeLong))
 	}
+}
+
+func TestResolveLogInsertIDsOffloadParityMixedAndPlaceholderBounds(t *testing.T) {
+	fixedTime := time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
+	logEnc, err := protoenc.New(schema.LogsTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(logs): %v", err)
+	}
+	const maxRowBytes = 1 << 20
+
+	newOffloader := func(t *testing.T, bucket, prefix string, minBytes, maxObjBytes int) (*offload.Offloader, *offload.MemoryBlobStore) {
+		t.Helper()
+		store := offload.NewMemoryBlobStore()
+		off, err := offload.New(store, offload.Options{
+			Bucket:         bucket,
+			Prefix:         prefix,
+			MinBytes:       minBytes,
+			MaxObjectBytes: maxObjBytes,
+			Now:            func() time.Time { return fixedTime },
+		})
+		if err != nil {
+			t.Fatalf("offload.New: %v", err)
+		}
+		return off, store
+	}
+
+	assertFullParity := func(t *testing.T, ld plog.Logs, lim transform.Limits, mkOff func() (transform.PayloadOffloader, *offload.MemoryBlobStore), wantIDCount int, wantEmptyAt []int) {
+		t.Helper()
+		offRows, _ := mkOff()
+		rowsOpts := transform.Options{
+			Limits:             lim,
+			PayloadOffloader:   offRows,
+			SynthesizeInsertID: true,
+		}
+		rows, rejects := transform.LogRows(ld, rowsOpts)
+
+		offStream, _ := mkOff()
+		streamOpts := transform.Options{
+			Limits:             lim,
+			PayloadOffloader:   offStream,
+			SynthesizeInsertID: true,
+		}
+		enc, kept, streamRej, streamDrops := transform.StreamLogRows(ld, streamOpts, maxRowBytes, logEnc)
+		if len(streamDrops) != 0 {
+			t.Fatalf("unexpected StreamLogRows drops: %+v", streamDrops)
+		}
+		if len(enc) != len(rows) || len(streamRej) != len(rejects) {
+			t.Fatalf("LogRows vs StreamLogRows mismatch: rows=%d enc=%d rej=%+v streamRej=%+v", len(rows), len(enc), rejects, streamRej)
+		}
+
+		// Build expected ID slice indexed by flattened record ordinal.
+		wantIDs := make([]string, ld.LogRecordCount())
+		rowIdx := 0
+		for _, k := range kept {
+			wantIDs[k] = rows[rowIdx]["insert_id"].(string)
+			rowIdx++
+		}
+		if len(wantIDs) != wantIDCount {
+			t.Fatalf("wantIDs len = %d, want %d", len(wantIDs), wantIDCount)
+		}
+		for _, idx := range wantEmptyAt {
+			if wantIDs[idx] != "" {
+				t.Fatalf("expected LogRows/StreamLogRows to reject index %d, got insert_id=%q", idx, wantIDs[idx])
+			}
+		}
+
+		offResolve, resolveStore := mkOff()
+		resolveOpts := transform.Options{
+			Limits:             lim,
+			PayloadOffloader:   offResolve,
+			SynthesizeInsertID: true,
+		}
+		gotIDs := transform.ResolveLogInsertIDs(ld, resolveOpts)
+		if !slices.Equal(gotIDs, wantIDs) {
+			t.Fatalf("ResolveLogInsertIDs = %q, want %q (LogRows rejects=%+v)", gotIDs, wantIDs, rejects)
+		}
+		if n := resolveStore.Count(); n != 0 {
+			t.Fatalf("ResolveLogInsertIDs wrote %d objects, want 0", n)
+		}
+
+		// Also verify ResolveLogInsertIDsForIndices on all indices and on non-empty subset.
+		allIdx := make([]int, len(wantIDs))
+		for i := range allIdx {
+			allIdx[i] = i
+		}
+		gotForAll := transform.ResolveLogInsertIDsForIndices(ld, allIdx, resolveOpts)
+		if !slices.Equal(gotForAll, wantIDs) {
+			t.Fatalf("ResolveLogInsertIDsForIndices(all) = %q, want %q", gotForAll, wantIDs)
+		}
+		if n := resolveStore.Count(); n != 0 {
+			t.Fatalf("ResolveLogInsertIDsForIndices wrote %d objects, want 0", n)
+		}
+	}
+
+	t.Run("subcase_A_min_bytes_gt_max_value_bytes_mixed_record", func(t *testing.T) {
+		lim := transform.DefaultLimits()
+		lim.MaxValueBytes = 256
+		lim.OnOversize = transform.OnOversizeReject
+
+		ld := plog.NewLogs()
+		sl := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
+		lr0 := sl.LogRecords().AppendEmpty()
+		lr0.SetTimestamp(1_000_000_000)
+		lr0.Body().SetStr("same")
+		lr0.Attributes().PutStr("eligible_big", strings.Repeat("E", 1500))
+		lr0.Attributes().PutStr("inline_oversize", strings.Repeat("O", 500))
+
+		lr1 := sl.LogRecords().AppendEmpty()
+		lr1.SetTimestamp(1_000_000_000)
+		lr1.Body().SetStr("same")
+
+		assertFullParity(t, ld, lim, func() (transform.PayloadOffloader, *offload.MemoryBlobStore) {
+			return newOffloader(t, "test-bucket", "otel-offload", 1000, 4096)
+		}, 2, []int{0})
+	})
+
+	t.Run("subcase_B_over_max_object_bytes_alongside_eligible_attr", func(t *testing.T) {
+		lim := transform.DefaultLimits()
+		lim.MaxValueBytes = 256
+		lim.OnOversize = transform.OnOversizeReject
+
+		ld := plog.NewLogs()
+		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(1_000_000_000)
+		lr.Body().SetStr("ok")
+		lr.Attributes().PutStr("eligible", strings.Repeat("E", 512))
+		lr.Attributes().PutStr("too_large_for_offload", strings.Repeat("X", 2000))
+
+		assertFullParity(t, ld, lim, func() (transform.PayloadOffloader, *offload.MemoryBlobStore) {
+			return newOffloader(t, "test-bucket", "otel-offload", 128, 1024)
+		}, 1, []int{0})
+	})
+
+	t.Run("subcase_C1_mixed_resource_bag_envelope", func(t *testing.T) {
+		lim := transform.DefaultLimits()
+		lim.MaxValueBytes = 256
+		lim.OnOversize = transform.OnOversizeReject
+
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("res_eligible", strings.Repeat("E", 1500))
+		rl.Resource().Attributes().PutStr("res_inline_oversize", strings.Repeat("O", 500))
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(1_000_000_000)
+		lr.Body().SetStr("ok")
+
+		assertFullParity(t, ld, lim, func() (transform.PayloadOffloader, *offload.MemoryBlobStore) {
+			return newOffloader(t, "test-bucket", "otel-offload", 1000, 4096)
+		}, 1, []int{0})
+	})
+
+	t.Run("subcase_C2_legacy_eligible_offloader_cross_bag_bleed", func(t *testing.T) {
+		lim := transform.DefaultLimits()
+		lim.MaxValueBytes = 256
+		lim.OnOversize = transform.OnOversizeReject
+
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("res_eligible", strings.Repeat("E", 1500))
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(1_000_000_000)
+		lr.Body().SetStr("ok")
+		lr.Attributes().PutStr("lr_inline_oversize", strings.Repeat("O", 500))
+
+		assertFullParity(t, ld, lim, func() (transform.PayloadOffloader, *offload.MemoryBlobStore) {
+			off, store := newOffloader(t, "test-bucket", "otel-offload", 1000, 4096)
+			return &legacyAdapter{off: off, conc: 1}, store
+		}, 1, []int{0})
+	})
+
+	t.Run("subcase_D_placeholder_uri_exceeds_max_value_bytes", func(t *testing.T) {
+		lim := transform.DefaultLimits()
+		lim.MaxValueBytes = 80
+		lim.OnOversize = transform.OnOversizeReject
+
+		ld := plog.NewLogs()
+		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(1_000_000_000)
+		lr.Body().SetStr(strings.Repeat("B", 200))
+
+		assertFullParity(t, ld, lim, func() (transform.PayloadOffloader, *offload.MemoryBlobStore) {
+			return newOffloader(t, "test-bucket", "otel-offload", 64, 4096)
+		}, 1, []int{0})
+	})
+
+	t.Run("subcase_E_bytes_bin_extension_nested_and_invalid_utf8_parity", func(t *testing.T) {
+		// Exact string placeholder length for bucket="test-bucket", prefix="otel-offload",
+		// signal="logs", date="2026-10-11", 64-hex sha256:
+		// "<offloaded:gs://test-bucket/otel-offload/logs/2026-10-11/" (57) + 64 + ">" (1) = 122 bytes.
+		// Bytes adds ".bin" (+4) = 126 bytes.
+		const strPlaceholderLen = 122
+		lim := transform.DefaultLimits()
+		lim.MaxValueBytes = strPlaceholderLen
+		lim.OnOversize = transform.OnOversizeReject
+
+		ld := plog.NewLogs()
+		sl := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
+
+		// Record 0: eligible string body (placeholder 122 <= 122) -> ACCEPTED.
+		lr0 := sl.LogRecords().AppendEmpty()
+		lr0.SetTimestamp(1_000_000_000)
+		lr0.Body().SetStr(strings.Repeat("S", 300))
+
+		// Record 1: eligible bytes body (placeholder with .bin = 126 > 122) -> REJECTED.
+		lr1 := sl.LogRecords().AppendEmpty()
+		lr1.SetTimestamp(1_000_000_000)
+		lr1.Body().SetEmptyBytes().FromRaw(bytes.Repeat([]byte{'b'}, 300))
+
+		// Record 2: nested map mixing eligible string with ineligible oversize string -> REJECTED.
+		lr2 := sl.LogRecords().AppendEmpty()
+		lr2.SetTimestamp(1_000_000_000)
+		lr2.Body().SetStr("ok")
+		nested := lr2.Attributes().PutEmptyMap("nested")
+		nested.PutStr("eligible", strings.Repeat("E", 300))
+		nested.PutStr("inline_over", strings.Repeat("O", 180))
+
+		// Record 3: invalid UTF-8 string whose raw len (100 < 250 MinBytes) is below
+		// MaxValueBytes (122) but expands past 122 after U+FFFD replacement -> REJECTED.
+		lr3 := sl.LogRecords().AppendEmpty()
+		lr3.SetTimestamp(1_000_000_000)
+		lr3.Body().SetStr("ok")
+		lr3.Attributes().PutStr("eligible", strings.Repeat("E", 300))
+		lr3.Attributes().PutStr("bad_utf8", strings.Repeat("\xffa", 50))
+
+		assertFullParity(t, ld, lim, func() (transform.PayloadOffloader, *offload.MemoryBlobStore) {
+			return newOffloader(t, "test-bucket", "otel-offload", 250, 4096)
+		}, 4, []int{1, 2, 3})
+	})
+
+	t.Run("subcase_F_truncate_mode_keeps_mixed_record", func(t *testing.T) {
+		lim := transform.DefaultLimits()
+		lim.MaxValueBytes = 80
+		lim.OnOversize = transform.OnOversizeTruncate
+
+		ld := plog.NewLogs()
+		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(1_000_000_000)
+		lr.Body().SetStr(strings.Repeat("B", 200))
+		lr.Attributes().PutStr("inline_oversize", strings.Repeat("O", 120))
+
+		assertFullParity(t, ld, lim, func() (transform.PayloadOffloader, *offload.MemoryBlobStore) {
+			return newOffloader(t, "test-bucket", "otel-offload", 180, 4096)
+		}, 1, nil)
+	})
+
+	t.Run("subcase_G_derived_inline_columns_rejected_even_when_offloaded", func(t *testing.T) {
+		lim := transform.DefaultLimits()
+		lim.MaxValueBytes = 200
+		lim.OnOversize = transform.OnOversizeReject
+
+		oversize := strings.Repeat("d", 500)
+		// Batch 1: offloaded resource service.name (placeholder 122 <= 200, inline service_name 500 > 200).
+		ldSvc := plog.NewLogs()
+		rlSvc := ldSvc.ResourceLogs().AppendEmpty()
+		rlSvc.Resource().Attributes().PutStr("service.name", oversize)
+		lrSvc := rlSvc.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lrSvc.SetTimestamp(1_000_000_000)
+		lrSvc.Body().SetStr("ok")
+		assertFullParity(t, ldSvc, lim, func() (transform.PayloadOffloader, *offload.MemoryBlobStore) {
+			return newOffloader(t, "test-bucket", "otel-offload", 256, 4096)
+		}, 1, []int{0})
+
+		// Batch 2: offloaded gcp.insert.id, gcp.log_name, and fallback event.name
+		// alongside one healthy record.
+		ldCols := plog.NewLogs()
+		slCols := ldCols.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
+		lr0 := slCols.LogRecords().AppendEmpty()
+		lr0.SetTimestamp(1_000_000_000)
+		lr0.Body().SetStr("ok")
+		lr0.Attributes().PutStr("gcp.insert.id", oversize)
+
+		lr1 := slCols.LogRecords().AppendEmpty()
+		lr1.SetTimestamp(1_000_000_000)
+		lr1.Body().SetStr("ok")
+		lr1.Attributes().PutStr("gcp.log_name", oversize)
+
+		lr2 := slCols.LogRecords().AppendEmpty()
+		lr2.SetTimestamp(1_000_000_000)
+		lr2.Body().SetStr("ok")
+		lr2.Attributes().PutStr("event.name", oversize)
+
+		lr3 := slCols.LogRecords().AppendEmpty()
+		lr3.SetTimestamp(1_000_000_000)
+		lr3.Body().SetStr("ok")
+		lr3.Attributes().PutStr("payload", oversize)
+
+		assertFullParity(t, ldCols, lim, func() (transform.PayloadOffloader, *offload.MemoryBlobStore) {
+			return newOffloader(t, "test-bucket", "otel-offload", 256, 4096)
+		}, 4, []int{0, 1, 2})
+	})
 }
