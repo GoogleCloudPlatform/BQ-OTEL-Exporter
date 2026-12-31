@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"strings"
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter/adapt"
@@ -27,16 +26,22 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
+type fieldIndex struct {
+	byName  map[string]fieldSpec
+	byLower map[string]fieldSpec
+}
+
 type fieldSpec struct {
+	name   string
 	fd     protoreflect.FieldDescriptor
-	nested map[string]fieldSpec
+	nested *fieldIndex
 }
 
 // Encoder serializes rows against one table schema.
 type Encoder struct {
 	md             protoreflect.MessageDescriptor
 	normalized     *descriptorpb.DescriptorProto
-	fields         map[string]fieldSpec
+	fields         *fieldIndex
 	plan           *wireMsgPlan
 	kind           canonicalTableKind
 	hasIsTruncated bool
@@ -61,29 +66,78 @@ func New(ts *storagepb.TableSchema) (*Encoder, error) {
 		return nil, fmt.Errorf("normalizing proto descriptor: %w", err)
 	}
 
+	fields, err := indexFields(msgDesc)
+	if err != nil {
+		return nil, err
+	}
+
 	kind, hasIsTruncated := detectCanonicalTableKind(ts)
 	return &Encoder{
 		md:             msgDesc,
 		normalized:     normalized,
-		fields:         indexFields(msgDesc),
+		fields:         fields,
 		plan:           compileWirePlan(msgDesc),
 		kind:           kind,
 		hasIsTruncated: hasIsTruncated,
 	}, nil
 }
 
-func indexFields(md protoreflect.MessageDescriptor) map[string]fieldSpec {
+// asciiLower returns s with ASCII letters A-Z lower-cased and every other byte
+// unchanged. BigQuery column matching is ASCII case-insensitive; strings.ToLower
+// would fold non-ASCII letters (such as U+212A Kelvin sign -> "k" or U+017F
+// long s -> "s") onto distinct ASCII column names.
+func asciiLower(s string) string {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; 'A' <= c && c <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if c := b[j]; 'A' <= c && c <= 'Z' {
+					b[j] = c + ('a' - 'A')
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
+// fieldColumnName returns the BigQuery column name for fd, honoring the
+// storagepb.E_ColumnName extension that adapt.StorageSchemaToProto2Descriptor
+// attaches for flexible column names.
+func fieldColumnName(fd protoreflect.FieldDescriptor) string {
+	if opts := fd.Options(); opts != nil && proto.HasExtension(opts, storagepb.E_ColumnName) {
+		if name, ok := proto.GetExtension(opts, storagepb.E_ColumnName).(string); ok && name != "" {
+			return name
+		}
+	}
+	return string(fd.Name())
+}
+
+func indexFields(md protoreflect.MessageDescriptor) (*fieldIndex, error) {
 	fields := md.Fields()
-	out := make(map[string]fieldSpec, fields.Len())
+	idx := &fieldIndex{
+		byName:  make(map[string]fieldSpec, fields.Len()),
+		byLower: make(map[string]fieldSpec, fields.Len()),
+	}
 	for i := 0; i < fields.Len(); i++ {
 		fd := fields.Get(i)
-		spec := fieldSpec{fd: fd}
-		if fd.Kind() == protoreflect.MessageKind && !fd.IsMap() {
-			spec.nested = indexFields(fd.Message())
+		name := fieldColumnName(fd)
+		lower := asciiLower(name)
+		if existing, dup := idx.byLower[lower]; dup {
+			return nil, fmt.Errorf("duplicate column %q (case-insensitive conflict with %q)", name, existing.name)
 		}
-		out[string(fd.Name())] = spec
+		spec := fieldSpec{name: name, fd: fd}
+		if fd.Kind() == protoreflect.MessageKind && !fd.IsMap() {
+			nested, err := indexFields(fd.Message())
+			if err != nil {
+				return nil, fmt.Errorf("column %q: %w", name, err)
+			}
+			spec.nested = nested
+		}
+		idx.byName[name] = spec
+		idx.byLower[lower] = spec
 	}
-	return out
+	return idx, nil
 }
 
 // Descriptor returns the normalized descriptor to hand to the write stream.
@@ -113,15 +167,28 @@ func (e *Encoder) encodeDynamicPB(row transform.Row) ([]byte, error) {
 	return b, nil
 }
 
-func setFields(msg *dynamicpb.Message, fields map[string]fieldSpec, row transform.Row) error {
-	for name, val := range row {
-		spec, ok := fields[name]
+func setFields(msg *dynamicpb.Message, fields *fieldIndex, row transform.Row) error {
+	seen := make(map[protoreflect.FieldNumber]string, len(row))
+	for key, val := range row {
+		spec, ok := fields.byName[key]
+		if !ok {
+			spec, ok = fields.byLower[asciiLower(key)]
+		}
 		if !ok {
 			// A column the table does not have. Silently dropping it would
 			// hide a schema drift bug, so surface it.
-			return fmt.Errorf("column %q is not present in the destination table schema", name)
+			return fmt.Errorf("column %q is not present in the destination table schema", key)
 		}
 		fd := spec.fd
+		if prev, dup := seen[fd.Number()]; dup {
+			first, second := prev, key
+			if second < first {
+				first, second = second, first
+			}
+			return fmt.Errorf("duplicate column %q and %q for schema column %q", first, second, spec.name)
+		}
+		seen[fd.Number()] = key
+		name := spec.name
 		if fd.IsList() {
 			if fd.Kind() != protoreflect.MessageKind {
 				if err := setRepeatedScalars(msg, fd, name, val); err != nil {
@@ -347,13 +414,14 @@ func scalar(fd protoreflect.FieldDescriptor, val any) (protoreflect.Value, error
 	}
 }
 
-// SchemaMismatch reports columns the exporter writes that the destination
-// table does not have.
+// SchemaMismatch reports incompatibilities between want (the columns the
+// exporter writes) and have (the destination table schema).
 //
-// Extra columns in the table are fine: they are additive evolution, and a
-// writer pinned to an older contract simply leaves them NULL. Missing columns
-// are not, because rows would be written against a shape the table cannot
-// accept.
+// Extra NULLABLE or REPEATED columns in the destination table are fine: they
+// represent additive evolution, and a writer pinned to an older contract simply
+// leaves them NULL or empty. Missing columns, incompatible types or modes, and
+// extra REQUIRED columns (top-level or inside nested STRUCTs) are reported,
+// because rows written against this contract would be rejected by BigQuery.
 func SchemaMismatch(want, have *storagepb.TableSchema) []string {
 	return schemaMismatchFields("", want.GetFields(), have.GetFields())
 }
@@ -361,12 +429,21 @@ func SchemaMismatch(want, have *storagepb.TableSchema) []string {
 func schemaMismatchFields(prefix string, want, have []*storagepb.TableFieldSchema) []string {
 	byName := make(map[string]*storagepb.TableFieldSchema, len(have))
 	for _, f := range have {
-		byName[strings.ToLower(f.GetName())] = f
+		if f == nil {
+			continue
+		}
+		byName[asciiLower(f.GetName())] = f
 	}
+	wantedNames := make(map[string]struct{}, len(want))
 	var missing []string
 	for _, wf := range want {
+		if wf == nil {
+			continue
+		}
+		lowerName := asciiLower(wf.GetName())
+		wantedNames[lowerName] = struct{}{}
 		col := prefix + wf.GetName()
-		hf, ok := byName[strings.ToLower(wf.GetName())]
+		hf, ok := byName[lowerName]
 		if !ok {
 			missing = append(missing, col)
 			continue
@@ -390,8 +467,19 @@ func schemaMismatchFields(prefix string, want, have []*storagepb.TableFieldSchem
 			missing = append(missing, fmt.Sprintf("%s (mode %s, want %s)", col, haveMode, wantMode))
 			continue
 		}
-		if len(wf.GetFields()) > 0 {
+		if len(wf.GetFields()) > 0 || len(hf.GetFields()) > 0 {
 			missing = append(missing, schemaMismatchFields(col+".", wf.GetFields(), hf.GetFields())...)
+		}
+	}
+	for _, hf := range have {
+		if hf == nil {
+			continue
+		}
+		if _, ok := wantedNames[asciiLower(hf.GetName())]; ok {
+			continue
+		}
+		if hf.GetMode() == storagepb.TableFieldSchema_REQUIRED {
+			missing = append(missing, fmt.Sprintf("%s%s (extra REQUIRED column)", prefix, hf.GetName()))
 		}
 	}
 	return missing
