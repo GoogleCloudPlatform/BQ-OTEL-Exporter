@@ -72,10 +72,12 @@ func ValidHMACKeyID(id string) bool {
 // KeyOverlap reports the first pseudonymize entry that names a key the
 // blocked list also names, together with that blocked entry as written. Two
 // entries overlap when they are the same name or glob once normalized, when
-// a blocked glob matches a pseudonymize name, or when a pseudonymize glob
-// matches a blocked name. Two globs that merely could match one key, such as
-// "user.*" and "*secret*", do not overlap: the blocked list wins for such a
-// key at runtime, so it is masked. Empty entries are skipped.
+// a blocked glob matches a pseudonymize name or wholly subsumes a
+// pseudonymize glob (so every key it could match would be masked at runtime),
+// or when a pseudonymize glob matches a blocked name. Two globs that merely
+// partially intersect, such as "user.*" and "*secret*", do not overlap: the
+// blocked list wins for such a key at runtime, so it is masked. Empty
+// entries are skipped.
 func KeyOverlap(blocked, pseudonymize []string) (pseudonymizeIndex int, blockedKey string, found bool) {
 	normalized := make([]string, len(blocked))
 	for i, b := range blocked {
@@ -90,8 +92,11 @@ func KeyOverlap(blocked, pseudonymize []string) (pseudonymizeIndex int, blockedK
 			if b == "" {
 				continue
 			}
+			// For '*'-only globs, wildcardMatch(b, p) holds if and only if
+			// L(p) is a subset of L(b) (every key matched by p is also matched
+			// by b, including when p is a literal key).
 			if p == b ||
-				(!strings.Contains(p, "*") && wildcardMatch(b, p)) ||
+				wildcardMatch(b, p) ||
 				(!strings.Contains(b, "*") && wildcardMatch(p, b)) {
 				return i, blocked[j], true
 			}

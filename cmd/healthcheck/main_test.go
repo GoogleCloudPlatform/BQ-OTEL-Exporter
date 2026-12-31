@@ -2249,3 +2249,115 @@ func TestDefaultTransportTLS12Floor(t *testing.T) {
 		}
 	})
 }
+
+func TestMalformedURLDoesNotLeakCredentials(t *testing.T) {
+	cases := []struct {
+		name    string
+		rawURL  string
+		wantSub string
+	}{
+		{
+			name:    "invalid_port_with_userinfo",
+			rawURL:  "http://probeuser:probesecret@127.0.0.1:badport/healthz",
+			wantSub: "invalid port",
+		},
+		{
+			name:    "invalid_percent_escape_in_path_with_userinfo",
+			rawURL:  "http://probeuser:probesecret@127.0.0.1/%zz",
+			wantSub: "invalid URL escape",
+		},
+		{
+			name:    "invalid_percent_escape_in_password",
+			rawURL:  "http://probeuser:probesecret%zz@127.0.0.1/healthz",
+			wantSub: "invalid URL escape",
+		},
+		{
+			name:    "unclosed_ipv6_bracket_with_userinfo",
+			rawURL:  "http://probeuser:probesecret@[::1/healthz",
+			wantSub: "missing ']'",
+		},
+		{
+			name:    "missing_scheme_with_userinfo",
+			rawURL:  "://probeuser:probesecret@127.0.0.1/healthz",
+			wantSub: "missing protocol scheme",
+		},
+		{
+			name:    "control_char_with_userinfo",
+			rawURL:  "http://probeuser:probesecret@127.0.0.1/healthz\n",
+			wantSub: "control character",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := validateTargetURL(tc.rawURL); err == nil {
+				t.Fatalf("validateTargetURL(%q) = nil, want error", tc.rawURL)
+			} else {
+				msg := err.Error()
+				for _, secret := range []string{"probeuser", "probesecret"} {
+					if strings.Contains(msg, secret) {
+						t.Errorf("validateTargetURL error leaked %q: %q", secret, msg)
+					}
+				}
+				if !strings.Contains(msg, tc.wantSub) {
+					t.Errorf("validateTargetURL error = %q, want substring %q", msg, tc.wantSub)
+				}
+			}
+
+			var stderr bytes.Buffer
+			code := run(context.Background(), []string{tc.rawURL}, mapGetenv(nil), &stderr)
+			if code != 1 {
+				t.Fatalf("run(%q) = %d (stderr=%q), want 1", tc.rawURL, code, stderr.String())
+			}
+			out := stderr.String()
+			for _, secret := range []string{"probeuser", "probesecret"} {
+				if strings.Contains(out, secret) {
+					t.Errorf("run stderr leaked %q: %q", secret, out)
+				}
+			}
+			if !strings.Contains(out, tc.wantSub) {
+				t.Errorf("run stderr = %q, want substring %q", out, tc.wantSub)
+			}
+		})
+	}
+
+	t.Run("sanitizeURLError_unwraps_nested_and_nil_inner_url_errors", func(t *testing.T) {
+		if got := sanitizeURLError(nil); got != nil {
+			t.Fatalf("sanitizeURLError(nil) = %v, want nil", got)
+		}
+
+		sentinel := errors.New("dial failure")
+		nested := &url.Error{
+			Op:  "Get",
+			URL: "http://probeuser:probesecret@127.0.0.1:13133/",
+			Err: &url.Error{
+				Op:  "parse",
+				URL: "http://probeuser:probesecret@127.0.0.1:badport/",
+				Err: sentinel,
+			},
+		}
+		got := sanitizeURLError(nested)
+		if !errors.Is(got, sentinel) {
+			t.Fatalf("sanitizeURLError(nested) = %v, want errors.Is(sentinel)", got)
+		}
+		for _, secret := range []string{"probeuser", "probesecret"} {
+			if strings.Contains(got.Error(), secret) {
+				t.Errorf("sanitizeURLError(nested) leaked %q: %q", secret, got.Error())
+			}
+		}
+
+		nilInner := &url.Error{
+			Op:  "parse",
+			URL: "http://probeuser:probesecret@127.0.0.1:badport/",
+		}
+		gotNil := sanitizeURLError(nilInner)
+		if gotNil == nil {
+			t.Fatal("sanitizeURLError(nil inner) = nil, want non-nil fallback error")
+		}
+		for _, secret := range []string{"probeuser", "probesecret"} {
+			if strings.Contains(gotNil.Error(), secret) {
+				t.Errorf("sanitizeURLError(nil inner) leaked %q: %q", secret, gotNil.Error())
+			}
+		}
+	})
+}

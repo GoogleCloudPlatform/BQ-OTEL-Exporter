@@ -156,6 +156,23 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (p
 	return opts, nil
 }
 
+func sanitizeURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	for range 16 {
+		var urlErr *url.Error
+		if !errors.As(err, &urlErr) {
+			return err
+		}
+		if urlErr.Err == nil {
+			return errors.New("invalid URL")
+		}
+		err = urlErr.Err
+	}
+	return errors.New("invalid URL")
+}
+
 func validateTargetURL(raw string) (*url.URL, error) {
 	for i := 0; i < len(raw); i++ {
 		if raw[i] < 0x20 || raw[i] == 0x7f {
@@ -164,7 +181,7 @@ func validateTargetURL(raw string) (*url.URL, error) {
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("parsing healthcheck URL: %w", err)
+		return nil, fmt.Errorf("parsing healthcheck URL: %w", sanitizeURLError(err))
 	}
 	switch u.Scheme {
 	case "http", "https":
@@ -545,7 +562,7 @@ func probeWithOptions(parent context.Context, opts probeOptions) error {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return fmt.Errorf("building healthcheck request: %w", err)
+		return fmt.Errorf("building healthcheck request: %w", sanitizeURLError(err))
 	}
 
 	client := &http.Client{
@@ -557,7 +574,7 @@ func probeWithOptions(parent context.Context, opts probeOptions) error {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("probing %s: %w", redactedTarget, err)
+		return fmt.Errorf("probing %s: %w", redactedTarget, sanitizeURLError(err))
 	}
 	defer func() {
 		_ = resp.Body.Close()
