@@ -465,32 +465,17 @@ var helmFuncs = template.FuncMap{
 	"fail": func(msg string) (string, error) {
 		return "", errors.New(msg)
 	},
-	"int": func(v any) int {
-		switch x := v.(type) {
-		case nil:
-			return 0
-		case int:
-			return x
-		case int64:
-			return int(x)
-		case uint64:
-			return int(x)
-		case float64:
-			return int(x)
-		case bool:
-			if x {
-				return 1
-			}
-			return 0
-		case string:
-			if n, err := strconv.ParseInt(strings.TrimSpace(x), 0, 64); err == nil {
-				return int(n)
-			}
-			return 0
-		default:
-			n, _ := strconv.Atoi(fmt.Sprint(v))
-			return n
+	"int": helmToInt,
+	// Matches Masterminds/sprig v3 add/sub returning int64.
+	"add": func(vals ...any) int64 {
+		var sum int64
+		for _, v := range vals {
+			sum += int64(helmToInt(v))
 		}
+		return sum
+	},
+	"sub": func(a, b any) int64 {
+		return int64(helmToInt(a)) - int64(helmToInt(b))
 	},
 	"contains": func(substr, str string) bool {
 		return strings.Contains(str, substr)
@@ -505,6 +490,46 @@ var helmFuncs = template.FuncMap{
 			return "", err
 		}
 		return re.ReplaceAllString(s, repl), nil
+	},
+	// Matches Masterminds/sprig v3 substring(start, end, s).
+	"substr": func(start, end int, s string) string {
+		if start < 0 {
+			start = 0
+		}
+		if end < 0 || end > len(s) {
+			end = len(s)
+		}
+		if start >= len(s) || start >= end {
+			return ""
+		}
+		return s[start:end]
+	},
+	// Matches Masterminds/sprig v3 slice(list, indices...), which accepts only
+	// slices/arrays (NOT strings, unlike Go text/template's builtin slice).
+	"slice": func(list any, indices ...any) ([]any, error) {
+		if list == nil {
+			return nil, errors.New("cannot slice nil")
+		}
+		v := reflect.ValueOf(list)
+		if v.Kind() != reflect.Slice && v.Kind() != reflect.Array {
+			return nil, fmt.Errorf("cannot slice type %T", list)
+		}
+		l := v.Len()
+		start, end := 0, l
+		if len(indices) > 0 {
+			start = helmToInt(indices[0])
+		}
+		if len(indices) > 1 {
+			end = helmToInt(indices[1])
+		}
+		if start < 0 || end < start || end > l {
+			return nil, fmt.Errorf("slice bounds out of range [%d:%d] with length %d", start, end, l)
+		}
+		out := make([]any, end-start)
+		for i := start; i < end; i++ {
+			out[i-start] = v.Index(i).Interface()
+		}
+		return out, nil
 	},
 	"dict": func(kv ...any) map[string]any {
 		m := make(map[string]any, len(kv)/2)
@@ -537,6 +562,35 @@ var helmFuncs = template.FuncMap{
 		}
 		return arg0
 	},
+}
+
+// helmToInt matches Sprig's base-0 int conversion used by Helm templates.
+func helmToInt(v any) int {
+	switch x := v.(type) {
+	case nil:
+		return 0
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case uint64:
+		return int(x)
+	case float64:
+		return int(x)
+	case bool:
+		if x {
+			return 1
+		}
+		return 0
+	case string:
+		if n, err := strconv.ParseInt(strings.TrimSpace(x), 0, 64); err == nil {
+			return int(n)
+		}
+		return 0
+	default:
+		n, _ := strconv.Atoi(fmt.Sprint(v))
+		return n
+	}
 }
 
 // helmTruth is text/template's truth: false, 0, nil, and empty values are
@@ -7031,6 +7085,140 @@ func TestHelmCLITemplateValidation(t *testing.T) {
 				name:    "non-map receivers",
 				setArgs: []string{"--set", "receivers=false"},
 				wantErr: "receivers must be a mapping",
+			},
+		} {
+			args := append([]string{"template", "bq-otel", chartPath}, tc.setArgs...)
+			badOut, badErr, err := runHelm(args...)
+			if err == nil || !strings.Contains(badErr, tc.wantErr) {
+				t.Errorf("%s: helm template returned err=%v stdout=%s stderr=%s, want error containing %q", tc.name, err, badOut, badErr, tc.wantErr)
+			}
+		}
+	})
+
+	t.Run("intValue_scientific_notation_and_required_block_guards", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			setArgs []string
+			wantKey string
+		}{
+			{
+				name:    "set_1e7",
+				setArgs: []string{"--set", "sendingQueue.queueSize=1e7"},
+				wantKey: "queue_size: 10000000",
+			},
+			{
+				name:    "set_string_1e7",
+				setArgs: []string{"--set-string", "sendingQueue.queueSize=1e7"},
+				wantKey: "queue_size: 10000000",
+			},
+			{
+				name:    "set_limits_maxAttributeCount_1e7",
+				setArgs: []string{"--set", "limits.maxAttributeCount=1e7"},
+				wantKey: "max_attribute_count: 10000000",
+			},
+			{
+				name:    "set_string_1_5e7",
+				setArgs: []string{"--set-string", "sendingQueue.queueSize=1.5e7"},
+				wantKey: "queue_size: 15000000",
+			},
+			{
+				name:    "set_string_1_5e3",
+				setArgs: []string{"--set-string", "sendingQueue.queueSize=1.5e3"},
+				wantKey: "queue_size: 1500",
+			},
+			{
+				name:    "set_string_decreaseFactor_0_5",
+				setArgs: []string{"--set-string", "write.backpressure.decreaseFactor=0.5"},
+				wantKey: "decrease_factor: 0.5",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				args := append([]string{"template", "bq-otel", chartPath}, tc.setArgs...)
+				out, stderr, err := runHelm(args...)
+				if err != nil {
+					t.Fatalf("helm template (%s) failed: %v\nstdout:\n%s\nstderr:\n%s", tc.name, err, out, stderr)
+				}
+				foundCM := false
+				for _, doc := range parseMultiDocYAML(t, tc.name, out) {
+					if doc["kind"] != "ConfigMap" {
+						continue
+					}
+					foundCM = true
+					rawCfg, _ := testsupport.YAMLPath(doc, "data", "config.yml").(string)
+					if !strings.Contains(rawCfg, tc.wantKey) {
+						t.Errorf("%s: rendered config.yml missing %q:\n%s", tc.name, tc.wantKey, rawCfg)
+					}
+				}
+				if !foundCM {
+					t.Fatalf("%s: helm template emitted no ConfigMap", tc.name)
+				}
+			})
+		}
+
+		// Empty replicaCount placeholder is allowed when autoscaling is enabled.
+		asOut, asErr, err := runHelm("template", "bq-otel", chartPath,
+			"--set", "autoscaling.enabled=true",
+			"--set-string", "replicaCount=",
+		)
+		if err != nil {
+			t.Fatalf("helm template autoscaling.enabled=true with empty replicaCount failed: %v\nstdout:\n%s\nstderr:\n%s", err, asOut, asErr)
+		}
+
+		// String zero on write.backpressure.decreaseFactor is omitted identically to numeric 0.
+		dfZeroOut, dfZeroErr, err := runHelm("template", "bq-otel", chartPath,
+			"--set-string", "write.backpressure.decreaseFactor=0",
+		)
+		if err != nil {
+			t.Fatalf("helm template --set-string write.backpressure.decreaseFactor=0 failed: %v\nstdout:\n%s\nstderr:\n%s", err, dfZeroOut, dfZeroErr)
+		}
+		if strings.Contains(dfZeroOut, "decrease_factor:") {
+			t.Errorf("helm template --set-string write.backpressure.decreaseFactor=0 leaked decrease_factor:\n%s", dfZeroOut)
+		}
+
+		for _, tc := range []struct {
+			name    string
+			setArgs []string
+			wantErr string
+		}{
+			{
+				name:    "malformed_queueSize_30d",
+				setArgs: []string{"--set-string", "sendingQueue.queueSize=30d"},
+				wantErr: "sendingQueue.queueSize",
+			},
+			{
+				name:    "null_image",
+				setArgs: []string{"--set", "image=null"},
+				wantErr: "image must be a non-null mapping",
+			},
+			{
+				name:    "empty_image_repository",
+				setArgs: []string{"--set-string", "image.repository="},
+				wantErr: "image.repository must be a non-empty string",
+			},
+			{
+				name:    "null_bigquery",
+				setArgs: []string{"--set", "bigquery=null"},
+				wantErr: "bigquery must be a non-null mapping",
+			},
+			{
+				name:    "non_map_telemetry_false",
+				setArgs: []string{"--set", "telemetry=false"},
+				wantErr: "telemetry must be a mapping",
+			},
+			{
+				name:    "non_map_persistentQueue_string_false",
+				setArgs: []string{"--set-string", "persistentQueue=false"},
+				wantErr: "persistentQueue must be a mapping",
+			},
+			{
+				name:    "decreaseFactor_out_of_range_1",
+				setArgs: []string{"--set", "write.backpressure.decreaseFactor=1.0"},
+				wantErr: "write.backpressure.decreaseFactor",
+			},
+			{
+				name:    "negative_replicaCount",
+				setArgs: []string{"--set", "replicaCount=-1"},
+				wantErr: "replicaCount",
 			},
 		} {
 			args := append([]string{"template", "bq-otel", chartPath}, tc.setArgs...)

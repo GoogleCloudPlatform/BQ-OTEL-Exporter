@@ -934,3 +934,17 @@ ORDER BY day;
    period). Remove `prevent_destroy` and drop `otel_v0alpha2` only after the
    14–30 day retention window closes with zero rollback triggers and the window
    checks in step 3 of the SQL migration runbook return no rows for any table.
+
+## Helm chart upgrades
+
+### `serviceAccount.create: false` with empty `serviceAccount.name`
+
+When `serviceAccount.create` is `false` and `serviceAccount.name` is empty or
+omitted, the chart now sets `spec.template.spec.serviceAccountName` to
+`"default"` (standard Helm convention) instead of `"<release>-sa"`.
+
+If your cluster pre-provisions a Kubernetes ServiceAccount named `<release>-sa`
+(for example with a GKE Workload Identity Federation annotation) while passing
+`serviceAccount.create: false` and leaving `serviceAccount.name` empty, set
+`serviceAccount.name: "<release>-sa"` explicitly before upgrading so pods keep
+using that ServiceAccount instead of falling back to `"default"`.

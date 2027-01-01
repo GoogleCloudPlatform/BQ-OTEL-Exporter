@@ -1,17 +1,37 @@
 {{- /* Bind each values block once; see templates/hpa.yaml. */ -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "persistence" "value" .Values.persistence) -}}
 {{- $persistence := .Values.persistence | default dict -}}
+{{- $persistenceEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistence.enabled" "block" $persistence "key" "enabled" "default" false)) "true" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "persistentQueue" "value" .Values.persistentQueue) -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
+{{- $persistentQueueEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistentQueue.enabled" "block" $persistentQueue "key" "enabled" "default" false)) "true" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "autoscaling" "value" .Values.autoscaling) -}}
 {{- $autoscaling := .Values.autoscaling | default dict -}}
-{{- if and $persistence.enabled $persistentQueue.enabled -}}
+{{- $autoscalingEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "autoscaling.enabled" "block" $autoscaling "key" "enabled" "default" false)) "true" -}}
+{{- if and $persistenceEnabled $persistentQueueEnabled -}}
 {{- fail "persistence.enabled and persistentQueue.enabled are mutually exclusive: use persistence.enabled for a single-replica Deployment PVC or persistentQueue.enabled for StatefulSet per-pod volumeClaimTemplates" -}}
 {{- end -}}
-{{- if and $persistence.enabled $autoscaling.enabled -}}
+{{- if and $persistenceEnabled $autoscalingEnabled -}}
 {{- fail "persistence.enabled cannot be combined with autoscaling.enabled on a Deployment: a single ReadWriteOnce PVC and bbolt file_storage lock cannot be shared across autoscaled replicas; use persistentQueue.enabled=true (StatefulSet) instead" -}}
 {{- end -}}
-{{- if and $persistence.enabled (gt (int .Values.replicaCount) 1) -}}
+{{- $replicaCount := "" -}}
+{{- if and (hasKey .Values "replicaCount") (ne (printf "%T" .Values.replicaCount) "<nil>") -}}
+{{- $skipEmptyReplicaCount := false -}}
+{{- if and $autoscalingEnabled (kindIs "string" .Values.replicaCount) -}}
+{{- if eq (trim .Values.replicaCount) "" -}}
+{{- $skipEmptyReplicaCount = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $skipEmptyReplicaCount -}}
+{{- $replicaCount = include "bigquery-otel-collector.intValue" (dict "name" "replicaCount" "value" .Values.replicaCount "min" 0) -}}
+{{- end -}}
+{{- end -}}
+{{- if and $persistenceEnabled (ne $replicaCount "") -}}
+{{- if gt (int $replicaCount) 1 -}}
 {{- fail "persistence.enabled on a Deployment requires replicaCount <= 1 because a single ReadWriteOnce PVC and bbolt file_storage lock cannot be mounted by multiple replicas; use persistentQueue.enabled=true (StatefulSet) for multi-replica persistence" -}}
 {{- end -}}
-{{- $createClaim := and $persistence.enabled (not $persistentQueue.enabled) (not $persistence.existingClaim) -}}
+{{- end -}}
+{{- $createClaim := and $persistenceEnabled (not $persistentQueueEnabled) (not $persistence.existingClaim) -}}
 {{- if and $createClaim (not $persistence.accessModes) -}}
 {{- fail "persistence.accessModes must list at least one access mode (for example ReadWriteOnce) when persistence.enabled is true and persistence.existingClaim is empty" -}}
 {{- end -}}
@@ -42,6 +62,7 @@ metadata:
   labels:
     app.kubernetes.io/name: bigquery-otel-collector
     app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  {{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "persistence.annotations" "value" $persistence.annotations) }}
   {{- with $persistence.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
