@@ -56,6 +56,27 @@ func TestConfigValidateRoutedDestinations(t *testing.T) {
 			wantErr: "invalid BigQuery project ID",
 		},
 		{
+			name: "dot-prefixed routed domain project rejected",
+			mutate: func(c *Config) {
+				c.RoutedDestinations = []RoutingDestination{{Project: ".example.com:tenant-a", Dataset: "ds"}}
+			},
+			wantErr: "invalid BigQuery project ID",
+		},
+		{
+			name: "dash-prefixed routed domain project rejected",
+			mutate: func(c *Config) {
+				c.RoutedDestinations = []RoutingDestination{{Project: "-example.com:tenant-a", Dataset: "ds"}}
+			},
+			wantErr: "invalid BigQuery project ID",
+		},
+		{
+			name: "oversize 129-char routed domain project rejected",
+			mutate: func(c *Config) {
+				c.RoutedDestinations = []RoutingDestination{{Project: strings.Repeat("a", 116) + ".com:tenant-a", Dataset: "ds"}}
+			},
+			wantErr: "invalid BigQuery project ID",
+		},
+		{
 			name: "invalid routed dataset",
 			mutate: func(c *Config) {
 				c.RoutedDestinations = []RoutingDestination{{Project: "tenant-a", Dataset: "bad.ds"}}
@@ -1119,7 +1140,10 @@ func TestRunRoutedCaseSensitiveDatasets(t *testing.T) {
 		if err := cfg.normalize(); err != nil {
 			t.Fatalf("normalize: %v", err)
 		}
-		targets, _ := buildRoutedTargets(cfg)
+		targets, _, err := buildRoutedTargets(cfg)
+		if err != nil {
+			t.Fatalf("buildRoutedTargets: %v", err)
+		}
 		if len(targets) != 2 {
 			t.Fatalf("len(targets) = %d, want 2 (telemetry and Telemetry)", len(targets))
 		}
@@ -1134,6 +1158,80 @@ func TestRunRoutedCaseSensitiveDatasets(t *testing.T) {
 			t.Errorf("targetKMSKeys(Telemetry) = %v, want [%s]", gotKeysByDS["Telemetry"], keyQuarantine)
 		}
 	})
+}
+
+func TestRoutedProjectIDBoundaryAndNoPanic(t *testing.T) {
+	validProjects := []struct {
+		name    string
+		project string
+	}{
+		{"domain_scoped", "example.com:tenant-a"},
+		{"max_128_domain", strings.Repeat("a", 115) + ".com:tenant-a"},
+	}
+	for _, tc := range validProjects {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			if len(tc.project) > maxProjectIDLength {
+				t.Fatalf("test setup error: len(%q) = %d > %d", tc.project, len(tc.project), maxProjectIDLength)
+			}
+			cfg := Config{
+				Project:            "host-proj",
+				Dataset:            "host_ds",
+				RoutedDestinations: []RoutingDestination{{Project: tc.project, Dataset: "tenant_ds"}},
+			}
+			if err := cfg.normalize(); err != nil {
+				t.Fatalf("normalize(%q) = %v, want nil", tc.project, err)
+			}
+			targets, labels, err := buildRoutedTargets(cfg)
+			if err != nil {
+				t.Fatalf("buildRoutedTargets(%q) = %v, want nil", tc.project, err)
+			}
+			if len(targets) == 0 || len(labels) != 1 {
+				t.Fatalf("buildRoutedTargets(%q) = (%d targets, %v labels), want >=1 target and 1 label", tc.project, len(targets), labels)
+			}
+		})
+	}
+
+	invalidProjects := []struct {
+		name    string
+		project string
+	}{
+		{"dot_prefixed_domain", ".example.com:tenant-a"},
+		{"dash_prefixed_domain", "-example.com:tenant-a"},
+		{"over_128_domain", strings.Repeat("a", 116) + ".com:tenant-a"},
+	}
+	for _, tc := range invalidProjects {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			cfg := Config{
+				Project:            "host-proj",
+				Dataset:            "host_ds",
+				RoutedDestinations: []RoutingDestination{{Project: tc.project, Dataset: "tenant_ds"}},
+				ClientOptions:      []option.ClientOption{option.WithoutAuthentication()},
+			}
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "invalid BigQuery project ID") {
+				t.Errorf("Validate(%q) = %v, want invalid BigQuery project ID", tc.project, err)
+			}
+			r, err := Run(context.Background(), cfg)
+			if err == nil || !strings.Contains(err.Error(), "invalid BigQuery project ID") || r != nil {
+				t.Errorf("Run(%q) = (%v, %v), want nil report and invalid BigQuery project ID", tc.project, r, err)
+			}
+		})
+	}
+
+	for _, sig := range allSignals {
+		t.Run("buildRoutedTargets_returns_error_without_panic/"+string(sig), func(t *testing.T) {
+			cfg := Config{
+				Project:            "host-proj",
+				Dataset:            "host_ds",
+				Signals:            []Signal{sig},
+				SkipQuarantine:     true,
+				RoutedDestinations: []RoutingDestination{{Project: ".example.com:tenant-a", Dataset: "tenant_ds"}},
+			}
+			targets, labels, err := buildRoutedTargets(cfg)
+			if err == nil || !strings.Contains(err.Error(), "invalid BigQuery project identifier") {
+				t.Fatalf("buildRoutedTargets(%s) = (%v, %v, %v), want invalid BigQuery project identifier error", sig, targets, labels, err)
+			}
+		})
+	}
 }
 
 func TestRunRoutedAutoCreateMultipleTablesSameDataset(t *testing.T) {

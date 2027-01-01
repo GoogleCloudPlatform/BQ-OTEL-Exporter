@@ -128,21 +128,34 @@ const (
 	permJobsCreate       = "bigquery.jobs.create"
 )
 
+const maxProjectIDLength = 128
+
 var (
 	// projectIDPattern accepts project IDs, including domain-scoped ones
-	// such as "example.com:my-project".
-	projectIDPattern = regexp.MustCompile(`^([a-z0-9.-]+:)?[a-z0-9][a-z0-9-]*$`)
+	// such as "example.com:my-project". Domain prefixes must start with an
+	// alphanumeric character and total length is capped at maxProjectIDLength
+	// to stay aligned with schema DDL identifier validation.
+	projectIDPattern = regexp.MustCompile(`^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$`)
 	// routedProjectIDPattern mirrors exporter Config.Validate's projectPattern
 	// for routing.allowed_destinations entries: 6-30 chars starting with a
-	// lowercase letter, with an optional domain prefix (rejecting numeric
-	// project numbers).
-	routedProjectIDPattern = regexp.MustCompile(`^(?:[a-z0-9.-]+\.[a-z]{2,}:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
+	// lowercase letter, with an optional domain prefix starting with an
+	// alphanumeric character (rejecting numeric project numbers) and total
+	// length capped at maxProjectIDLength.
+	routedProjectIDPattern = regexp.MustCompile(`^(?:[a-z0-9][a-z0-9.-]*\.[a-z]{2,}:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
 	datasetIDPattern       = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 	// tableIDPattern is BigQuery's table name character set: letters,
 	// marks, numbers, connectors (including "_"), dashes, and spaces,
 	// requiring at least one non-space character.
 	tableIDPattern = regexp.MustCompile(`^[\p{L}\p{M}\p{N}\p{Pc}\p{Pd}\p{Zs}]*[\p{L}\p{M}\p{N}\p{Pc}\p{Pd}][\p{L}\p{M}\p{N}\p{Pc}\p{Pd}\p{Zs}]*$`)
 )
+
+func isValidProjectID(id string) bool {
+	return len(id) <= maxProjectIDLength && projectIDPattern.MatchString(id)
+}
+
+func isValidRoutedProjectID(id string) bool {
+	return len(id) <= maxProjectIDLength && routedProjectIDPattern.MatchString(id)
+}
 
 // RoutingDestination is one dynamic multi-tenant routing target from an
 // exporter's routing.allowed_destinations configuration. Empty table overrides
@@ -408,6 +421,16 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	if len(cfg.RoutedDestinations) > 0 {
 		return runRouted(ctx, cfg)
 	}
+	v := &validator{
+		cfg:      cfg,
+		location: strings.TrimSpace(cfg.Location),
+		checks:   map[Category][]Check{},
+	}
+	tables, err := v.tableSpecs()
+	if err != nil {
+		return nil, err
+	}
+	v.tables = tables
 	preClientIncompleteReport := func(ctxErr error) (*Report, error) {
 		return buildReport(
 			cfg,
@@ -424,11 +447,8 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return preClientIncompleteReport(ctxErr)
 	}
-	var client *bq.Client
 	if cfg.needsRESTClient() {
-		var closeClient func()
-		var err error
-		client, closeClient, err = newValidatorBQClient(ctx, cfg.Project, cfg.ClientOptions)
+		client, closeClient, err := newValidatorBQClient(ctx, cfg.Project, cfg.ClientOptions)
 		if err != nil {
 			if isCtxInterrupted(ctx, err) {
 				return preClientIncompleteReport(ctx.Err())
@@ -436,15 +456,9 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 			return nil, err
 		}
 		defer closeClient()
+		v.client = client
 	}
 
-	v := &validator{
-		cfg:      cfg,
-		client:   client,
-		location: strings.TrimSpace(cfg.Location),
-		checks:   map[Category][]Check{},
-	}
-	v.tables = v.tableSpecs()
 	v.run(ctx)
 	ctxErr := ctx.Err()
 	return v.report(ctxErr), ctxErr
@@ -460,7 +474,7 @@ func (c *Config) normalize() error {
 	if _, _, _, _, ok := c.Contract.VersionCoordinates(); !ok {
 		return fmt.Errorf("unknown schema contract %q", c.Contract)
 	}
-	if !projectIDPattern.MatchString(c.Project) {
+	if !isValidProjectID(c.Project) {
 		return fmt.Errorf("invalid BigQuery project ID %q", c.Project)
 	}
 	if !datasetIDPattern.MatchString(c.Dataset) {
@@ -923,32 +937,24 @@ func isCtxInterrupted(ctx context.Context, err error) bool {
 	return ok && (code == codes.Canceled || code == codes.DeadlineExceeded)
 }
 
-func mustDestinationMetadata(s *storagepb.TableSchema, project, dataset, table string) *bq.TableMetadata {
-	return mustDestinationMetadataForContract(s, project, dataset, table, schema.ContractForSchema(s))
-}
-
-func mustDestinationMetadataForContract(
+func destinationMetadataForContract(
 	s *storagepb.TableSchema, project, dataset, table string, c schema.Contract,
-) *bq.TableMetadata {
+) (*bq.TableMetadata, error) {
 	md, _, err := schema.DestinationMetadataForContract(c, s, project, dataset, table, schema.DestinationOptions{})
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("building expected %s metadata for %s.%s: %w", table, project, dataset, err)
 	}
-	return md
+	return md, nil
 }
 
-func mustQuarantineDestinationMetadata() *bq.TableMetadata {
-	return mustQuarantineDestinationMetadataForContract(schema.DefaultContract)
-}
-
-func mustQuarantineDestinationMetadataForContract(c schema.Contract) *bq.TableMetadata {
+func quarantineDestinationMetadataForContract(c schema.Contract) (*bq.TableMetadata, error) {
 	md, err := schema.QuarantineDestinationMetadataForContract(c, schema.DestinationOptions{
 		PartitionExpirationDays: schema.DefaultQuarantinePartitionExpirationDays,
 	})
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("building expected quarantine metadata: %w", err)
 	}
-	return md
+	return md, nil
 }
 
 func (v *validator) dedupViewDDLNames() (spans, logs, metrics string) {
@@ -975,57 +981,73 @@ func (v *validator) quarantineDDLRef() string {
 	return "QuarantineDDL"
 }
 
-func (v *validator) tableSpecs() []*tableSpec {
+func (v *validator) tableSpecs() ([]*tableSpec, error) {
 	c := v.cfg.Contract
 	spansDedup, logsDedup, metricsDedup := v.dedupViewDDLNames()
 	var out []*tableSpec
 	if v.signal(SignalTraces) {
 		want := schema.SpansTableSchemaForContract(c)
+		wantLayout, err := destinationMetadataForContract(want, v.cfg.Project, v.cfg.Dataset, DefaultTracesTable, c)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, &tableSpec{
 			label:      "traces table",
 			signal:     SignalTraces,
 			contract:   c,
 			id:         v.cfg.TracesTable,
 			want:       want,
-			wantLayout: mustDestinationMetadataForContract(want, v.cfg.Project, v.cfg.Dataset, DefaultTracesTable, c),
+			wantLayout: wantLayout,
 			ddl:        v.tableDDLRef("SpansDDL", spansDedup),
 		})
 	}
 	if v.signal(SignalLogs) {
 		want := schema.LogsTableSchemaForContract(c)
+		wantLayout, err := destinationMetadataForContract(want, v.cfg.Project, v.cfg.Dataset, DefaultLogsTable, c)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, &tableSpec{
 			label:      "logs table",
 			signal:     SignalLogs,
 			contract:   c,
 			id:         v.cfg.LogsTable,
 			want:       want,
-			wantLayout: mustDestinationMetadataForContract(want, v.cfg.Project, v.cfg.Dataset, DefaultLogsTable, c),
+			wantLayout: wantLayout,
 			ddl:        v.tableDDLRef("LogsDDL", logsDedup),
 		})
 	}
 	if v.signal(SignalMetrics) {
 		want := schema.MetricsTableSchemaForContract(c)
+		wantLayout, err := destinationMetadataForContract(want, v.cfg.Project, v.cfg.Dataset, DefaultMetricsTable, c)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, &tableSpec{
 			label:      "metrics table",
 			signal:     SignalMetrics,
 			contract:   c,
 			id:         v.cfg.MetricsTable,
 			want:       want,
-			wantLayout: mustDestinationMetadataForContract(want, v.cfg.Project, v.cfg.Dataset, DefaultMetricsTable, c),
+			wantLayout: wantLayout,
 			ddl:        v.tableDDLRef("MetricsDDL", metricsDedup),
 		})
 	}
 	if !v.cfg.SkipQuarantine {
+		wantLayout, err := quarantineDestinationMetadataForContract(c)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, &tableSpec{
 			label:      "quarantine table",
 			contract:   c,
 			id:         v.cfg.QuarantineTable,
 			want:       schema.QuarantineTableSchemaForContract(c),
-			wantLayout: mustQuarantineDestinationMetadataForContract(c),
+			wantLayout: wantLayout,
 			ddl:        v.quarantineDDLRef(),
 		})
 	}
-	return out
+	return out, nil
 }
 
 func (v *validator) signal(s Signal) bool { return slices.Contains(v.cfg.Signals, s) }

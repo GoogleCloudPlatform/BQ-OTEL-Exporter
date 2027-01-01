@@ -1014,7 +1014,7 @@ func (s *ExporterSettings) validateRoutingDestination(itemPrefix string, d Routi
 		return fmt.Errorf("%s must not be empty", s.keyName("routing", itemPrefix, "project"))
 	case strings.Contains(d.Project, "*"):
 		return fmt.Errorf("%s must not contain wildcards", s.keyName("routing", itemPrefix, "project"))
-	case !routedProjectIDPattern.MatchString(d.Project):
+	case !isValidRoutedProjectID(d.Project):
 		return fmt.Errorf("%s is not a valid BigQuery project ID", s.keyName("routing", itemPrefix, "project"))
 	}
 	switch {
