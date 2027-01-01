@@ -278,10 +278,11 @@ func validateMedianValue(lineNum int, unit, side, raw, name string, val float64)
 }
 
 // parseMetadataLine validates a single benchfmt key-value metadata line
-// (`key:` or `key: value`), matching golang.org/x/perf/benchfmt's key rules:
+// (`key:` or `key: value`), matching golang.org/x/perf/benchfmt's rules:
 // keys start with a lowercase letter and contain no whitespace, uppercase
 // letters, or control characters; a non-empty suffix after `:` must begin
-// with an ASCII space or tab.
+// with an ASCII space or tab, contain no non-tab control characters, and
+// preserves trailing whitespace after trimming leading ASCII spaces and tabs.
 func parseMetadataLine(raw string) (key, val string, ok bool) {
 	colon := strings.IndexByte(raw, ':')
 	if colon <= 0 {
@@ -303,7 +304,12 @@ func parseMetadataLine(raw string) (key, val string, ok bool) {
 	if rest[0] != ' ' && rest[0] != '\t' {
 		return "", "", false
 	}
-	return key, strings.TrimSpace(rest), true
+	for _, r := range rest {
+		if r != '\t' && unicode.IsControl(r) {
+			return "", "", false
+		}
+	}
+	return key, strings.TrimLeft(rest, " \t"), true
 }
 
 func parseMedianCell(lineNum int, unit, side, raw, name string) (float64, error) {
@@ -399,25 +405,26 @@ func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 	cr.FieldsPerRecord = -1
 
 	var (
-		rows               []benchRow
-		curPkg             string
-		curBaseCol         string
-		curCandCol         string
-		curUnit            string
-		activeConfig       = make(map[string]string)
-		curMetaBlock       = make(map[string]string)
-		inMetadataBlock    bool
-		metaBlockLine      int
-		lastMetaLine       int
-		pendingMetadata    bool
-		pendingMetaLine    int
-		seenTableSinceMeta bool
-		awaitingUnitHeader bool
-		colHeaderLine      int
-		inDataTable        bool
-		unitHeaderLine     int
-		tableDataRows      int
-		lastTableLine      int
+		rows                 []benchRow
+		curPkg               string
+		curBaseCol           string
+		curCandCol           string
+		curUnit              string
+		activeConfig         = make(map[string]string)
+		curMetaBlock         = make(map[string]string)
+		inMetadataBlock      bool
+		metaBlockLine        int
+		lastMetaLine         int
+		metaSeparatedByBlank bool
+		pendingMetadata      bool
+		pendingMetaLine      int
+		seenTableSinceMeta   bool
+		awaitingUnitHeader   bool
+		colHeaderLine        int
+		inDataTable          bool
+		unitHeaderLine       int
+		tableDataRows        int
+		lastTableLine        int
 	)
 
 	closeActiveTable := func() error {
@@ -467,7 +474,7 @@ func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 				clear(activeConfig)
 				curPkg = ""
 			case hasPkg:
-				if seenTableSinceMeta && unknownKey != "" {
+				if (seenTableSinceMeta && unknownKey != "") || metaSeparatedByBlank {
 					clear(activeConfig)
 				}
 			case curPkg != "" && unknownKey != "":
@@ -480,7 +487,7 @@ func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 					"line %d: ambiguous metadata block without intervening table while package %q is active (repeat preamble keys or set explicit pkg:)",
 					metaBlockLine, curPkg,
 				)
-			case seenTableSinceMeta && unknownKey != "":
+			case (seenTableSinceMeta && unknownKey != "") || metaSeparatedByBlank:
 				clear(activeConfig)
 			}
 		}
@@ -493,6 +500,7 @@ func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 		clear(curMetaBlock)
 		inMetadataBlock = false
 		metaBlockLine = 0
+		metaSeparatedByBlank = false
 		seenTableSinceMeta = false
 		return nil
 	}
@@ -509,16 +517,24 @@ func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 		if len(rec) > 0 {
 			lineNum, _ = cr.FieldPos(0)
 		}
+		for i, field := range rec {
+			if strings.ContainsAny(field, "\r\n") {
+				return nil, fmt.Errorf("line %d: CSV field %d contains embedded newline", lineNum, i)
+			}
+		}
 
-		if len(rec) == 0 || (len(rec) == 1 && strings.TrimSpace(rec[0]) == "") {
+		if len(rec) == 0 || (len(rec) == 1 && strings.Trim(rec[0], " \t") == "") {
 			if awaitingUnitHeader {
 				return nil, fmt.Errorf("line %d: column header not followed by benchstat unit header", lineNum)
 			}
 			if err := closeActiveTable(); err != nil {
 				return nil, err
 			}
-			if err := flushMetadataBlock(); err != nil {
-				return nil, err
+			if inMetadataBlock {
+				if err := flushMetadataBlock(); err != nil {
+					return nil, err
+				}
+				metaSeparatedByBlank = true
 			}
 			continue
 		}
@@ -533,12 +549,18 @@ func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 			if err := closeActiveTable(); err != nil {
 				return nil, err
 			}
-			// encoding/csv skips blank lines, so a line-number gap or repeated
-			// key marks a new metadata block.
+			// encoding/csv skips blank lines, so a line-number gap marks a
+			// blank-line-separated metadata block while a contiguous duplicate
+			// key flushes within the same metadata block.
 			if inMetadataBlock {
-				if _, dup := curMetaBlock[key]; dup || lineNum != lastMetaLine+1 {
+				_, dup := curMetaBlock[key]
+				gap := lineNum != lastMetaLine+1
+				if dup || gap {
 					if err := flushMetadataBlock(); err != nil {
 						return nil, err
+					}
+					if gap {
+						metaSeparatedByBlank = true
 					}
 				}
 			}
@@ -593,6 +615,7 @@ func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 			curUnit = ""
 			pendingMetadata = false
 			pendingMetaLine = 0
+			metaSeparatedByBlank = false
 			awaitingUnitHeader = true
 			colHeaderLine = lineNum
 			continue
