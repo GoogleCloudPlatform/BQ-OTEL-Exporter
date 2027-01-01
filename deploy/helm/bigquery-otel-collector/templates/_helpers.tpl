@@ -1023,13 +1023,16 @@ existing cluster resource owned by this exact Helm release
 (app.kubernetes.io/managed-by == "Helm",
 meta.helm.sh/release-name == .Release.Name, and
 meta.helm.sh/release-namespace == .Release.Namespace) that is NOT exempted by
-exact case-sensitive, untrimmed annotation helm.sh/resource-policy == "keep".
+exact case-sensitive, untrimmed annotation helm.sh/resource-policy == "keep"
+and is NOT labelled as a different chart/app (non-empty app.kubernetes.io/name
+other than "bigquery-otel-collector"; unlabelled resources remain guarded).
 Returns "false" on fresh installs, offline renders (`helm template` / client
-dry-run where `lookup` returns {}), non-owned resources, resources belonging to
-another release/namespace, or resources carrying exact `keep`.
+dry-run where `lookup` returns {}), non-owned resources, sibling-chart
+resources, resources belonging to another release/namespace, or resources
+carrying exact `keep`.
 Uses nested if/hasKey/kindIs checks so Helm v3.4.1 (Go 1.14 eager and/or) never
-evaluates nil map lookups, and reads .Release via `with` so both Helm's
-ReleaseOptions struct and map-based unit test harnesses work identically.
+evaluates nil map lookups. Helm v3 passes .Release as map[string]interface{},
+while the kindIs "struct" branch supports Go struct test harnesses.
 */ -}}
 {{- define "bigquery-otel-collector.releaseOwnedUnkeptResource" -}}
 {{- $matched := false -}}
@@ -1082,6 +1085,7 @@ ReleaseOptions struct and map-based unit test harnesses work identically.
 {{- $meta := index $existing "metadata" -}}
 {{- if kindIs "map" $meta -}}
 {{- $isHelmManaged := false -}}
+{{- $isForeignApp := false -}}
 {{- if hasKey $meta "labels" -}}
 {{- $labels := index $meta "labels" -}}
 {{- if kindIs "map" $labels -}}
@@ -1090,6 +1094,14 @@ ReleaseOptions struct and map-based unit test harnesses work identically.
 {{- if kindIs "string" $managedBy -}}
 {{- if eq $managedBy "Helm" -}}
 {{- $isHelmManaged = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey $labels "app.kubernetes.io/name" -}}
+{{- $appName := index $labels "app.kubernetes.io/name" -}}
+{{- if kindIs "string" $appName -}}
+{{- if and (ne $appName "") (ne $appName "bigquery-otel-collector") -}}
+{{- $isForeignApp = true -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -1127,7 +1139,7 @@ ReleaseOptions struct and map-based unit test harnesses work identically.
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- if and $isHelmManaged $sameReleaseName $sameReleaseNS (not $hasKeepPolicy) -}}
+{{- if and $isHelmManaged (not $isForeignApp) $sameReleaseName $sameReleaseNS (not $hasKeepPolicy) -}}
 {{- $matched = true -}}
 {{- end -}}
 {{- end -}}
