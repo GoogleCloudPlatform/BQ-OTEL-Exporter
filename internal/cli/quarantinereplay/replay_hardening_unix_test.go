@@ -237,3 +237,59 @@ func TestOutputReopenFollowsSymlinkToRegularFile(t *testing.T) {
 		t.Fatalf("realPath size after truncateWriter(symlink) = %d, want 10", len(gotBytes))
 	}
 }
+
+func assertFileDescriptorBlocking(t *testing.T, f *os.File, label string) {
+	t.Helper()
+	rawConn, err := f.SyscallConn()
+	if err != nil {
+		t.Fatalf("%s: SyscallConn: %v", label, err)
+	}
+	var flags int
+	var fcntlErr error
+	if err := rawConn.Control(func(fd uintptr) {
+		flags, fcntlErr = unix.FcntlInt(fd, unix.F_GETFL, 0)
+	}); err != nil {
+		t.Fatalf("%s: rawConn.Control: %v", label, err)
+	}
+	if fcntlErr != nil {
+		t.Fatalf("%s: F_GETFL: %v", label, fcntlErr)
+	}
+	if flags&unix.O_NONBLOCK != 0 {
+		t.Fatalf("%s: returned file descriptor still has O_NONBLOCK set (flags=%#x)", label, flags)
+	}
+}
+
+func TestOpenOutputRegularClearsNonblockFlag(t *testing.T) {
+	dir := t.TempDir()
+	realPath := filepath.Join(dir, "real-out.ndjson")
+	linkPath := filepath.Join(dir, "link-out.ndjson")
+	if err := os.WriteFile(realPath, []byte("{\"signal\":\"spans\"}\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := os.Symlink(realPath, linkPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+		open func(string) (*os.File, os.FileInfo, error)
+	}{
+		{name: "readonly_regular", path: realPath, open: openOutputReadOnly},
+		{name: "writeonly_regular", path: realPath, open: openOutputWriteOnly},
+		{name: "readonly_symlink", path: linkPath, open: openOutputReadOnly},
+		{name: "writeonly_symlink", path: linkPath, open: openOutputWriteOnly},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, fi, err := tc.open(tc.path)
+			if err != nil {
+				t.Fatalf("open(%s) failed: %v", tc.name, err)
+			}
+			defer func() { _ = f.Close() }()
+			if !fi.Mode().IsRegular() {
+				t.Fatalf("open(%s) mode = %s, want regular file", tc.name, fi.Mode())
+			}
+			assertFileDescriptorBlocking(t, f, tc.name)
+		})
+	}
+}

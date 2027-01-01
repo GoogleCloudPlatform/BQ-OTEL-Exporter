@@ -170,25 +170,235 @@ func (r Record) ParsedIngestTime() (time.Time, bool) {
 				return t.UTC(), true
 			}
 		}
-		if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
-			return microsOrSecondsToTime(iv), true
-		}
-		if fv, err := strconv.ParseFloat(s, 64); err == nil {
-			return floatToTime(fv)
-		}
+		return parseNumericStringToTime(s)
 	case json.Number:
-		if iv, err := v.Int64(); err == nil {
-			return microsOrSecondsToTime(iv), true
-		}
-		if fv, err := v.Float64(); err == nil {
-			return floatToTime(fv)
-		}
+		return parseNumericStringToTime(string(v))
 	case float64:
 		return floatToTime(v)
 	case int64:
 		return microsOrSecondsToTime(v), true
 	}
 	return time.Time{}, false
+}
+
+const minInt64AbsDecimal = "9223372036854775808"
+
+func parseNumericStringToTime(s string) (time.Time, bool) {
+	if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return microsOrSecondsToTime(iv), true
+	}
+	// Fall through on any ParseInt error (including ErrRange, which ParseInt
+	// returns eagerly when a scientific-notation mantissa prefix exceeds
+	// uint64 before reading the negative exponent). Out-of-range integers
+	// still fail closed below: >= 2^63 rounds to >= +0x1p63 or overflows
+	// ParseFloat, <= -2^63-1025 rounds below -0x1p63, and [-2^63-1024, -2^63)
+	// rounds to -0x1p63 and is rejected by numericStringAtLeastMinInt64.
+	fv, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	if fv == -0x1p63 && !numericStringAtLeastMinInt64(s) {
+		return time.Time{}, false
+	}
+	return floatToTime(fv)
+}
+
+func numericStringAtLeastMinInt64(s string) bool {
+	if !strings.HasPrefix(s, "-") {
+		return false
+	}
+	body := s[1:]
+	if strings.HasPrefix(body, "0x") || strings.HasPrefix(body, "0X") {
+		return hexFloatMagnitudeAtMost2p63(body[2:])
+	}
+	return decFloatMagnitudeAtMost2p63(body)
+}
+
+func decFloatMagnitudeAtMost2p63(body string) bool {
+	mantissa := body
+	var exp int64
+	if idx := strings.IndexAny(body, "eE"); idx >= 0 {
+		mantissa = body[:idx]
+		expStr := strings.ReplaceAll(body[idx+1:], "_", "")
+		v, err := strconv.ParseInt(expStr, 10, 64)
+		if err != nil {
+			return false
+		}
+		exp = v
+	}
+
+	seenDot := false
+	firstIdx := -1
+	firstBeforeDot := false
+	var intDigitsAfterFirst int64
+	var fracZerosBeforeFirst int64
+	for i := 0; i < len(mantissa); i++ {
+		c := mantissa[i]
+		switch {
+		case c == '_':
+			continue
+		case c == '.':
+			if seenDot {
+				return false
+			}
+			seenDot = true
+		case c >= '0' && c <= '9':
+			if firstIdx < 0 {
+				if c == '0' {
+					if seenDot {
+						fracZerosBeforeFirst++
+					}
+					continue
+				}
+				firstIdx = i
+				firstBeforeDot = !seenDot
+			} else if !seenDot {
+				intDigitsAfterFirst++
+			}
+		default:
+			return false
+		}
+	}
+	if firstIdx < 0 {
+		return true
+	}
+
+	var pow10 int64
+	if firstBeforeDot {
+		pow10 = intDigitsAfterFirst + exp
+	} else {
+		pow10 = -(fracZerosBeforeFirst + 1) + exp
+	}
+	if pow10 < 18 {
+		return true
+	}
+	if pow10 > 18 {
+		return false
+	}
+
+	sigPos := 0
+	for i := firstIdx; i < len(mantissa); i++ {
+		c := mantissa[i]
+		if c == '_' || c == '.' {
+			continue
+		}
+		if sigPos < len(minInt64AbsDecimal) {
+			if c < minInt64AbsDecimal[sigPos] {
+				return true
+			}
+			if c > minInt64AbsDecimal[sigPos] {
+				return false
+			}
+			sigPos++
+			continue
+		}
+		if c != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+func hexFloatMagnitudeAtMost2p63(body string) bool {
+	idx := strings.IndexAny(body, "pP")
+	if idx < 0 {
+		return false
+	}
+	mantissa := body[:idx]
+	expStr := strings.ReplaceAll(body[idx+1:], "_", "")
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil {
+		return false
+	}
+
+	seenDot := false
+	firstIdx := -1
+	firstBeforeDot := false
+	var firstVal byte
+	var intHexAfterFirst int64
+	var fracZeroHexBeforeFirst int64
+	for i := 0; i < len(mantissa); i++ {
+		c := mantissa[i]
+		switch c {
+		case '_':
+			continue
+		case '.':
+			if seenDot {
+				return false
+			}
+			seenDot = true
+		default:
+			val, ok := hexDigitValue(c)
+			if !ok {
+				return false
+			}
+			if firstIdx < 0 {
+				if val == 0 {
+					if seenDot {
+						fracZeroHexBeforeFirst++
+					}
+					continue
+				}
+				firstIdx = i
+				firstBeforeDot = !seenDot
+				firstVal = val
+			} else if !seenDot {
+				intHexAfterFirst++
+			}
+		}
+	}
+	if firstIdx < 0 {
+		return true
+	}
+
+	var bitOffset int64
+	switch {
+	case firstVal >= 8:
+		bitOffset = 3
+	case firstVal >= 4:
+		bitOffset = 2
+	case firstVal >= 2:
+		bitOffset = 1
+	}
+
+	var msbPow int64
+	if firstBeforeDot {
+		msbPow = intHexAfterFirst*4 + bitOffset + exp
+	} else {
+		msbPow = -(fracZeroHexBeforeFirst+1)*4 + bitOffset + exp
+	}
+	if msbPow < 63 {
+		return true
+	}
+	if msbPow > 63 {
+		return false
+	}
+	if firstVal&(firstVal-1) != 0 {
+		return false
+	}
+	for i := firstIdx + 1; i < len(mantissa); i++ {
+		c := mantissa[i]
+		if c == '_' || c == '.' {
+			continue
+		}
+		if c != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+func hexDigitValue(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 func microsOrSecondsToTime(v int64) time.Time {
