@@ -1276,8 +1276,17 @@ func TestOTLPHTTPSink(t *testing.T) {
 	item := map[string]string{"traces": "otlp-span", "logs": "otlp-log", "metrics": "otlp-metric"}
 
 	protoHeader := map[string]string{"Content-Type": "application/x-protobuf"}
+	jsonHeader := map[string]string{"Content-Type": "application/json"}
+	textHeader := map[string]string{"Content-Type": "text/plain; charset=utf-8"}
 	statusBody := mustMarshal(t, func() ([]byte, error) {
 		return proto.Marshal(&statuspb.Status{Code: 3, Message: "log body too large"})
+	})
+	maxBytesStatusBody := mustMarshal(t, func() ([]byte, error) {
+		return proto.Marshal(&statuspb.Status{Code: 3, Message: "http: request body too large"})
+	})
+	longPrefix := strings.Repeat("x", otlpMaxErrorDetail+64)
+	longMaxBytesStatusBody := mustMarshal(t, func() ([]byte, error) {
+		return proto.Marshal(&statuspb.Status{Code: 3, Message: longPrefix + ": http: request body too large"})
 	})
 	rejectedPoints := pmetricotlp.NewExportResponse()
 	rejectedPoints.PartialSuccess().SetRejectedDataPoints(2)
@@ -1329,6 +1338,68 @@ func TestOTLPHTTPSink(t *testing.T) {
 			wantErr:       []string{"400 Bad Request", "log body too large"},
 			wantPermanent: true,
 			wantCalls:     1,
+		},
+		{
+			name:          "400 plain-text invalid log payload is permanent",
+			signal:        "logs",
+			script:        []scriptedResponse{{status: 400, header: textHeader, body: []byte("invalid log payload")}},
+			wantErr:       []string{"400 Bad Request", "invalid log payload"},
+			wantPermanent: true,
+			wantCalls:     1,
+		},
+		{
+			name:           "400 protobuf http request body too large is splittable and non-permanent",
+			signal:         "logs",
+			script:         []scriptedResponse{{status: 400, header: protoHeader, body: maxBytesStatusBody}},
+			wantErr:        []string{"400 Bad Request", "http: request body too large"},
+			wantPermanent:  false,
+			wantSplittable: true,
+			wantCalls:      1,
+		},
+		{
+			name:           "400 json http request body too large with unicode escape is splittable and non-permanent",
+			signal:         "logs",
+			script:         []scriptedResponse{{status: 400, header: jsonHeader, body: []byte(`{"code":3,"message":"http\u003a request body too large"}`)}},
+			wantErr:        []string{"400 Bad Request"},
+			wantPermanent:  false,
+			wantSplittable: true,
+			wantCalls:      1,
+		},
+		{
+			name:           "400 plain-text case variant http request body too large is splittable and non-permanent",
+			signal:         "logs",
+			script:         []scriptedResponse{{status: 400, header: textHeader, body: []byte("HTTP: Request Body Too Large\n")}},
+			wantErr:        []string{"400 Bad Request", "HTTP: Request Body Too Large"},
+			wantPermanent:  false,
+			wantSplittable: true,
+			wantCalls:      1,
+		},
+		{
+			name:           "400 protobuf http request body too large beyond 512B prefix is splittable and non-permanent",
+			signal:         "logs",
+			script:         []scriptedResponse{{status: 400, header: protoHeader, body: longMaxBytesStatusBody}},
+			wantErr:        []string{"400 Bad Request"},
+			wantPermanent:  false,
+			wantSplittable: true,
+			wantCalls:      1,
+		},
+		{
+			name:           "400 json http request body too large beyond 512B prefix is splittable and non-permanent",
+			signal:         "logs",
+			script:         []scriptedResponse{{status: 400, header: jsonHeader, body: []byte(`{"code":3,"message":"` + longPrefix + `: http: request body too large"}`)}},
+			wantErr:        []string{"400 Bad Request"},
+			wantPermanent:  false,
+			wantSplittable: true,
+			wantCalls:      1,
+		},
+		{
+			name:           "400 plain-text http request body too large beyond 512B prefix is splittable and non-permanent",
+			signal:         "logs",
+			script:         []scriptedResponse{{status: 400, header: textHeader, body: []byte(longPrefix + ": http: request body too large")}},
+			wantErr:        []string{"400 Bad Request"},
+			wantPermanent:  false,
+			wantSplittable: true,
+			wantCalls:      1,
 		},
 		{
 			name:           "413 is splittable and non-permanent",
@@ -7490,6 +7561,85 @@ func TestOTLPHTTP413PreservesCheckpointAndResumes(t *testing.T) {
 		mu.Unlock()
 		if !slices.Equal(got, names) {
 			t.Fatalf("delivered = %v, want %v (no loss and no duplicates)", got, names)
+		}
+	})
+
+	t.Run("maxbytesreader_http_400_batch_size_1_preserves_checkpoint_and_recovers", func(t *testing.T) {
+		input := makeLogRecord("m400-0-"+strings.Repeat("a", 512)) + "\n" +
+			makeLogRecord("m400-1-"+strings.Repeat("b", 512)) + "\n"
+
+		var (
+			maxWireBytes atomic.Int64
+			mu           sync.Mutex
+			delivered    []string
+		)
+		maxWireBytes.Store(128)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Body = http.MaxBytesReader(w, r.Body, maxWireBytes.Load())
+			plain, _, err := readBody(r)
+			if err != nil {
+				raw, _ := proto.Marshal(&statuspb.Status{Code: 3, Message: err.Error()})
+				w.Header().Set("Content-Type", otlpProtobufContentType)
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write(raw)
+				return
+			}
+			req := plogotlp.NewExportRequest()
+			if err := req.UnmarshalProto(plain); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			for i := 0; i < req.Logs().ResourceLogs().Len(); i++ {
+				sl := req.Logs().ResourceLogs().At(i).ScopeLogs()
+				for j := 0; j < sl.Len(); j++ {
+					lrs := sl.At(j).LogRecords()
+					for k := 0; k < lrs.Len(); k++ {
+						delivered = append(delivered, lrs.At(k).Body().Str())
+					}
+				}
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		sink, err := NewOTLPHTTPSink(srv.URL, OTLPHTTPSinkOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sink.Close()
+
+		ckpt := filepath.Join(t.TempDir(), "http-400-maxbytes-batch1.ckpt")
+		opts := Options{
+			BatchSize:  DefaultBatchSize,
+			Checkpoint: &CheckpointConfig{Path: ckpt, Source: "file:http-400-maxbytes-batch1"},
+		}
+		sum1, err1 := Replay(context.Background(), strings.NewReader(input), sink, opts)
+		if err1 == nil || !strings.Contains(err1.Error(), otlpHTTPRequestBodyTooLargeMessage) {
+			t.Fatalf("run 1 = (%+v, %v), want HTTP 400 max-bytes stop error", sum1, err1)
+		}
+		if sum1.ReplayedLogs != 0 || sum1.FailedExport != 1 {
+			t.Fatalf("run 1 sum = %+v, want ReplayedLogs=0 FailedExport=1", sum1)
+		}
+		if _, statErr := os.Stat(ckpt); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("run 1 wrote checkpoint %q (statErr=%v), want untouched on HTTP 400 max-bytes", ckpt, statErr)
+		}
+
+		maxWireBytes.Store(64 * 1024)
+		sum2, err2 := Replay(context.Background(), strings.NewReader(input), sink, opts)
+		if err2 != nil {
+			t.Fatalf("run 2 failed: %v (sum=%+v)", err2, sum2)
+		}
+		if sum2.ReplayedLogs != 2 || sum2.SkippedCheckpointed != 0 || sum2.FailedExport != 0 {
+			t.Fatalf("run 2 sum = %+v, want ReplayedLogs=2 SkippedCheckpointed=0 FailedExport=0", sum2)
+		}
+		mu.Lock()
+		got := slices.Clone(delivered)
+		mu.Unlock()
+		if len(got) != 2 || !strings.HasPrefix(got[0], "m400-0-") || !strings.HasPrefix(got[1], "m400-1-") {
+			t.Fatalf("delivered = %v, want [m400-0-... m400-1-...]", got)
 		}
 	})
 }

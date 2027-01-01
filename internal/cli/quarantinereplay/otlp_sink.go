@@ -44,6 +44,11 @@ const (
 	// otlpMaxErrorDetail bounds the response text quoted in an error.
 	otlpMaxErrorDetail      = 512
 	otlpProtobufContentType = "application/x-protobuf"
+	// otlpHTTPRequestBodyTooLargeMessage is the Go net/http MaxBytesError
+	// message returned by OpenTelemetry Collector's otlphttp receiver
+	// (confighttp's http.MaxBytesReader) inside an HTTP 400 Bad Request body
+	// when a request exceeds max_request_body_size.
+	otlpHTTPRequestBodyTooLargeMessage = "http: request body too large"
 )
 
 // OTLPHTTPSinkOptions configures an OTLPHTTPSink.
@@ -77,14 +82,17 @@ type OTLPHTTPSinkOptions struct {
 // that gets 429, 502, 503, or 504, or no response at all, is sent again
 // after an exponential backoff that starts at 500ms, or after the delay a
 // Retry-After header asks for (at most a minute), until MaxAttempts
-// attempts were made. 400 means the receiver will never take the batch, and
-// a 2xx response whose partial_success rejects part of the batch means the
-// rest landed but the rejected part never will; both are PermanentErrors, so
-// a checkpointed replay moves past the record. 413 means the batch exceeded
-// a receiver or proxy body-size limit: multi-record batches split without
-// retry backoff, while a single-record 413 stops a checkpointed replay at
-// the record so raising receiver/proxy limits or enabling gzip can recover
-// it without data loss. Any other response, redirects included, is an
+// attempts were made. 400 means the receiver will never take the batch
+// (except OpenTelemetry Collector's otlphttp http.MaxBytesReader overflow,
+// whose 400 body reports "http: request body too large"), and a 2xx response
+// whose partial_success rejects part of the batch means the rest landed but
+// the rejected part never will; both are PermanentErrors, so a checkpointed
+// replay moves past the record. 413 (or an otlphttp 400 body reporting
+// "http: request body too large") means the batch exceeded a receiver or
+// proxy body-size limit: multi-record batches split without retry backoff,
+// while a single-record overflow stops a checkpointed replay at the record
+// so raising receiver/proxy limits or enabling gzip can recover it without
+// data loss. Any other response, redirects included, is an
 // ordinary error, which stops a checkpointed replay at the record: such a
 // response says nothing about the batch (a wrong URL or missing credentials,
 // for example), so the next run retries it.
@@ -419,6 +427,15 @@ func (s *OTLPHTTPSink) post(ctx context.Context, path string, body []byte, unit 
 	case http.StatusRequestEntityTooLarge:
 		return false, 0, &splittableBatchError{err: err}
 	case http.StatusBadRequest:
+		if readErr != nil {
+			return false, 0, fmt.Errorf("POST %s%s: reading %s response body: %w", s.display, path, resp.Status, readErr)
+		}
+		if len(respBody) > otlpMaxResponseBytes {
+			return false, 0, fmt.Errorf("POST %s%s: %s response body exceeds %d bytes", s.display, path, resp.Status, otlpMaxResponseBytes)
+		}
+		if isOTLPHTTPBodyTooLarge(respBody, mediaType) {
+			return false, 0, &splittableBatchError{err: err}
+		}
 		return false, 0, &PermanentError{Err: err}
 	default:
 		return false, 0, err
@@ -475,20 +492,136 @@ func parseRetryAfter(v string, now time.Time) time.Duration {
 	return 0
 }
 
+// isOTLPHTTPBodyTooLarge reports whether an HTTP 400 response body indicates
+// an OpenTelemetry Collector otlphttp http.MaxBytesReader request-body
+// overflow. It dispatches structurally by parsed media type before
+// errorDetail's 512-byte display truncation: protobuf google.rpc.Status
+// inspects only st.GetMessage() (ignoring st.Details), JSON and *+json
+// inspect only authoritative message fields (message, error, error.message,
+// and RFC 7807 detail when message is absent on application/problem+json)
+// without scanning details or echoed payload fields, and plain text or
+// unrecognized formats inspect the raw body text.
+func isOTLPHTTPBodyTooLarge(body []byte, mediaType string) bool {
+	if len(body) == 0 {
+		return false
+	}
+	switch {
+	case mediaType == otlpProtobufContentType:
+		var st statuspb.Status
+		if err := proto.Unmarshal(body, &st); err == nil && (len(st.ProtoReflect().GetUnknown()) == 0 || st.GetMessage() != "") {
+			return containsRequestBodyTooLarge(st.GetMessage())
+		}
+		return containsRequestBodyTooLarge(string(body))
+	case isJSONMediaType(mediaType):
+		return isJSONBodyTooLarge(body, mediaType)
+	default:
+		return containsRequestBodyTooLarge(string(body))
+	}
+}
+
+func isJSONMediaType(mediaType string) bool {
+	return mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
+}
+
+func isJSONBodyTooLarge(body []byte, mediaType string) bool {
+	var topStr string
+	if err := json.Unmarshal(body, &topStr); err == nil {
+		return containsRequestBodyTooLarge(topStr)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err == nil {
+		var (
+			hasMessage bool
+			detailRaw  json.RawMessage
+		)
+		for k, raw := range fields {
+			switch {
+			case strings.EqualFold(k, "message"):
+				var msg string
+				if err := json.Unmarshal(raw, &msg); err == nil {
+					if msg != "" {
+						hasMessage = true
+					}
+					if containsRequestBodyTooLarge(msg) {
+						return true
+					}
+				}
+			case strings.EqualFold(k, "error"):
+				matched, hasErrMsg := jsonErrorFieldBodyTooLarge(raw)
+				if matched {
+					return true
+				}
+				if hasErrMsg {
+					hasMessage = true
+				}
+			case mediaType == "application/problem+json" && strings.EqualFold(k, "detail"):
+				detailRaw = raw
+			}
+		}
+		if !hasMessage && len(detailRaw) > 0 {
+			var detail string
+			if err := json.Unmarshal(detailRaw, &detail); err == nil && containsRequestBodyTooLarge(detail) {
+				return true
+			}
+		}
+		return false
+	}
+	// Valid non-object, non-string JSON (array, number, boolean, null) carries
+	// no authoritative message field; do not fall back to raw byte scanning.
+	if json.Valid(body) {
+		return false
+	}
+	return containsRequestBodyTooLarge(string(body))
+}
+
+func jsonErrorFieldBodyTooLarge(raw json.RawMessage) (matched bool, hasMessage bool) {
+	var errStr string
+	if err := json.Unmarshal(raw, &errStr); err == nil {
+		return containsRequestBodyTooLarge(errStr), errStr != ""
+	}
+	var errFields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &errFields); err == nil {
+		for k, v := range errFields {
+			if strings.EqualFold(k, "message") {
+				var msg string
+				if err := json.Unmarshal(v, &msg); err == nil {
+					if msg != "" {
+						hasMessage = true
+					}
+					if containsRequestBodyTooLarge(msg) {
+						return true, true
+					}
+				}
+			}
+		}
+	}
+	return false, hasMessage
+}
+
+func containsRequestBodyTooLarge(s string) bool {
+	return strings.Contains(strings.ToLower(s), otlpHTTPRequestBodyTooLargeMessage)
+}
+
+// otlpErrorMessage extracts the untruncated error text from an OTLP/HTTP
+// response body: the google.rpc.Status message for protobuf responses, or the
+// raw body text otherwise.
+func otlpErrorMessage(body []byte, mediaType string) string {
+	if mediaType == otlpProtobufContentType {
+		var st statuspb.Status
+		if err := proto.Unmarshal(body, &st); err == nil && st.GetMessage() != "" {
+			return st.GetMessage()
+		}
+	}
+	return string(body)
+}
+
 // errorDetail extracts the message of the google.rpc.Status an OTLP/HTTP
 // receiver returns with an error, or quotes the start of any other body.
 func errorDetail(body []byte, mediaType string) string {
 	if len(body) == 0 {
 		return ""
 	}
-	message := string(body)
-	if mediaType == otlpProtobufContentType {
-		var st statuspb.Status
-		if err := proto.Unmarshal(body, &st); err == nil && st.GetMessage() != "" {
-			message = st.GetMessage()
-		}
-	}
-	return ": " + quoteDetail(message)
+	return ": " + quoteDetail(otlpErrorMessage(body, mediaType))
 }
 
 func quoteDetail(s string) string {
