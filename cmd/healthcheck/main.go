@@ -156,6 +156,71 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (p
 	return opts, nil
 }
 
+const maxURLErrorUnwrapDepth = 16
+
+// sanitizeURLError strips *url.Error wrappers (up to maxURLErrorUnwrapDepth
+// hops) and replaces inner net/url and redirect Location parse diagnostics that
+// echo raw URL slices or credentials with static class messages.
+func sanitizeURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	for range maxURLErrorUnwrapDepth {
+		var urlErr *url.Error
+		if !errors.As(err, &urlErr) {
+			break
+		}
+		if urlErr == nil || urlErr.Err == nil {
+			return errors.New("invalid URL")
+		}
+		err = urlErr.Err
+	}
+	var residual *url.Error
+	if errors.As(err, &residual) {
+		return errors.New("invalid URL")
+	}
+	return sanitizeInnerURLError(err)
+}
+
+func sanitizeInnerURLError(err error) error {
+	var escErr url.EscapeError
+	if errors.As(err, &escErr) {
+		return errors.New("invalid URL escape")
+	}
+	var hostErr url.InvalidHostError
+	if errors.As(err, &hostErr) {
+		return errors.New("invalid character in host name")
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "failed to parse Location header "):
+		return errors.New("failed to parse Location header")
+	case strings.Contains(msg, "invalid port ") && strings.Contains(msg, " after host"):
+		return errors.New("invalid port after host")
+	case strings.Contains(msg, "invalid host:"):
+		return errors.New("invalid host")
+	default:
+		return err
+	}
+}
+
+// formatTargetForError formats a validated probe URL as scheme://host only so
+// error messages never echo userinfo, paths, query parameters, or fragments.
+func formatTargetForError(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func hasUnparsedAtOutsideUserinfo(u *url.URL) bool {
+	return strings.Contains(u.Path, "@") ||
+		strings.Contains(u.RawPath, "@") ||
+		strings.Contains(u.RawQuery, "@") ||
+		strings.Contains(u.Fragment, "@") ||
+		strings.Contains(u.RawFragment, "@")
+}
+
 func validateTargetURL(raw string) (*url.URL, error) {
 	for i := 0; i < len(raw); i++ {
 		if raw[i] < 0x20 || raw[i] == 0x7f {
@@ -164,15 +229,18 @@ func validateTargetURL(raw string) (*url.URL, error) {
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("parsing healthcheck URL: %w", err)
+		return nil, fmt.Errorf("parsing healthcheck URL: %w", sanitizeURLError(err))
 	}
 	switch u.Scheme {
 	case "http", "https":
 	default:
-		return nil, fmt.Errorf("invalid healthcheck URL scheme %q: must be http or https", u.Scheme)
+		return nil, errors.New("invalid healthcheck URL scheme: must be http or https")
 	}
 	if u.Host == "" || u.Hostname() == "" {
 		return nil, errors.New("invalid healthcheck URL: missing host")
+	}
+	if hasUnparsedAtOutsideUserinfo(u) {
+		return nil, errors.New("invalid healthcheck URL: unexpected '@' outside userinfo")
 	}
 	return u, nil
 }
@@ -532,7 +600,7 @@ func probeWithOptions(parent context.Context, opts probeOptions) error {
 	}
 	defer transport.CloseIdleConnections()
 
-	redactedTarget := u.Redacted()
+	displayTarget := formatTargetForError(u)
 
 	ctx, cancel := context.WithTimeout(parent, opts.timeout)
 	defer cancel()
@@ -545,7 +613,7 @@ func probeWithOptions(parent context.Context, opts probeOptions) error {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return fmt.Errorf("building healthcheck request: %w", err)
+		return fmt.Errorf("building healthcheck request: %w", sanitizeURLError(err))
 	}
 
 	client := &http.Client{
@@ -557,13 +625,13 @@ func probeWithOptions(parent context.Context, opts probeOptions) error {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("probing %s: %w", redactedTarget, err)
+		return fmt.Errorf("probing %s: %w", displayTarget, sanitizeURLError(err))
 	}
 	defer func() {
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("unhealthy status %d from %s", resp.StatusCode, redactedTarget)
+		return fmt.Errorf("unhealthy status %d from %s", resp.StatusCode, displayTarget)
 	}
 	return nil
 }

@@ -2249,3 +2249,556 @@ func TestDefaultTransportTLS12Floor(t *testing.T) {
 		}
 	})
 }
+
+func TestMalformedURLDoesNotLeakCredentials(t *testing.T) {
+	cases := []struct {
+		name      string
+		rawURL    string
+		wantSub   string
+		forbidden []string
+	}{
+		{
+			name:      "invalid_port_with_userinfo",
+			rawURL:    "http://probeuser:probesecret@127.0.0.1:badport/healthz",
+			wantSub:   "invalid port",
+			forbidden: []string{"badport"},
+		},
+		{
+			name:      "password_with_slash",
+			rawURL:    "http://probeuser:probesecret/abc@127.0.0.1:13133/healthz",
+			wantSub:   "invalid port",
+			forbidden: []string{"/abc"},
+		},
+		{
+			name:      "password_with_question_mark",
+			rawURL:    "http://probeuser:probesecret?abc@127.0.0.1:13133/healthz",
+			wantSub:   "invalid port",
+			forbidden: []string{"?abc"},
+		},
+		{
+			name:      "password_with_fragment",
+			rawURL:    "http://probeuser:probesecret#abc@127.0.0.1:13133/healthz",
+			wantSub:   "invalid port",
+			forbidden: []string{"#abc"},
+		},
+		{
+			name:      "password_with_encoded_at",
+			rawURL:    "http://probeuser:probesecret%40127.0.0.1:13133/healthz",
+			wantSub:   "invalid port",
+			forbidden: []string{"%40"},
+		},
+		{
+			name:    "bracketed_host_with_userinfo",
+			rawURL:  "http://[probeuser:probesecret]/healthz",
+			wantSub: "invalid host",
+		},
+		{
+			name:      "invalid_host_character_with_userinfo",
+			rawURL:    "http://probeuser:probesecret@bad{host/healthz",
+			wantSub:   "invalid character in host name",
+			forbidden: []string{"{"},
+		},
+		{
+			name:      "invalid_percent_escape_in_path_with_userinfo",
+			rawURL:    "http://probeuser:probesecret@127.0.0.1/%zz",
+			wantSub:   "invalid URL escape",
+			forbidden: []string{"%zz"},
+		},
+		{
+			name:      "invalid_percent_escape_in_password",
+			rawURL:    "http://probeuser:probesecret%zz@127.0.0.1/healthz",
+			wantSub:   "invalid URL escape",
+			forbidden: []string{"%zz"},
+		},
+		{
+			name:    "unclosed_ipv6_bracket_with_userinfo",
+			rawURL:  "http://probeuser:probesecret@[::1/healthz",
+			wantSub: "missing ']'",
+		},
+		{
+			name:    "missing_scheme_with_userinfo",
+			rawURL:  "://probeuser:probesecret@127.0.0.1/healthz",
+			wantSub: "missing protocol scheme",
+		},
+		{
+			name:    "control_char_with_userinfo",
+			rawURL:  "http://probeuser:probesecret@127.0.0.1/healthz\n",
+			wantSub: "control character",
+		},
+		{
+			name:      "numeric_password_prefix_with_slash_and_unparsed_at",
+			rawURL:    "http://localhost:12345/remaining@127.0.0.1:13133/healthz",
+			wantSub:   "unexpected '@' outside userinfo",
+			forbidden: []string{"localhost", "12345", "remaining", "127.0.0.1"},
+		},
+		{
+			name:      "numeric_password_prefix_with_query_and_unparsed_at",
+			rawURL:    "http://localhost:12345?remaining@127.0.0.1:13133/healthz",
+			wantSub:   "unexpected '@' outside userinfo",
+			forbidden: []string{"localhost", "12345", "remaining", "127.0.0.1"},
+		},
+		{
+			name:      "numeric_password_prefix_with_fragment_and_unparsed_at",
+			rawURL:    "http://localhost:12345#remaining@127.0.0.1:13133/healthz",
+			wantSub:   "unexpected '@' outside userinfo",
+			forbidden: []string{"localhost", "12345", "remaining", "127.0.0.1"},
+		},
+		{
+			name:      "userinfo_with_extra_at_in_path",
+			rawURL:    "http://probeuser:probesecret@127.0.0.1:13133/extra@other",
+			wantSub:   "unexpected '@' outside userinfo",
+			forbidden: []string{"extra", "other"},
+		},
+		{
+			name:      "omitted_scheme_with_username_and_numeric_password",
+			rawURL:    "probeuser:12345/remaining@127.0.0.1:13133/healthz",
+			wantSub:   "must be http or https",
+			forbidden: []string{"12345", "remaining"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			forbidden := append([]string{"probeuser", "probesecret"}, tc.forbidden...)
+			if _, err := validateTargetURL(tc.rawURL); err == nil {
+				t.Fatalf("validateTargetURL(%q) = nil, want error", tc.rawURL)
+			} else {
+				msg := err.Error()
+				for _, secret := range forbidden {
+					if strings.Contains(msg, secret) {
+						t.Errorf("validateTargetURL error leaked %q: %q", secret, msg)
+					}
+				}
+				if !strings.Contains(msg, tc.wantSub) {
+					t.Errorf("validateTargetURL error = %q, want substring %q", msg, tc.wantSub)
+				}
+			}
+
+			var stderr bytes.Buffer
+			code := run(context.Background(), []string{tc.rawURL}, mapGetenv(nil), &stderr)
+			if code != 1 {
+				t.Fatalf("run(%q) = %d (stderr=%q), want 1", tc.rawURL, code, stderr.String())
+			}
+			out := stderr.String()
+			for _, secret := range forbidden {
+				if strings.Contains(out, secret) {
+					t.Errorf("run stderr leaked %q: %q", secret, out)
+				}
+			}
+			if !strings.Contains(out, tc.wantSub) {
+				t.Errorf("run stderr = %q, want substring %q", out, tc.wantSub)
+			}
+		})
+	}
+
+	t.Run("sanitizeURLError_unwraps_nested_and_nil_inner_url_errors", func(t *testing.T) {
+		if got := sanitizeURLError(nil); got != nil {
+			t.Fatalf("sanitizeURLError(nil) = %v, want nil", got)
+		}
+
+		sentinel := errors.New("dial failure")
+		nested := &url.Error{
+			Op:  "Get",
+			URL: "http://probeuser:probesecret@127.0.0.1:13133/",
+			Err: &url.Error{
+				Op:  "parse",
+				URL: "http://probeuser:probesecret@127.0.0.1:badport/",
+				Err: sentinel,
+			},
+		}
+		got := sanitizeURLError(nested)
+		if !errors.Is(got, sentinel) {
+			t.Fatalf("sanitizeURLError(nested) = %v, want errors.Is(sentinel)", got)
+		}
+		for _, secret := range []string{"probeuser", "probesecret"} {
+			if strings.Contains(got.Error(), secret) {
+				t.Errorf("sanitizeURLError(nested) leaked %q: %q", secret, got.Error())
+			}
+		}
+
+		nilInner := &url.Error{
+			Op:  "parse",
+			URL: "http://probeuser:probesecret@127.0.0.1:badport/",
+		}
+		gotNil := sanitizeURLError(nilInner)
+		if gotNil == nil {
+			t.Fatal("sanitizeURLError(nil inner) = nil, want non-nil fallback error")
+		}
+		for _, secret := range []string{"probeuser", "probesecret"} {
+			if strings.Contains(gotNil.Error(), secret) {
+				t.Errorf("sanitizeURLError(nil inner) leaked %q: %q", secret, gotNil.Error())
+			}
+		}
+	})
+
+	t.Run("sanitizeURLError_unwraps_wrapped_url_error", func(t *testing.T) {
+		sentinel := errors.New("dial failure")
+		wrapped := fmt.Errorf("wrapped: %w", &url.Error{
+			Op:  "Get",
+			URL: "http://probeuser:probesecret@127.0.0.1/",
+			Err: sentinel,
+		})
+		got := sanitizeURLError(wrapped)
+		if !errors.Is(got, sentinel) {
+			t.Fatalf("sanitizeURLError(wrapped) = %v, want errors.Is(sentinel)", got)
+		}
+		for _, secret := range []string{"probeuser", "probesecret"} {
+			if strings.Contains(got.Error(), secret) {
+				t.Errorf("sanitizeURLError(wrapped) leaked %q: %q", secret, got.Error())
+			}
+		}
+	})
+
+	t.Run("sanitizeURLError_typed_nil_url_error_does_not_panic", func(t *testing.T) {
+		var typedNil *url.Error
+		if got := sanitizeURLError(typedNil); got == nil || got.Error() != "invalid URL" {
+			t.Fatalf("sanitizeURLError(typedNil) = %v, want invalid URL", got)
+		}
+		wrappedTypedNil := fmt.Errorf("wrap: %w", typedNil)
+		if got := sanitizeURLError(wrappedTypedNil); got == nil || got.Error() != "invalid URL" {
+			t.Fatalf("sanitizeURLError(wrappedTypedNil) = %v, want invalid URL", got)
+		}
+	})
+
+	t.Run("sanitizeURLError_16_hop_boundary_and_overflow", func(t *testing.T) {
+		sentinel := errors.New("dial failure")
+		wrapN := func(n int) error {
+			err := sentinel
+			for range n {
+				err = &url.Error{
+					Op:  "Get",
+					URL: "http://probeuser:probesecret@127.0.0.1:13133/",
+					Err: err,
+				}
+			}
+			return err
+		}
+
+		got16 := sanitizeURLError(wrapN(16))
+		if !errors.Is(got16, sentinel) {
+			t.Fatalf("sanitizeURLError(16 hops) = %v, want errors.Is(sentinel)", got16)
+		}
+		for _, secret := range []string{"probeuser", "probesecret"} {
+			if strings.Contains(got16.Error(), secret) {
+				t.Errorf("sanitizeURLError(16 hops) leaked %q: %q", secret, got16.Error())
+			}
+		}
+
+		got17 := sanitizeURLError(wrapN(17))
+		if got17 == nil || got17.Error() != "invalid URL" {
+			t.Fatalf("sanitizeURLError(17 hops) = %v, want invalid URL", got17)
+		}
+		if errors.Is(got17, sentinel) {
+			t.Fatalf("sanitizeURLError(17 hops) unexpectedly unwrapped past depth cap")
+		}
+		for _, secret := range []string{"probeuser", "probesecret"} {
+			if strings.Contains(got17.Error(), secret) {
+				t.Errorf("sanitizeURLError(17 hops) leaked %q: %q", secret, got17.Error())
+			}
+		}
+	})
+
+	t.Run("sanitizeURLError_wrapped_inner_echoing_errors", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			err       error
+			want      string
+			forbidden []string
+		}{
+			{
+				name:      "wrapped_escape_error",
+				err:       fmt.Errorf("outer: %w", url.EscapeError("%s1")),
+				want:      "invalid URL escape",
+				forbidden: []string{"%s1"},
+			},
+			{
+				name:      "wrapped_invalid_host_char",
+				err:       fmt.Errorf("outer: %w", url.InvalidHostError("{")),
+				want:      "invalid character in host name",
+				forbidden: []string{"{"},
+			},
+			{
+				name:      "wrapped_invalid_port_after_host",
+				err:       fmt.Errorf("outer: %w", fmt.Errorf("invalid port %q after host", ":secretpw")),
+				want:      "invalid port after host",
+				forbidden: []string{"secretpw"},
+			},
+			{
+				name:      "wrapped_invalid_host_parse_addr",
+				err:       fmt.Errorf("outer: %w", fmt.Errorf("invalid host: ParseAddr(%q): unexpected character", "user:secretpw")),
+				want:      "invalid host",
+				forbidden: []string{"secretpw", "user:"},
+			},
+			{
+				name:      "wrapped_location_parse_error",
+				err:       fmt.Errorf("outer: %w", fmt.Errorf("failed to parse Location header %q: %s", "http://u:secretpw@127.0.0.1:bad/p?q=1#f", "invalid port")),
+				want:      "failed to parse Location header",
+				forbidden: []string{"secretpw", "127.0.0.1", "q=1", "#f"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := sanitizeURLError(tc.err)
+				if got == nil || got.Error() != tc.want {
+					t.Fatalf("sanitizeURLError(%s) = %v, want %q", tc.name, got, tc.want)
+				}
+				for _, secret := range tc.forbidden {
+					if strings.Contains(got.Error(), secret) {
+						t.Errorf("sanitizeURLError(%s) leaked %q: %q", tc.name, secret, got.Error())
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestProbeWithOptionsSanitizesClientDoAndRedirectErrors(t *testing.T) {
+	t.Run("malformed_302_location_header_does_not_leak_credentials", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "http://rediruser:redirsecret123@127.0.0.1:badport/next?tok=qsec#frag")
+			w.WriteHeader(http.StatusFound)
+		}))
+		t.Cleanup(srv.Close)
+
+		forbidden := []string{"rediruser", "redirsecret123", "badport", "qsec", "frag"}
+
+		err := probeWithOptions(context.Background(), probeOptions{
+			target:  srv.URL,
+			timeout: time.Second,
+		})
+		if err == nil {
+			t.Fatal("probeWithOptions(302 malformed Location) = nil, want error")
+		}
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			t.Errorf("probeWithOptions(302 malformed Location) retained *url.Error wrapper: %v", err)
+		}
+		if !strings.Contains(err.Error(), "failed to parse Location header") {
+			t.Errorf("probeWithOptions error = %q, want substring %q", err.Error(), "failed to parse Location header")
+		}
+		for _, secret := range forbidden {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("probeWithOptions error leaked %q: %q", secret, err.Error())
+			}
+		}
+
+		var stderr bytes.Buffer
+		code := run(context.Background(), []string{srv.URL}, mapGetenv(nil), &stderr)
+		if code != 1 {
+			t.Fatalf("run(302 malformed Location) = %d (stderr=%q), want 1", code, stderr.String())
+		}
+		out := stderr.String()
+		if !strings.Contains(out, "failed to parse Location header") {
+			t.Errorf("run stderr = %q, want substring %q", out, "failed to parse Location header")
+		}
+		for _, secret := range forbidden {
+			if strings.Contains(out, secret) {
+				t.Errorf("run stderr leaked %q: %q", secret, out)
+			}
+		}
+	})
+
+	t.Run("client_do_dial_failure_strips_url_error_wrapper", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		closedAddr := ln.Addr().String()
+		_ = ln.Close()
+
+		target := "http://probeuser:probesecret999@" + closedAddr + "/healthz"
+		err = probeWithOptions(context.Background(), probeOptions{
+			target:  target,
+			timeout: time.Second,
+		})
+		if err == nil {
+			t.Fatal("probeWithOptions(closed port) = nil, want error")
+		}
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			t.Errorf("probeWithOptions(closed port) retained *url.Error wrapper: %v", err)
+		}
+		if strings.Contains(err.Error(), "probesecret999") {
+			t.Errorf("probeWithOptions(closed port) leaked password: %q", err.Error())
+		}
+		if strings.Contains(err.Error(), `Get "`) {
+			t.Errorf("probeWithOptions(closed port) retained Get URL wrapper: %q", err.Error())
+		}
+	})
+
+	t.Run("client_do_nested_url_error_from_dialer_sanitized", func(t *testing.T) {
+		err := probeWithOptions(context.Background(), probeOptions{
+			target:   "https://127.0.0.1:13133/healthz",
+			timeout:  time.Second,
+			insecure: true,
+			dialFn: func(context.Context, string, string) (net.Conn, error) {
+				return nil, &url.Error{
+					Op:  "dial",
+					URL: "https://dialuser:dialsecret999@127.0.0.1:13133/healthz?tok=dialtok#frag",
+					Err: errors.New("dial refused"),
+				}
+			},
+		})
+		if err == nil {
+			t.Fatal("probeWithOptions(dialer url.Error) = nil, want error")
+		}
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			t.Errorf("probeWithOptions(dialer url.Error) retained *url.Error wrapper: %v", err)
+		}
+		if !strings.Contains(err.Error(), "dial refused") {
+			t.Errorf("probeWithOptions(dialer url.Error) = %q, want substring %q", err.Error(), "dial refused")
+		}
+		for _, secret := range []string{"dialuser", "dialsecret999", "dialtok", "frag", `Get "`} {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("probeWithOptions(dialer url.Error) leaked %q: %q", secret, err.Error())
+			}
+		}
+	})
+}
+
+func TestProbeTargetErrorOmitsUserinfoPathQueryFragment(t *testing.T) {
+	forbidden := []string{
+		"probeuser",
+		"probesecret",
+		"secret-path",
+		"token",
+		"qsecret123",
+		"fragsecret456",
+		"?",
+		"#",
+	}
+
+	t.Run("unhealthy_response_omits_userinfo_path_query_and_fragment", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(srv.Close)
+
+		parsed, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", srv.URL, err)
+		}
+		target := "http://probeuser:probesecret@" + parsed.Host + "/v1/secret-path?token=qsecret123#fragsecret456"
+		wantSub := "unhealthy status 503 from http://" + parsed.Host
+
+		err = probeWithOptions(context.Background(), probeOptions{
+			target:  target,
+			timeout: time.Second,
+		})
+		if err == nil {
+			t.Fatal("probeWithOptions(unhealthy) = nil, want error")
+		}
+		if err.Error() != wantSub {
+			t.Errorf("probeWithOptions(unhealthy) = %q, want %q", err.Error(), wantSub)
+		}
+		for _, secret := range forbidden {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("probeWithOptions(unhealthy) leaked %q: %q", secret, err.Error())
+			}
+		}
+
+		var stderr bytes.Buffer
+		code := run(context.Background(), []string{target}, mapGetenv(nil), &stderr)
+		if code != 1 {
+			t.Fatalf("run(unhealthy) = %d (stderr=%q), want 1", code, stderr.String())
+		}
+		out := stderr.String()
+		if !strings.Contains(out, wantSub) {
+			t.Errorf("run(unhealthy) stderr = %q, want substring %q", out, wantSub)
+		}
+		for _, secret := range forbidden {
+			if strings.Contains(out, secret) {
+				t.Errorf("run(unhealthy) stderr leaked %q: %q", secret, out)
+			}
+		}
+	})
+
+	t.Run("dial_error_omits_userinfo_path_query_and_fragment", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		closedAddr := ln.Addr().String()
+		_ = ln.Close()
+
+		target := "http://probeuser:probesecret@" + closedAddr + "/v1/secret-path?token=qsecret123#fragsecret456"
+		wantPrefix := "probing http://" + closedAddr + ":"
+
+		err = probeWithOptions(context.Background(), probeOptions{
+			target:  target,
+			timeout: time.Second,
+		})
+		if err == nil {
+			t.Fatal("probeWithOptions(closed port) = nil, want error")
+		}
+		if !strings.HasPrefix(err.Error(), wantPrefix) {
+			t.Errorf("probeWithOptions(closed port) = %q, want prefix %q", err.Error(), wantPrefix)
+		}
+		for _, secret := range forbidden {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("probeWithOptions(closed port) leaked %q: %q", secret, err.Error())
+			}
+		}
+
+		var stderr bytes.Buffer
+		code := run(context.Background(), []string{target}, mapGetenv(nil), &stderr)
+		if code != 1 {
+			t.Fatalf("run(closed port) = %d (stderr=%q), want 1", code, stderr.String())
+		}
+		out := stderr.String()
+		if !strings.HasPrefix(out, wantPrefix) {
+			t.Errorf("run(closed port) stderr = %q, want prefix %q", out, wantPrefix)
+		}
+		for _, secret := range forbidden {
+			if strings.Contains(out, secret) {
+				t.Errorf("run(closed port) stderr leaked %q: %q", secret, out)
+			}
+		}
+	})
+
+	t.Run("healthy_target_with_query_token_and_userinfo_still_succeeds", func(t *testing.T) {
+		var sawPath, sawQuery, sawUser, sawPass string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sawPath = r.URL.Path
+			sawQuery = r.URL.RawQuery
+			sawUser, sawPass, _ = r.BasicAuth()
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		parsed, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", srv.URL, err)
+		}
+		target := "http://probeuser:probesecret@" + parsed.Host + "/v1/healthz?token=qsecret123#fragsecret456"
+		if err := probeWithOptions(context.Background(), probeOptions{
+			target:  target,
+			timeout: time.Second,
+		}); err != nil {
+			t.Fatalf("probeWithOptions(healthy with query token) = %v, want nil", err)
+		}
+		if sawPath != "/v1/healthz" || sawQuery != "token=qsecret123" || sawUser != "probeuser" || sawPass != "probesecret" {
+			t.Fatalf("server saw path=%q query=%q user=%q pass=%q", sawPath, sawQuery, sawUser, sawPass)
+		}
+	})
+
+	t.Run("insecure_flag_with_numeric_password_and_unparsed_at_does_not_leak_username", func(t *testing.T) {
+		err := probeWithOptions(context.Background(), probeOptions{
+			target:   "https://probeuser:12345/remaining@127.0.0.1:13133/healthz",
+			timeout:  time.Second,
+			insecure: true,
+		})
+		if err == nil {
+			t.Fatal("probeWithOptions(insecure with unparsed @) = nil, want error")
+		}
+		if !strings.Contains(err.Error(), "unexpected '@' outside userinfo") {
+			t.Errorf("error = %q, want unexpected '@' outside userinfo", err.Error())
+		}
+		for _, secret := range []string{"probeuser", "12345", "remaining", "loopback"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("error leaked %q: %q", secret, err.Error())
+			}
+		}
+	})
+}

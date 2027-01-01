@@ -1055,6 +1055,12 @@ func PreserveMetricOrdinalPeersForContract(
 		return retryableIndices
 	}
 
+	// Redact first so ordinal-peer fingerprints match MetricRows/StreamMetricRows
+	// without mutating caller-owned md or firing OnRedact a second time when
+	// opts.Redactor is a Remembering copy.
+	md = opts.Redactor.CloneMetrics(md)
+	lim := effectiveResolveLimits(opts.Limits)
+
 	type member struct {
 		idx     int
 		noPeers bool
@@ -1062,7 +1068,6 @@ func PreserveMetricOrdinalPeersForContract(
 	}
 	members := make([]member, 0, len(candidateIndices))
 	retried := make(map[[32]byte]bool)
-	depthLimits := effectiveDepthLimits(opts.Limits)
 	h := sha256.New()
 
 	idx := -1
@@ -1072,12 +1077,12 @@ func PreserveMetricOrdinalPeersForContract(
 		resTooDeep := false
 		checkResTooDeep := func() bool {
 			if !resDepthChecked {
-				resTooDeep = depthLimits.exceedsMaxDepthMap(resource.Attributes())
+				resTooDeep = lim.exceedsMaxDepthMap(resource.Attributes())
 				resDepthChecked = true
 			}
 			return resTooDeep
 		}
-		svc, _ := truncateResolvedString(sanitize(stringAttr(resource.Attributes(), serviceNameAttr)), opts.Limits)
+		svc, _ := truncateResolvedString(sanitize(stringAttr(resource.Attributes(), serviceNameAttr)), lim)
 
 		for _, sm := range rm.ScopeMetrics().All() {
 			scope := sm.Scope()
@@ -1085,7 +1090,7 @@ func PreserveMetricOrdinalPeersForContract(
 			scopeTooDeep := false
 			checkScopeTooDeep := func() bool {
 				if !scopeDepthChecked {
-					scopeTooDeep = checkResTooDeep() || depthLimits.exceedsMaxDepthMap(scope.Attributes())
+					scopeTooDeep = checkResTooDeep() || lim.exceedsMaxDepthMap(scope.Attributes())
 					scopeDepthChecked = true
 				}
 				return scopeTooDeep
@@ -1107,14 +1112,14 @@ func PreserveMetricOrdinalPeersForContract(
 				metaTooDeep := false
 				checkMetaTooDeep := func() bool {
 					if !metaDepthChecked {
-						metaTooDeep = checkScopeTooDeep() || depthLimits.exceedsMaxDepthMap(m.Metadata())
+						metaTooDeep = checkScopeTooDeep() || lim.exceedsMaxDepthMap(m.Metadata())
 						metaDepthChecked = true
 					}
 					return metaTooDeep
 				}
-				metricName, _ := truncateResolvedString(sanitize(m.Name()), opts.Limits)
-				metricDesc, _ := truncateResolvedString(sanitize(m.Description()), opts.Limits)
-				metricUnit, _ := truncateResolvedString(sanitize(m.Unit()), opts.Limits)
+				metricName, _ := truncateResolvedString(sanitize(m.Name()), lim)
+				metricDesc, _ := truncateResolvedString(sanitize(m.Description()), lim)
+				metricUnit, _ := truncateResolvedString(sanitize(m.Unit()), lim)
 				desc := metricDescriptor{
 					name:    metricName,
 					rawName: m.Name(),
@@ -1134,7 +1139,7 @@ func PreserveMetricOrdinalPeersForContract(
 					if !candidate[idx] && !retryable[idx] {
 						return
 					}
-					if checkMetaTooDeep() || pointExceedsMaxDepth(depthLimits, attrs, exemplars) {
+					if checkMetaTooDeep() || pointExceedsMaxDepth(lim, attrs, exemplars) {
 						members = append(members, member{idx: idx, noPeers: true})
 						return
 					}

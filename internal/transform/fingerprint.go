@@ -398,6 +398,7 @@ func AllLogsHaveExplicitInsertIDWithLimits(ld plog.Logs, indices []int, insertID
 	if len(indices) == 0 {
 		return true
 	}
+	l = effectiveResolveLimits(l)
 	need := indexSet(indices)
 	matched := 0
 	idx := -1
@@ -436,9 +437,6 @@ func PreserveLogOrdinalPeersForContract(
 	if !opts.SynthesizeInsertID || len(candidateIndices) == 0 {
 		return retryableIndices
 	}
-	if AllLogsHaveExplicitInsertIDWithLimits(ld, retryableIndices, opts.InsertIDAttribute, opts.Limits) {
-		return retryableIndices
-	}
 	candidate := indexSet(candidateIndices)
 	retryable := indexSet(retryableIndices)
 
@@ -453,6 +451,15 @@ func PreserveLogOrdinalPeersForContract(
 		return retryableIndices
 	}
 
+	// Redact first so explicit insert_ids and ordinal-peer digests match
+	// LogRows/StreamLogRows without mutating caller-owned ld or firing
+	// OnRedact a second time when opts.Redactor is a Remembering copy.
+	ld = opts.Redactor.CloneLogs(ld)
+	lim := effectiveResolveLimits(opts.Limits)
+	if AllLogsHaveExplicitInsertIDWithLimits(ld, retryableIndices, opts.InsertIDAttribute, lim) {
+		return retryableIndices
+	}
+
 	type member struct {
 		idx     int
 		noPeers bool
@@ -460,7 +467,6 @@ func PreserveLogOrdinalPeersForContract(
 	}
 	members := make([]member, 0, len(candidateIndices))
 	retried := make(map[[32]byte]bool)
-	depthLimits := effectiveDepthLimits(opts.Limits)
 	h := sha256.New()
 
 	idx := -1
@@ -470,7 +476,7 @@ func PreserveLogOrdinalPeersForContract(
 		resTooDeep := false
 		checkResTooDeep := func() bool {
 			if !resDepthChecked {
-				resTooDeep = depthLimits.exceedsMaxDepthMap(res.Attributes())
+				resTooDeep = lim.exceedsMaxDepthMap(res.Attributes())
 				resDepthChecked = true
 			}
 			return resTooDeep
@@ -481,7 +487,7 @@ func PreserveLogOrdinalPeersForContract(
 			scopeTooDeep := false
 			checkScopeTooDeep := func() bool {
 				if !scopeDepthChecked {
-					scopeTooDeep = checkResTooDeep() || depthLimits.exceedsMaxDepthMap(scope.Attributes())
+					scopeTooDeep = checkResTooDeep() || lim.exceedsMaxDepthMap(scope.Attributes())
 					scopeDepthChecked = true
 				}
 				return scopeTooDeep
@@ -493,11 +499,11 @@ func PreserveLogOrdinalPeersForContract(
 				if !candidate[idx] && !retryable[idx] {
 					continue
 				}
-				if id, _ := resolveExplicitInsertID(lr.Attributes(), opts.InsertIDAttribute, opts.Limits); id != "" {
+				if id, _ := resolveExplicitInsertID(lr.Attributes(), opts.InsertIDAttribute, lim); id != "" {
 					members = append(members, member{idx: idx, noPeers: true})
 					continue
 				}
-				if checkScopeTooDeep() || logRecordExceedsMaxDepth(depthLimits, lr) {
+				if checkScopeTooDeep() || logRecordExceedsMaxDepth(lim, lr) {
 					members = append(members, member{idx: idx, noPeers: true})
 					continue
 				}
@@ -561,7 +567,17 @@ func resolveLogInsertIDs(ld plog.Logs, only map[int]bool, opts Options) []string
 	}
 
 	lim := effectiveResolveLimits(opts.Limits)
-	checkValueBytes := opts.PayloadOffloader == nil
+	predOff, isPredOff := opts.PayloadOffloader.(PostOffloadValueSizePredictor)
+	var envOff EnvelopePayloadOffloader
+	isEnvOff := false
+	var eligOff EligiblePayloadOffloader
+	isEligOff := false
+	if !isPredOff {
+		envOff, isEnvOff = opts.PayloadOffloader.(EnvelopePayloadOffloader)
+		if !isEnvOff {
+			eligOff, isEligOff = opts.PayloadOffloader.(EligiblePayloadOffloader)
+		}
+	}
 
 	var v1Fingerprints fingerprinterV1
 	var v1Hash hash.Hash
@@ -570,29 +586,78 @@ func resolveLogInsertIDs(ld plog.Logs, only map[int]bool, opts Options) []string
 	for _, rl := range ld.ResourceLogs().All() {
 		resource := rl.Resource()
 		resSchemaURL := rl.SchemaUrl()
+		resCheckBytes := opts.PayloadOffloader == nil || (isEnvOff && !envOff.HasEligibleResource(resource))
 		resChecked := false
 		var resBad *Violation
 		checkRes := func() *Violation {
 			if !resChecked {
-				resBad = lim.checkMapMode(resource.Attributes(), "resource.attributes", checkValueBytes)
+				if isPredOff {
+					resBad = lim.checkMapPredicted(resource.Attributes(), "resource.attributes", schema.SignalLogs, predOff)
+					if resBad == nil {
+						resBad = checkDerivedServiceName(resource, lim)
+					}
+				} else {
+					resBad = lim.checkMapMode(resource.Attributes(), "resource.attributes", resCheckBytes)
+					if resBad == nil && !resCheckBytes {
+						resBad = checkDerivedServiceName(resource, lim)
+					}
+				}
 				resChecked = true
 			}
 			return resBad
 		}
+		resFullChecked := false
+		var resFullBad *Violation
+		checkResFull := func() *Violation {
+			if rb := checkRes(); rb != nil {
+				return rb
+			}
+			if resCheckBytes {
+				return nil
+			}
+			if !resFullChecked {
+				resFullBad = lim.checkMapMode(resource.Attributes(), "resource.attributes", true)
+				resFullChecked = true
+			}
+			return resFullBad
+		}
 		for _, sl := range rl.ScopeLogs().All() {
 			scope := sl.Scope()
 			scopeSchemaURL := sl.SchemaUrl()
+			scopeCheckBytes := opts.PayloadOffloader == nil || (isEnvOff && !envOff.HasEligibleScope(scope))
 			scopeChecked := false
 			var scopeBad *Violation
 			checkScope := func() (*Violation, *Violation) {
 				rb := checkRes()
 				if !scopeChecked {
 					if rb == nil {
-						scopeBad = lim.checkMapMode(scope.Attributes(), "instrumentation_scope.attributes", checkValueBytes)
+						if isPredOff {
+							scopeBad = lim.checkMapPredicted(scope.Attributes(), "instrumentation_scope.attributes", schema.SignalLogs, predOff)
+						} else {
+							scopeBad = lim.checkMapMode(scope.Attributes(), "instrumentation_scope.attributes", scopeCheckBytes)
+						}
 					}
 					scopeChecked = true
 				}
 				return rb, scopeBad
+			}
+			scopeFullChecked := false
+			var scopeFullBad *Violation
+			checkScopeFull := func() (*Violation, *Violation) {
+				if rb := checkResFull(); rb != nil {
+					return rb, nil
+				}
+				if _, sb := checkScope(); sb != nil {
+					return nil, sb
+				}
+				if scopeCheckBytes {
+					return nil, nil
+				}
+				if !scopeFullChecked {
+					scopeFullBad = lim.checkMapMode(scope.Attributes(), "instrumentation_scope.attributes", true)
+					scopeFullChecked = true
+				}
+				return nil, scopeFullBad
 			}
 			var originDigest [32]byte
 			hasOrigin := false
@@ -601,10 +666,38 @@ func resolveLogInsertIDs(ld plog.Logs, only map[int]bool, opts Options) []string
 				if only != nil && !only[idx] {
 					continue
 				}
-				rb, sb := checkScope()
-				if checkLogWithEnvelope(lr, rb, sb, lim, checkValueBytes) != nil {
-					out = append(out, "")
-					continue
+				if isPredOff {
+					rb, sb := checkScope()
+					if validateLog(lr) != nil || rb != nil || sb != nil ||
+						checkLogRecordPredicted(lr, lim, schema.SignalLogs, predOff) != nil ||
+						checkDerivedLogColumns(lr, opts, lim) != nil {
+						out = append(out, "")
+						continue
+					}
+				} else {
+					var (
+						rb, sb       *Violation
+						lrCheckBytes bool
+					)
+					switch {
+					case opts.PayloadOffloader == nil:
+						rb, sb = checkScope()
+						lrCheckBytes = true
+					case isEnvOff:
+						rb, sb = checkScope()
+						lrCheckBytes = !envOff.HasEligibleLogRecord(lr)
+					case isEligOff && !eligOff.HasEligibleLog(lr, resource, scope):
+						rb, sb = checkScopeFull()
+						lrCheckBytes = true
+					default:
+						rb, sb = checkScope()
+						lrCheckBytes = false
+					}
+					if checkLogWithEnvelope(lr, rb, sb, lim, lrCheckBytes) != nil ||
+						(!lrCheckBytes && checkDerivedLogColumns(lr, opts, lim) != nil) {
+						out = append(out, "")
+						continue
+					}
 				}
 				resolved, _ := resolveExplicitInsertID(lr.Attributes(), opts.InsertIDAttribute, lim)
 				if resolved == "" && opts.SynthesizeInsertID {
@@ -625,4 +718,14 @@ func resolveLogInsertIDs(ld plog.Logs, only map[int]bool, opts Options) []string
 		}
 	}
 	return out
+}
+
+func checkLogRecordPredicted(lr plog.LogRecord, l Limits, signal string, pred PostOffloadValueSizePredictor) *Violation {
+	if bad := l.checkMapPredicted(lr.Attributes(), "attributes", signal, pred); bad != nil {
+		return bad
+	}
+	if bad := l.checkValuePredicted(lr.Body(), "body", 1, signal, pred); bad != nil {
+		return bad
+	}
+	return l.checkStringBytes(lr.EventName(), "event_name")
 }

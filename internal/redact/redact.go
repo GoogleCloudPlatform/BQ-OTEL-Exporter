@@ -463,7 +463,26 @@ func New(cfg Config) (*Redactor, error) {
 }
 
 func normalizeKey(k string) string {
-	return strings.ToLower(strings.TrimSpace(k))
+	k = strings.ToLower(strings.TrimSpace(k))
+	if !strings.Contains(k, "**") {
+		return k
+	}
+	var b strings.Builder
+	b.Grow(len(k))
+	prevStar := false
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if c == '*' {
+			if prevStar {
+				continue
+			}
+			prevStar = true
+		} else {
+			prevStar = false
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 // keyMatcher matches normalized attribute keys against one key list. Globs
