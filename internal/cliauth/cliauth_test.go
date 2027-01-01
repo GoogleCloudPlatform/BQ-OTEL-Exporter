@@ -36,14 +36,18 @@ import (
 	"time"
 
 	"cloud.google.com/go/auth"
+	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
 	bigqueryapi "google.golang.org/api/bigquery/v2"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 	storageapi "google.golang.org/api/storage/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/resolver"
+	"google.golang.org/grpc/status"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 )
@@ -2539,6 +2543,1628 @@ func TestReadBoundedCredentialsFileErrorFormatting(t *testing.T) {
 		got, err := readBoundedCredentialsFile(path)
 		if err != nil || int64(len(got)) != maxCredentialsFileBytes {
 			t.Fatalf("readBoundedCredentialsFile(at limit) = %d bytes, %v; want %d bytes", len(got), err, maxCredentialsFileBytes)
+		}
+	})
+}
+
+func TestLazyAmbientStartupMetadataRetryAndWaiterCancellation(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	emptyDir := t.TempDir()
+	t.Setenv("HOME", emptyDir)
+	t.Setenv("XDG_CONFIG_HOME", emptyDir)
+	t.Setenv("CLOUDSDK_CONFIG", emptyDir)
+	t.Setenv("APPDATA", emptyDir)
+
+	t.Run("delayed_first_universe_domain_recovers_within_load", func(t *testing.T) {
+		var udHits atomic.Int32
+		metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Metadata-Flavor", "Google")
+			if strings.Contains(r.URL.Path, "universe-domain") {
+				if udHits.Add(1) == 1 {
+					select {
+					case <-time.After(1300 * time.Millisecond):
+					case <-r.Context().Done():
+					}
+					return
+				}
+				_, _ = io.WriteString(w, "googleapis.com")
+				return
+			}
+			_, _ = io.WriteString(w, "ok")
+		}))
+		defer metaSrv.Close()
+		t.Setenv("GCE_METADATA_HOST", strings.TrimPrefix(metaSrv.URL, "http://"))
+
+		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			context.Background(),
+			[]string{bigqueryapi.BigqueryScope},
+			"",
+			"https://bigquery.googleapis.com",
+			"",
+		)
+		defer closeLazy()
+
+		ud, err := creds.UniverseDomain(context.Background())
+		if err != nil || ud != "googleapis.com" {
+			t.Fatalf("UniverseDomain() = (%q, %v), want (%q, nil)", ud, err, "googleapis.com")
+		}
+		if got := udHits.Load(); got < 2 {
+			t.Fatalf("metadata universe-domain hits = %d, want >= 2", got)
+		}
+	})
+
+	t.Run("transient_connection_refused_recovers_within_load", func(t *testing.T) {
+		var calls atomic.Int32
+		origDetect := detectAmbientCredentials
+		t.Cleanup(func() { detectAmbientCredentials = origDetect })
+		detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+			c := auth.NewCredentials(&auth.CredentialsOptions{
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					if calls.Add(1) <= 3 {
+						return "", &url.Error{
+							Op:  "Get",
+							URL: "http://169.254.169.254/computeMetadata/v1/universe/universe-domain",
+							Err: &net.OpError{
+								Op:  "dial",
+								Net: "tcp",
+								Err: &os.SyscallError{Syscall: "connect", Err: testTransientConnRefusedErrno()},
+							},
+						}
+					}
+					return "googleapis.com", nil
+				}),
+			})
+			return c, func() {}, nil
+		}
+
+		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			context.Background(),
+			[]string{bigqueryapi.BigqueryScope},
+			"",
+			"https://bigquery.googleapis.com",
+			"",
+		)
+		defer closeLazy()
+
+		ud, err := creds.UniverseDomain(context.Background())
+		if err != nil || ud != "googleapis.com" {
+			t.Fatalf("UniverseDomain() after ECONNREFUSED = (%q, %v), want (%q, nil)", ud, err, "googleapis.com")
+		}
+		if got := calls.Load(); got != 4 {
+			t.Fatalf("UniverseDomain backend calls = %d, want 4", got)
+		}
+	})
+
+	t.Run("transient_http_503_recovers_within_load", func(t *testing.T) {
+		var calls atomic.Int32
+		origDetect := detectAmbientCredentials
+		t.Cleanup(func() { detectAmbientCredentials = origDetect })
+		detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+			c := auth.NewCredentials(&auth.CredentialsOptions{
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					if calls.Add(1) <= 2 {
+						return "", &googleapi.Error{Code: http.StatusServiceUnavailable, Message: "metadata unavailable"}
+					}
+					return "googleapis.com", nil
+				}),
+			})
+			return c, func() {}, nil
+		}
+
+		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			context.Background(),
+			[]string{bigqueryapi.BigqueryScope},
+			"",
+			"https://bigquery.googleapis.com",
+			"",
+		)
+		defer closeLazy()
+
+		ud, err := creds.UniverseDomain(context.Background())
+		if err != nil || ud != "googleapis.com" {
+			t.Fatalf("UniverseDomain() after HTTP 503 = (%q, %v), want (%q, nil)", ud, err, "googleapis.com")
+		}
+		if got := calls.Load(); got != 3 {
+			t.Fatalf("UniverseDomain backend calls = %d, want 3", got)
+		}
+	})
+
+	t.Run("concurrent_waiter_respects_own_deadline_without_blocking_on_leader", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		origDetect := detectAmbientCredentials
+		t.Cleanup(func() { detectAmbientCredentials = origDetect })
+		detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+			c := auth.NewCredentials(&auth.CredentialsOptions{
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(ctx context.Context) (string, error) {
+					if calls.Add(1) == 1 {
+						close(started)
+					}
+					select {
+					case <-release:
+						return "googleapis.com", nil
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				}),
+			})
+			return c, func() {}, nil
+		}
+
+		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			context.Background(),
+			[]string{bigqueryapi.BigqueryScope},
+			"",
+			"https://bigquery.googleapis.com",
+			"",
+		)
+		defer closeLazy()
+
+		leaderDone := make(chan error, 1)
+		go func() {
+			_, err := creds.UniverseDomain(context.Background())
+			leaderDone <- err
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader did not start metadata load")
+		}
+
+		waiterCtx, cancelWaiter := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancelWaiter()
+		var releaseOnce sync.Once
+		doRelease := func() { releaseOnce.Do(func() { close(release) }) }
+		// Ensure an unfixed mutex-blocking load cannot deadlock the test binary.
+		safetyTimer := time.AfterFunc(800*time.Millisecond, doRelease)
+		defer safetyTimer.Stop()
+
+		waitStart := time.Now()
+		_, waiterErr := creds.UniverseDomain(waiterCtx)
+		waitElapsed := time.Since(waitStart)
+		doRelease()
+		if !errors.Is(waiterErr, context.DeadlineExceeded) {
+			t.Fatalf("concurrent waiter error = %v, want context.DeadlineExceeded", waiterErr)
+		}
+		if waitElapsed > 500*time.Millisecond {
+			t.Fatalf("concurrent waiter blocked %v behind active load, want prompt deadline exit", waitElapsed)
+		}
+
+		select {
+		case leaderErr := <-leaderDone:
+			if leaderErr != nil {
+				t.Fatalf("leader UniverseDomain() = %v, want nil", leaderErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader did not finish after release")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("backend calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("caller_cancellation_during_backoff_returns_immediately", func(t *testing.T) {
+		origBackoffs := metadataUniverseLoadBackoffs
+		origSleep := sleepMetadataRetry
+		t.Cleanup(func() {
+			metadataUniverseLoadBackoffs = origBackoffs
+			sleepMetadataRetry = origSleep
+		})
+		metadataUniverseLoadBackoffs = []time.Duration{5 * time.Second}
+
+		enteredBackoff := make(chan struct{})
+		sleepMetadataRetry = func(ctx context.Context, d time.Duration) error {
+			select {
+			case <-enteredBackoff:
+			default:
+				close(enteredBackoff)
+			}
+			return sleepMetadataRetryOS(ctx, d)
+		}
+
+		var calls atomic.Int32
+		origDetect := detectAmbientCredentials
+		t.Cleanup(func() { detectAmbientCredentials = origDetect })
+		detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+			c := auth.NewCredentials(&auth.CredentialsOptions{
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					if calls.Add(1) == 1 {
+						return "", &net.OpError{Op: "dial", Net: "tcp", Err: testTransientConnRefusedErrno()}
+					}
+					return "googleapis.com", nil
+				}),
+			})
+			return c, func() {}, nil
+		}
+
+		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			context.Background(),
+			[]string{bigqueryapi.BigqueryScope},
+			"",
+			"https://bigquery.googleapis.com",
+			"",
+		)
+		defer closeLazy()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			_, err := creds.UniverseDomain(ctx)
+			errCh <- err
+		}()
+
+		select {
+		case <-enteredBackoff:
+		case <-time.After(2 * time.Second):
+			t.Fatal("did not enter retry backoff")
+		}
+		cancel()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled backoff error = %v, want context.Canceled", err)
+			}
+			if !errors.Is(err, testTransientConnRefusedErrno()) {
+				t.Fatalf("canceled backoff error = %v, want wrapped preceding transient error", err)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("UniverseDomain() did not abort promptly when caller canceled during backoff")
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("caller cancel during 5s backoff took %v, want prompt exit", elapsed)
+		}
+
+		// Caller cancellation must not poison the cache; next call succeeds.
+		ud, err := creds.UniverseDomain(context.Background())
+		if err != nil || ud != "googleapis.com" {
+			t.Fatalf("subsequent UniverseDomain() = (%q, %v), want (%q, nil)", ud, err, "googleapis.com")
+		}
+	})
+
+	t.Run("cleanup_during_backoff_returns_context_Canceled_immediately", func(t *testing.T) {
+		origBackoffs := metadataUniverseLoadBackoffs
+		origSleep := sleepMetadataRetry
+		t.Cleanup(func() {
+			metadataUniverseLoadBackoffs = origBackoffs
+			sleepMetadataRetry = origSleep
+		})
+		metadataUniverseLoadBackoffs = []time.Duration{5 * time.Second}
+
+		enteredBackoff := make(chan struct{})
+		sleepMetadataRetry = func(ctx context.Context, d time.Duration) error {
+			select {
+			case <-enteredBackoff:
+			default:
+				close(enteredBackoff)
+			}
+			return sleepMetadataRetryOS(ctx, d)
+		}
+
+		origDetect := detectAmbientCredentials
+		t.Cleanup(func() { detectAmbientCredentials = origDetect })
+		detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+			c := auth.NewCredentials(&auth.CredentialsOptions{
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					return "", &net.OpError{Op: "dial", Net: "tcp", Err: testTransientConnRefusedErrno()}
+				}),
+			})
+			return c, func() {}, nil
+		}
+
+		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			context.Background(),
+			[]string{bigqueryapi.BigqueryScope},
+			"",
+			"https://bigquery.googleapis.com",
+			"",
+		)
+		defer closeLazy()
+
+		errCh := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			_, err := creds.UniverseDomain(context.Background())
+			errCh <- err
+		}()
+
+		select {
+		case <-enteredBackoff:
+		case <-time.After(2 * time.Second):
+			t.Fatal("did not enter retry backoff")
+		}
+		closeLazy()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) || !errors.Is(err, errAmbientCredentialsClosed) {
+				t.Fatalf("cleanup during backoff error = %v, want errAmbientCredentialsClosed wrapping context.Canceled", err)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("UniverseDomain() did not abort promptly when cleanup() ran during backoff")
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("cleanup() during 5s backoff took %v, want prompt exit", elapsed)
+		}
+	})
+
+	t.Run("leader_cancellation_promotes_waiting_caller_to_succeed", func(t *testing.T) {
+		firstStarted := make(chan struct{})
+		var calls atomic.Int32
+		origDetect := detectAmbientCredentials
+		t.Cleanup(func() { detectAmbientCredentials = origDetect })
+		detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+			c := auth.NewCredentials(&auth.CredentialsOptions{
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(ctx context.Context) (string, error) {
+					if calls.Add(1) == 1 {
+						close(firstStarted)
+						<-ctx.Done()
+						return "", ctx.Err()
+					}
+					return "googleapis.com", nil
+				}),
+			})
+			return c, func() {}, nil
+		}
+
+		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			context.Background(),
+			[]string{bigqueryapi.BigqueryScope},
+			"",
+			"https://bigquery.googleapis.com",
+			"",
+		)
+		defer closeLazy()
+
+		leaderCtx, cancelLeader := context.WithCancel(context.Background())
+		leaderErrCh := make(chan error, 1)
+		go func() {
+			_, err := creds.UniverseDomain(leaderCtx)
+			leaderErrCh <- err
+		}()
+
+		select {
+		case <-firstStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader did not start")
+		}
+
+		waiterResCh := make(chan struct {
+			ud  string
+			err error
+		}, 1)
+		go func() {
+			ud, err := creds.UniverseDomain(context.Background())
+			waiterResCh <- struct {
+				ud  string
+				err error
+			}{ud: ud, err: err}
+		}()
+
+		// Give the waiter a moment to attach to the in-flight call, then cancel leader.
+		time.Sleep(25 * time.Millisecond)
+		cancelLeader()
+
+		select {
+		case err := <-leaderErrCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("leader error = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader did not exit after cancel")
+		}
+
+		select {
+		case res := <-waiterResCh:
+			if res.err != nil || res.ud != "googleapis.com" {
+				t.Fatalf("promoted waiter result = (%q, %v), want (%q, nil)", res.ud, res.err, "googleapis.com")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("promoted waiter did not succeed after leader cancel")
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("backend calls = %d, want 2", got)
+		}
+	})
+
+	t.Run("permanent_errors_and_universe_mismatch_do_not_retry", func(t *testing.T) {
+		origSleep := sleepMetadataRetry
+		t.Cleanup(func() { sleepMetadataRetry = origSleep })
+		var sleepCalls atomic.Int32
+		sleepMetadataRetry = func(ctx context.Context, _ time.Duration) error {
+			sleepCalls.Add(1)
+			return ctx.Err()
+		}
+
+		t.Run("universe_mismatch", func(t *testing.T) {
+			var calls atomic.Int32
+			origDetect := detectAmbientCredentials
+			t.Cleanup(func() { detectAmbientCredentials = origDetect })
+			detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+				c := auth.NewCredentials(&auth.CredentialsOptions{
+					UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+						calls.Add(1)
+						return "other.universe.example", nil
+					}),
+				})
+				return c, func() {}, nil
+			}
+
+			creds, closeLazy := newLazyValidatedAmbientCredentials(
+				context.Background(),
+				[]string{bigqueryapi.BigqueryScope},
+				"",
+				"https://bigquery.googleapis.com",
+				"googleapis.com",
+			)
+			defer closeLazy()
+
+			if _, err := creds.UniverseDomain(context.Background()); err == nil {
+				t.Fatal("UniverseDomain() mismatch = nil, want error")
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("universe mismatch backend calls = %d, want 1 (0 retries)", got)
+			}
+			if got := sleepCalls.Load(); got != 0 {
+				t.Fatalf("retry sleeps on universe mismatch = %d, want 0", got)
+			}
+		})
+
+		t.Run("http_403_and_policy_error", func(t *testing.T) {
+			var calls atomic.Int32
+			origDetect := detectAmbientCredentials
+			t.Cleanup(func() { detectAmbientCredentials = origDetect })
+			detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+				c := auth.NewCredentials(&auth.CredentialsOptions{
+					UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+						calls.Add(1)
+						return "", &googleapi.Error{Code: http.StatusForbidden, Message: "forbidden"}
+					}),
+				})
+				return c, func() {}, nil
+			}
+
+			creds, closeLazy := newLazyValidatedAmbientCredentials(
+				context.Background(),
+				[]string{bigqueryapi.BigqueryScope},
+				"",
+				"https://bigquery.googleapis.com",
+				"",
+			)
+			defer closeLazy()
+
+			if _, err := creds.UniverseDomain(context.Background()); err == nil {
+				t.Fatal("UniverseDomain() 403 = nil, want error")
+			}
+			if _, err := creds.UniverseDomain(context.Background()); err == nil {
+				t.Fatal("second UniverseDomain() 403 = nil, want cached error")
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("403 backend calls = %d, want 1 (0 retries, immediately cached)", got)
+			}
+			if got := sleepCalls.Load(); got != 0 {
+				t.Fatalf("retry sleeps on 403 = %d, want 0", got)
+			}
+		})
+
+		t.Run("policy_error_during_universe_load_does_not_retry", func(t *testing.T) {
+			sleepCalls.Store(0)
+			var calls atomic.Int32
+			origDetect := detectAmbientCredentials
+			t.Cleanup(func() { detectAmbientCredentials = origDetect })
+			detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, policy googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+				c := auth.NewCredentials(&auth.CredentialsOptions{
+					UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+						calls.Add(1)
+						if policy != nil {
+							if pErr := policy(credentials.ServiceAccount, []byte(`{"type":"unsupported_cred_type"}`)); pErr != nil {
+								return "", pErr
+							}
+						}
+						return "", context.DeadlineExceeded
+					}),
+				})
+				return c, func() {}, nil
+			}
+
+			creds, closeLazy := newLazyValidatedAmbientCredentials(
+				context.Background(),
+				[]string{bigqueryapi.BigqueryScope},
+				"",
+				"https://bigquery.googleapis.com",
+				"",
+			)
+			defer closeLazy()
+
+			if _, err := creds.UniverseDomain(context.Background()); err == nil || !strings.Contains(err.Error(), "unsupported type") {
+				t.Fatalf("UniverseDomain() policy error = %v, want unsupported type error", err)
+			}
+			if _, err := creds.UniverseDomain(context.Background()); err == nil {
+				t.Fatal("second UniverseDomain() policy error = nil, want cached error")
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("policy error backend calls = %d, want 1 (0 retries, immediately cached)", got)
+			}
+			if got := sleepCalls.Load(); got != 0 {
+				t.Fatalf("retry sleeps on policy error = %d, want 0", got)
+			}
+		})
+
+		t.Run("file_based_credentials_do_not_retry", func(t *testing.T) {
+			var calls atomic.Int32
+			origDetect := detectAmbientCredentials
+			t.Cleanup(func() { detectAmbientCredentials = origDetect })
+			detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+				c := auth.NewCredentials(&auth.CredentialsOptions{
+					JSON: []byte(`{"type":"service_account"}`),
+					UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+						calls.Add(1)
+						return "", &net.OpError{Op: "dial", Net: "tcp", Err: testTransientConnRefusedErrno()}
+					}),
+				})
+				return c, func() {}, nil
+			}
+
+			creds, closeLazy := newLazyValidatedAmbientCredentials(
+				context.Background(),
+				[]string{bigqueryapi.BigqueryScope},
+				"",
+				"https://bigquery.googleapis.com",
+				"",
+			)
+			defer closeLazy()
+
+			if _, err := creds.UniverseDomain(context.Background()); err == nil {
+				t.Fatal("UniverseDomain() file-based error = nil, want error")
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("file-based backend calls = %d, want 1 (0 retries)", got)
+			}
+		})
+
+		t.Run("lazy_file_policy_populated_during_universe_load_does_not_retry", func(t *testing.T) {
+			saPath := writeServiceAccountCredFile(t, generateRSAPrivateKeyPEM(t), "googleapis.com")
+			saJSON, err := os.ReadFile(saPath)
+			if err != nil {
+				t.Fatalf("read service account fixture: %v", err)
+			}
+
+			var calls atomic.Int32
+			origDetect := detectAmbientCredentials
+			t.Cleanup(func() { detectAmbientCredentials = origDetect })
+			detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, policy googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+				// Mirror googlehttp.CredentialsWithPolicy: JSON is nil until
+				// UniverseDomain triggers lazy file loading and invokes policy.
+				c := auth.NewCredentials(&auth.CredentialsOptions{
+					UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+						calls.Add(1)
+						if policy != nil {
+							if pErr := policy(credentials.ServiceAccount, saJSON); pErr != nil {
+								return "", pErr
+							}
+						}
+						return "", &net.OpError{Op: "dial", Net: "tcp", Err: testTransientConnRefusedErrno()}
+					}),
+				})
+				return c, func() {}, nil
+			}
+
+			creds, closeLazy := newLazyValidatedAmbientCredentials(
+				context.Background(),
+				[]string{bigqueryapi.BigqueryScope},
+				"",
+				"https://bigquery.googleapis.com",
+				"",
+			)
+			defer closeLazy()
+
+			if _, err := creds.UniverseDomain(context.Background()); err == nil {
+				t.Fatal("UniverseDomain() lazy file-based error = nil, want error")
+			}
+			if _, err := creds.UniverseDomain(context.Background()); err == nil {
+				t.Fatal("second UniverseDomain() lazy file-based error = nil, want cached error")
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("lazy file-based backend calls = %d, want 1 (0 retries, immediately cached)", got)
+			}
+			if got := sleepCalls.Load(); got != 0 {
+				t.Fatalf("retry sleeps on lazy file-based credential = %d, want 0", got)
+			}
+		})
+
+		t.Run("credentials_file_path_error_does_not_retry", func(t *testing.T) {
+			cases := []struct {
+				name string
+				err  error
+			}{
+				{
+					name: "conn_reset_path_error",
+					err:  &fs.PathError{Op: "read", Path: "/etc/google/creds.json", Err: testTransientConnResetErrno()},
+				},
+				{
+					name: "unexpected_eof_path_error",
+					err:  &fs.PathError{Op: "read", Path: "/etc/google/creds.json", Err: io.ErrUnexpectedEOF},
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					sleepCalls.Store(0)
+					var calls atomic.Int32
+					var once sync.Once
+					var memoErr error
+					origDetect := detectAmbientCredentials
+					t.Cleanup(func() { detectAmbientCredentials = origDetect })
+					detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+						c := auth.NewCredentials(&auth.CredentialsOptions{
+							UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+								calls.Add(1)
+								once.Do(func() {
+									memoErr = fmt.Errorf("%s: %w", googlehttp.CredentialsFileReadErrPrefix, tc.err)
+								})
+								return "", memoErr
+							}),
+						})
+						return c, func() {}, nil
+					}
+
+					creds, closeLazy := newLazyValidatedAmbientCredentials(
+						context.Background(),
+						[]string{bigqueryapi.BigqueryScope},
+						"",
+						"https://bigquery.googleapis.com",
+						"",
+					)
+					defer closeLazy()
+
+					if _, err := creds.UniverseDomain(context.Background()); err == nil {
+						t.Fatal("UniverseDomain() path error = nil, want error")
+					}
+					if _, err := creds.UniverseDomain(context.Background()); err == nil {
+						t.Fatal("second UniverseDomain() path error = nil, want cached error")
+					}
+					if got := calls.Load(); got != 1 {
+						t.Fatalf("path error backend calls = %d, want 1 (0 retries, immediately cached)", got)
+					}
+					if got := sleepCalls.Load(); got != 0 {
+						t.Fatalf("retry sleeps on credentials path error = %d, want 0", got)
+					}
+				})
+			}
+		})
+
+		t.Run("unmocked_gac_file_credentials_do_not_retry", func(t *testing.T) {
+			t.Setenv("GCE_METADATA_HOST", "")
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("APPDATA", t.TempDir())
+
+			t.Run("non_regular_file_path_fails_without_retry", func(t *testing.T) {
+				sleepCalls.Store(0)
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", t.TempDir())
+
+				creds, closeLazy := newLazyValidatedAmbientCredentials(
+					context.Background(),
+					[]string{bigqueryapi.BigqueryScope},
+					"",
+					"https://bigquery.googleapis.com",
+					"",
+				)
+				defer closeLazy()
+
+				_, err := creds.UniverseDomain(context.Background())
+				if err == nil {
+					t.Fatal("UniverseDomain() directory GAC = nil, want error")
+				}
+				var pathErr *fs.PathError
+				if !errors.As(err, &pathErr) {
+					t.Fatalf("UniverseDomain() directory GAC error = %v, want *fs.PathError", err)
+				}
+				if got := sleepCalls.Load(); got != 0 {
+					t.Fatalf("retry sleeps on directory GAC = %d, want 0", got)
+				}
+			})
+
+			t.Run("real_json_file_resolves_without_retry", func(t *testing.T) {
+				sleepCalls.Store(0)
+				saPath := writeServiceAccountCredFile(t, generateRSAPrivateKeyPEM(t), "googleapis.com")
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", saPath)
+
+				creds, closeLazy := newLazyValidatedAmbientCredentials(
+					context.Background(),
+					[]string{bigqueryapi.BigqueryScope},
+					"",
+					"https://bigquery.googleapis.com",
+					"",
+				)
+				defer closeLazy()
+
+				ud, err := creds.UniverseDomain(context.Background())
+				if err != nil || ud != "googleapis.com" {
+					t.Fatalf("UniverseDomain() real SA GAC = (%q, %v), want (%q, nil)", ud, err, "googleapis.com")
+				}
+				if got := sleepCalls.Load(); got != 0 {
+					t.Fatalf("retry sleeps on real SA GAC = %d, want 0", got)
+				}
+			})
+
+			t.Run("real_json_file_universe_mismatch_fails_without_retry", func(t *testing.T) {
+				sleepCalls.Store(0)
+				saPath := writeServiceAccountCredFile(t, generateRSAPrivateKeyPEM(t), "other.universe.example")
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", saPath)
+
+				creds, closeLazy := newLazyValidatedAmbientCredentials(
+					context.Background(),
+					[]string{bigqueryapi.BigqueryScope},
+					"",
+					"https://bigquery.googleapis.com",
+					"",
+				)
+				defer closeLazy()
+
+				if _, err := creds.UniverseDomain(context.Background()); err == nil {
+					t.Fatal("UniverseDomain() mismatched SA GAC = nil, want error")
+				}
+				if got := sleepCalls.Load(); got != 0 {
+					t.Fatalf("retry sleeps on mismatched SA GAC = %d, want 0", got)
+				}
+			})
+		})
+
+		t.Run("unmocked_invalid_metadata_host_port_does_not_retry", func(t *testing.T) {
+			sleepCalls.Store(0)
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("APPDATA", t.TempDir())
+			t.Setenv("GCE_METADATA_HOST", "127.0.0.1:99999")
+
+			creds, closeLazy := newLazyValidatedAmbientCredentials(
+				context.Background(),
+				[]string{bigqueryapi.BigqueryScope},
+				"",
+				"https://bigquery.googleapis.com",
+				"",
+			)
+			defer closeLazy()
+
+			_, err := creds.UniverseDomain(context.Background())
+			if err == nil {
+				t.Fatal("UniverseDomain() invalid metadata port = nil, want error")
+			}
+			var addrErr *net.AddrError
+			if !errors.As(err, &addrErr) {
+				t.Fatalf("UniverseDomain() invalid metadata port error = %v, want *net.AddrError", err)
+			}
+			if got := sleepCalls.Load(); got != 0 {
+				t.Fatalf("retry sleeps on invalid metadata port = %d, want 0", got)
+			}
+			if _, err2 := creds.UniverseDomain(context.Background()); err2 == nil {
+				t.Fatal("second UniverseDomain() invalid metadata port = nil, want cached error")
+			}
+			if got := sleepCalls.Load(); got != 0 {
+				t.Fatalf("retry sleeps after cached invalid metadata port = %d, want 0", got)
+			}
+		})
+	})
+
+	t.Run("exhausted_bounded_retries_recover_on_next_call_until_wave_cap", func(t *testing.T) {
+		origSleep := sleepMetadataRetry
+		t.Cleanup(func() { sleepMetadataRetry = origSleep })
+		var sleepDurations []time.Duration
+		sleepMetadataRetry = func(ctx context.Context, d time.Duration) error {
+			sleepDurations = append(sleepDurations, d)
+			return ctx.Err()
+		}
+
+		attemptsPerLoad := len(metadataUniverseLoadBackoffs) + 1
+		var calls atomic.Int32
+		origDetect := detectAmbientCredentials
+		t.Cleanup(func() { detectAmbientCredentials = origDetect })
+		detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+			c := auth.NewCredentials(&auth.CredentialsOptions{
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					if int(calls.Add(1)) <= attemptsPerLoad {
+						return "", &net.OpError{Op: "dial", Net: "tcp", Err: testTransientConnRefusedErrno()}
+					}
+					return "googleapis.com", nil
+				}),
+			})
+			return c, func() {}, nil
+		}
+
+		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			context.Background(),
+			[]string{bigqueryapi.BigqueryScope},
+			"",
+			"https://bigquery.googleapis.com",
+			"",
+		)
+		defer closeLazy()
+
+		if _, err := creds.UniverseDomain(context.Background()); err == nil {
+			t.Fatal("first exhausted UniverseDomain() = nil, want transient error")
+		}
+		if got := int(calls.Load()); got != attemptsPerLoad {
+			t.Fatalf("exhausted first wave calls = %d, want %d", got, attemptsPerLoad)
+		}
+		if !slices.Equal(sleepDurations, metadataUniverseLoadBackoffs) {
+			t.Fatalf("recorded backoff durations = %v, want %v", sleepDurations, metadataUniverseLoadBackoffs)
+		}
+
+		// Second call should still recover because first wave did not permanently cache.
+		ud, err := creds.UniverseDomain(context.Background())
+		if err != nil || ud != "googleapis.com" {
+			t.Fatalf("second UniverseDomain() after single exhausted wave = (%q, %v), want (%q, nil)", ud, err, "googleapis.com")
+		}
+		if got := int(calls.Load()); got != attemptsPerLoad+1 {
+			t.Fatalf("total calls after recovery = %d, want %d", got, attemptsPerLoad+1)
+		}
+	})
+
+	t.Run("real_metadata_server_http_503_recovers_within_load", func(t *testing.T) {
+		var udHits atomic.Int32
+		metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Metadata-Flavor", "Google")
+			if strings.Contains(r.URL.Path, "universe-domain") {
+				// Return 503 for 6 requests (exceeding metadata.Client's 5 internal
+				// retries) so the real *metadata.Error{Code: 503} surfaces to load().
+				if udHits.Add(1) <= 6 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, "metadata temporarily unavailable")
+					return
+				}
+				_, _ = io.WriteString(w, "googleapis.com")
+				return
+			}
+			_, _ = io.WriteString(w, "ok")
+		}))
+		defer metaSrv.Close()
+		t.Setenv("GCE_METADATA_HOST", strings.TrimPrefix(metaSrv.URL, "http://"))
+
+		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			context.Background(),
+			[]string{bigqueryapi.BigqueryScope},
+			"",
+			"https://bigquery.googleapis.com",
+			"",
+		)
+		defer closeLazy()
+
+		ud, err := creds.UniverseDomain(context.Background())
+		if err != nil || ud != "googleapis.com" {
+			t.Fatalf("UniverseDomain() after real metadata 503s = (%q, %v), want (%q, nil)", ud, err, "googleapis.com")
+		}
+		if got := udHits.Load(); got < 7 {
+			t.Fatalf("metadata universe-domain hits = %d, want >= 7", got)
+		}
+	})
+
+	t.Run("concurrent_callers_share_single_retry_wave_without_race", func(t *testing.T) {
+		origBackoffs := metadataUniverseLoadBackoffs
+		t.Cleanup(func() { metadataUniverseLoadBackoffs = origBackoffs })
+		metadataUniverseLoadBackoffs = []time.Duration{
+			5 * time.Millisecond,
+			10 * time.Millisecond,
+			20 * time.Millisecond,
+		}
+
+		var calls atomic.Int32
+		origDetect := detectAmbientCredentials
+		t.Cleanup(func() { detectAmbientCredentials = origDetect })
+		detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+			c := auth.NewCredentials(&auth.CredentialsOptions{
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					if calls.Add(1) <= 2 {
+						return "", &net.OpError{Op: "dial", Net: "tcp", Err: testTransientConnRefusedErrno()}
+					}
+					return "googleapis.com", nil
+				}),
+			})
+			return c, func() {}, nil
+		}
+
+		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			context.Background(),
+			[]string{bigqueryapi.BigqueryScope},
+			"",
+			"https://bigquery.googleapis.com",
+			"",
+		)
+		defer closeLazy()
+
+		const workers = 16
+		var wg sync.WaitGroup
+		errs := make(chan error, workers)
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ud, err := creds.UniverseDomain(context.Background())
+				if err != nil {
+					errs <- err
+					return
+				}
+				if ud != "googleapis.com" {
+					errs <- fmt.Errorf("got universe %q, want googleapis.com", ud)
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Errorf("concurrent UniverseDomain() error: %v", err)
+		}
+		if got := calls.Load(); got != 3 {
+			t.Fatalf("concurrent singleflight backend calls = %d, want 3", got)
+		}
+	})
+}
+
+type zeroHTTPStatusError struct {
+	err error
+}
+
+func (e zeroHTTPStatusError) Error() string       { return e.err.Error() }
+func (e zeroHTTPStatusError) Unwrap() error       { return e.err }
+func (e zeroHTTPStatusError) HTTPStatusCode() int { return 0 }
+
+func TestIsTransientMetadataErrorClassification(t *testing.T) {
+	permanentCases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "nil",
+			err:  nil,
+		},
+		{
+			name: "context_canceled",
+			err:  context.Canceled,
+		},
+		{
+			name: "http_403",
+			err:  &googleapi.Error{Code: http.StatusForbidden, Message: "forbidden"},
+		},
+		{
+			name: "http_404",
+			err:  &googleapi.Error{Code: http.StatusNotFound, Message: "not found"},
+		},
+		{
+			name: "net_addr_error_wrapped_in_dial_op_error",
+			err: &url.Error{
+				Op:  "Get",
+				URL: "http://127.0.0.1:99999/computeMetadata/v1/universe/universe-domain",
+				Err: &net.OpError{
+					Op:  "dial",
+					Net: "tcp",
+					Err: &net.AddrError{Err: "invalid port", Addr: "99999"},
+				},
+			},
+		},
+		{
+			name: "net_invalid_addr_error",
+			err: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: net.InvalidAddrError("invalid address"),
+			},
+		},
+		{
+			name: "net_unknown_network_error",
+			err: &net.OpError{
+				Op:  "dial",
+				Net: "badnet",
+				Err: net.UnknownNetworkError("badnet"),
+			},
+		},
+		{
+			name: "permanent_nxdomain_dns_error",
+			err: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: &net.DNSError{
+					Err:         "no such host",
+					Name:        "metadata.invalid",
+					IsNotFound:  true,
+					IsTimeout:   false,
+					IsTemporary: false,
+				},
+			},
+		},
+		{
+			name: "non_transient_dial_error",
+			err: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: errors.New("permanent policy denial"),
+			},
+		},
+		{
+			name: "http_status_code_zero_wrapping_permanent_error",
+			err:  zeroHTTPStatusError{err: errors.New("no response permanent error")},
+		},
+		{
+			name: "wrapped_grpc_permission_denied",
+			err:  fmt.Errorf("metadata rpc: %w", status.Error(codes.PermissionDenied, "denied")),
+		},
+		{
+			name: "typed_nil_googleapi_error",
+			err:  (*googleapi.Error)(nil),
+		},
+		{
+			name: "typed_nil_dns_error",
+			err:  (*net.DNSError)(nil),
+		},
+	}
+
+	for _, tc := range permanentCases {
+		t.Run("permanent/"+tc.name, func(t *testing.T) {
+			if isTransientMetadataError(tc.err) {
+				t.Fatalf("isTransientMetadataError(%v) = true, want false", tc.err)
+			}
+		})
+	}
+
+	transientCases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "context_deadline_exceeded",
+			err:  context.DeadlineExceeded,
+		},
+		{
+			name: "io_eof",
+			err:  io.EOF,
+		},
+		{
+			name: "io_unexpected_eof",
+			err:  io.ErrUnexpectedEOF,
+		},
+		{
+			name: "http_429",
+			err:  &googleapi.Error{Code: http.StatusTooManyRequests, Message: "rate limited"},
+		},
+		{
+			name: "http_503",
+			err:  &googleapi.Error{Code: http.StatusServiceUnavailable, Message: "unavailable"},
+		},
+		{
+			name: "transient_timeout_dns_error",
+			err: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: &net.DNSError{
+					Err:       "i/o timeout",
+					Name:      "metadata.google.internal",
+					IsTimeout: true,
+				},
+			},
+		},
+		{
+			name: "transient_temporary_dns_error",
+			err: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: &net.DNSError{
+					Err:         "server misbehaving",
+					Name:        "metadata.google.internal",
+					IsTemporary: true,
+				},
+			},
+		},
+		{
+			name: "http_status_code_zero_wrapping_transient_error",
+			err:  zeroHTTPStatusError{err: io.ErrUnexpectedEOF},
+		},
+		{
+			name: "wrapped_grpc_unavailable",
+			err:  fmt.Errorf("metadata rpc: %w", status.Error(codes.Unavailable, "unavailable")),
+		},
+	}
+
+	for _, tc := range transientCases {
+		t.Run("transient/"+tc.name, func(t *testing.T) {
+			if !isTransientMetadataError(tc.err) {
+				t.Fatalf("isTransientMetadataError(%v) = false, want true", tc.err)
+			}
+		})
+	}
+}
+
+func TestZeroFlagAmbientOptionsPropagateRunContextToInitialLoad(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	extractAuthCreds := func(t *testing.T, opts []option.ClientOption) *auth.Credentials {
+		t.Helper()
+		for _, opt := range opts {
+			if opt == nil {
+				continue
+			}
+			apply := reflect.ValueOf(opt).MethodByName("Apply")
+			if !apply.IsValid() {
+				continue
+			}
+			settings := reflect.New(apply.Type().In(0).Elem())
+			apply.Call([]reflect.Value{settings})
+			if ac := settings.Elem().FieldByName("AuthCredentials"); ac.IsValid() && !ac.IsNil() {
+				return ac.Interface().(*auth.Credentials)
+			}
+		}
+		t.Fatal("expected option.WithAuthCredentials in built options")
+		return nil
+	}
+
+	builders := []struct {
+		name  string
+		build func(context.Context, *Config) ([]option.ClientOption, func(), error)
+	}{
+		{
+			name: "BigQueryRESTOptions",
+			build: func(ctx context.Context, cfg *Config) ([]option.ClientOption, func(), error) {
+				return cfg.BigQueryRESTOptions(ctx)
+			},
+		},
+		{
+			name: "BigQueryWriteOptions",
+			build: func(ctx context.Context, cfg *Config) ([]option.ClientOption, func(), error) {
+				return cfg.BigQueryWriteOptions(ctx)
+			},
+		},
+		{
+			name: "StorageOptions",
+			build: func(ctx context.Context, cfg *Config) ([]option.ClientOption, func(), error) {
+				return cfg.StorageOptions(ctx, nil)
+			},
+		},
+	}
+
+	t.Run("all_builders_abort_stalled_initial_load_on_run_ctx_deadline", func(t *testing.T) {
+		for _, b := range builders {
+			t.Run(b.name, func(t *testing.T) {
+				var calls, sleepCalls, closeCredsCalls atomic.Int32
+				origSleep := sleepMetadataRetry
+				t.Cleanup(func() { sleepMetadataRetry = origSleep })
+				sleepMetadataRetry = func(ctx context.Context, d time.Duration) error {
+					sleepCalls.Add(1)
+					return sleepMetadataRetryOS(ctx, d)
+				}
+
+				origDetect := detectAmbientCredentials
+				t.Cleanup(func() { detectAmbientCredentials = origDetect })
+				detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+					c := auth.NewCredentials(&auth.CredentialsOptions{
+						UniverseDomainProvider: auth.CredentialsPropertyFunc(func(ctx context.Context) (string, error) {
+							calls.Add(1)
+							select {
+							case <-ctx.Done():
+								return "", ctx.Err()
+							case <-time.After(3 * time.Second):
+								return "", context.DeadlineExceeded
+							}
+						}),
+					})
+					return c, func() { closeCredsCalls.Add(1) }, nil
+				}
+
+				var cfg Config
+				runCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+				defer cancel()
+
+				opts, cleanup, err := b.build(runCtx, &cfg)
+				if err != nil {
+					t.Fatalf("%s: %v", b.name, err)
+				}
+				defer cleanup()
+
+				creds := extractAuthCreds(t, opts)
+				start := time.Now()
+				// Mimic upstream HTTP/gRPC client constructors passing context.Background().
+				_, err = creds.QuotaProjectID(context.Background())
+				elapsed := time.Since(start)
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("QuotaProjectID(Background) error = %v, want context.DeadlineExceeded (elapsed=%v)", err, elapsed)
+				}
+				if elapsed >= 500*time.Millisecond {
+					t.Fatalf("QuotaProjectID(Background) took %v, want prompt exit near 80ms run deadline", elapsed)
+				}
+				if got := calls.Load(); got != 1 {
+					t.Fatalf("UniverseDomain calls = %d, want 1", got)
+				}
+				if got := sleepCalls.Load(); got != 0 {
+					t.Fatalf("retry sleeps = %d, want 0", got)
+				}
+				if got := closeCredsCalls.Load(); got != 1 {
+					t.Fatalf("closeCreds calls = %d, want 1", got)
+				}
+			})
+		}
+	})
+
+	t.Run("run_ctx_canceled_during_backoff_aborts_without_caching", func(t *testing.T) {
+		runCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var calls, sleepCalls atomic.Int32
+		origSleep := sleepMetadataRetry
+		t.Cleanup(func() { sleepMetadataRetry = origSleep })
+		sleepMetadataRetry = func(ctx context.Context, _ time.Duration) error {
+			sleepCalls.Add(1)
+			cancel()
+			<-ctx.Done()
+			return ctx.Err()
+		}
+
+		origDetect := detectAmbientCredentials
+		t.Cleanup(func() { detectAmbientCredentials = origDetect })
+		detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+			c := auth.NewCredentials(&auth.CredentialsOptions{
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					calls.Add(1)
+					return "", &net.OpError{Op: "dial", Net: "tcp", Err: testTransientConnRefusedErrno()}
+				}),
+			})
+			return c, func() {}, nil
+		}
+
+		var cfg Config
+		opts, cleanup, err := cfg.BigQueryRESTOptions(runCtx)
+		if err != nil {
+			t.Fatalf("BigQueryRESTOptions: %v", err)
+		}
+		defer cleanup()
+
+		creds := extractAuthCreds(t, opts)
+		_, err = creds.QuotaProjectID(context.Background())
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("QuotaProjectID error = %v, want context.Canceled", err)
+		}
+		if !errors.Is(err, testTransientConnRefusedErrno()) {
+			t.Fatalf("QuotaProjectID error = %v, want wrapped preceding transient error", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("backend calls = %d, want 1", got)
+		}
+		if got := sleepCalls.Load(); got != 1 {
+			t.Fatalf("sleep calls = %d, want 1", got)
+		}
+		// Subsequent call with already-canceled runCtx must short-circuit without
+		// making another backend call.
+		_, err = creds.QuotaProjectID(context.Background())
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("second QuotaProjectID error = %v, want context.Canceled", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("backend calls after canceled runCtx = %d, want 1", got)
+		}
+	})
+
+	t.Run("run_ctx_canceled_during_singleflight_wait_wakes_waiter_without_spinning", func(t *testing.T) {
+		runCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var calls atomic.Int32
+		entered := make(chan struct{})
+		origDetect := detectAmbientCredentials
+		t.Cleanup(func() { detectAmbientCredentials = origDetect })
+		detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+			c := auth.NewCredentials(&auth.CredentialsOptions{
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(ctx context.Context) (string, error) {
+					if calls.Add(1) == 1 {
+						close(entered)
+					}
+					<-ctx.Done()
+					return "", ctx.Err()
+				}),
+			})
+			return c, func() {}, nil
+		}
+
+		var cfg Config
+		opts, cleanup, err := cfg.BigQueryRESTOptions(runCtx)
+		if err != nil {
+			t.Fatalf("BigQueryRESTOptions: %v", err)
+		}
+		defer cleanup()
+
+		creds := extractAuthCreds(t, opts)
+		leaderErrCh := make(chan error, 1)
+		go func() {
+			_, loadErr := creds.UniverseDomain(context.Background())
+			leaderErrCh <- loadErr
+		}()
+		<-entered
+
+		waiterErrCh := make(chan error, 1)
+		go func() {
+			_, loadErr := creds.UniverseDomain(context.Background())
+			waiterErrCh <- loadErr
+		}()
+
+		time.Sleep(25 * time.Millisecond)
+		start := time.Now()
+		cancel()
+
+		leaderErr := <-leaderErrCh
+		waiterErr := <-waiterErrCh
+		if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+			t.Fatalf("singleflight callers took %v after runCtx cancel, want prompt return", elapsed)
+		}
+		if !errors.Is(leaderErr, context.Canceled) {
+			t.Fatalf("leader error = %v, want context.Canceled", leaderErr)
+		}
+		if !errors.Is(waiterErr, context.Canceled) {
+			t.Fatalf("waiter error = %v, want context.Canceled", waiterErr)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("backend calls = %d, want 1 (waiter must not spin on canceled runCtx)", got)
+		}
+	})
+
+	t.Run("post_load_token_and_property_refreshes_ignore_canceled_startup_ctx", func(t *testing.T) {
+		var tokenSeq atomic.Int32
+		origDetect := detectAmbientCredentials
+		t.Cleanup(func() { detectAmbientCredentials = origDetect })
+		detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+			c := auth.NewCredentials(&auth.CredentialsOptions{
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					return "googleapis.com", nil
+				}),
+				ProjectIDProvider: auth.CredentialsPropertyFunc(func(ctx context.Context) (string, error) {
+					if err := ctx.Err(); err != nil {
+						return "", err
+					}
+					return "proj-live", nil
+				}),
+				QuotaProjectIDProvider: auth.CredentialsPropertyFunc(func(ctx context.Context) (string, error) {
+					if err := ctx.Err(); err != nil {
+						return "", err
+					}
+					return "qp-live", nil
+				}),
+				TokenProvider: testTokenProviderFunc(func(ctx context.Context) (*auth.Token, error) {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					return &auth.Token{
+						Value:  fmt.Sprintf("tok-%d", tokenSeq.Add(1)),
+						Expiry: time.Now().Add(time.Hour),
+					}, nil
+				}),
+			})
+			return c, func() {}, nil
+		}
+
+		var cfg Config
+		runCtx, cancelRun := context.WithCancel(context.Background())
+		opts, cleanup, err := cfg.BigQueryRESTOptions(runCtx)
+		if err != nil {
+			t.Fatalf("BigQueryRESTOptions: %v", err)
+		}
+		defer cleanup()
+
+		creds := extractAuthCreds(t, opts)
+		if ud, err := creds.UniverseDomain(context.Background()); err != nil || ud != "googleapis.com" {
+			t.Fatalf("initial UniverseDomain() = (%q, %v), want (googleapis.com, nil)", ud, err)
+		}
+		// Cancel startup/run context after initial load succeeds; subsequent
+		// token and property calls must use only their own request contexts.
+		cancelRun()
+
+		tok, err := creds.Token(context.Background())
+		if err != nil || tok.Value != "tok-1" {
+			t.Fatalf("post-load Token(liveCtx) after startupCtx cancel = (%v, %v), want tok-1", tok, err)
+		}
+		if proj, err := creds.ProjectID(context.Background()); err != nil || proj != "proj-live" {
+			t.Fatalf("post-load ProjectID(liveCtx) after startupCtx cancel = (%q, %v), want proj-live", proj, err)
+		}
+		if qp, err := creds.QuotaProjectID(context.Background()); err != nil || qp != "qp-live" {
+			t.Fatalf("post-load QuotaProjectID(liveCtx) after startupCtx cancel = (%q, %v), want qp-live", qp, err)
+		}
+		if ud, err := creds.UniverseDomain(context.Background()); err != nil || ud != "googleapis.com" {
+			t.Fatalf("post-load UniverseDomain(liveCtx) after startupCtx cancel = (%q, %v), want googleapis.com", ud, err)
+		}
+
+		// Cleanup still closes credentials for post-load calls.
+		cleanup()
+		if _, err := creds.Token(context.Background()); !errors.Is(err, errAmbientCredentialsClosed) {
+			t.Fatalf("Token() after cleanup() = %v, want errAmbientCredentialsClosed", err)
+		}
+	})
+}
+
+func TestLazyAmbientPanicClosesUnpublishedCredentials(t *testing.T) {
+	t.Run("panic_releases_unpublished_credentials_once", func(t *testing.T) {
+		var closeCredsCalls atomic.Int32
+		origDetect := detectAmbientCredentials
+		t.Cleanup(func() { detectAmbientCredentials = origDetect })
+		detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+			c := auth.NewCredentials(&auth.CredentialsOptions{
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					panic("boom metadata provider")
+				}),
+			})
+			return c, func() { closeCredsCalls.Add(1) }, nil
+		}
+
+		var cfg Config
+		opts, cleanup, err := cfg.BigQueryRESTOptions(context.Background())
+		if err != nil {
+			t.Fatalf("BigQueryRESTOptions: %v", err)
+		}
+		defer cleanup()
+
+		var creds *auth.Credentials
+		for _, opt := range opts {
+			apply := reflect.ValueOf(opt).MethodByName("Apply")
+			if !apply.IsValid() {
+				continue
+			}
+			settings := reflect.New(apply.Type().In(0).Elem())
+			apply.Call([]reflect.Value{settings})
+			if ac := settings.Elem().FieldByName("AuthCredentials"); ac.IsValid() && !ac.IsNil() {
+				creds = ac.Interface().(*auth.Credentials)
+				break
+			}
+		}
+		if creds == nil {
+			t.Fatal("missing AuthCredentials option")
+		}
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_, _ = creds.UniverseDomain(context.Background())
+		}()
+		if recovered != "boom metadata provider" {
+			t.Fatalf("recovered panic = %v, want %q", recovered, "boom metadata provider")
+		}
+		if got := closeCredsCalls.Load(); got != 1 {
+			t.Fatalf("closeCreds calls after recovered panic = %d, want 1", got)
+		}
+	})
+
+	t.Run("panicking_leader_releases_creds_and_promotes_waiting_caller", func(t *testing.T) {
+		var calls, closeCredsCalls atomic.Int32
+		entered := make(chan struct{})
+		releasePanic := make(chan struct{})
+		origDetect := detectAmbientCredentials
+		t.Cleanup(func() { detectAmbientCredentials = origDetect })
+		detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+			c := auth.NewCredentials(&auth.CredentialsOptions{
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					if calls.Add(1) == 1 {
+						close(entered)
+						<-releasePanic
+						panic("leader metadata panic")
+					}
+					return "googleapis.com", nil
+				}),
+			})
+			return c, func() { closeCredsCalls.Add(1) }, nil
+		}
+
+		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			context.Background(),
+			[]string{bigqueryapi.BigqueryScope},
+			"",
+			"https://bigquery.googleapis.com",
+			"",
+		)
+		defer closeLazy()
+
+		leaderDone := make(chan any, 1)
+		go func() {
+			defer func() { leaderDone <- recover() }()
+			_, _ = creds.UniverseDomain(context.Background())
+		}()
+		<-entered
+
+		type waiterResult struct {
+			ud  string
+			err error
+		}
+		waiterDone := make(chan waiterResult, 1)
+		go func() {
+			ud, err := creds.UniverseDomain(context.Background())
+			waiterDone <- waiterResult{ud: ud, err: err}
+		}()
+
+		time.Sleep(25 * time.Millisecond)
+		close(releasePanic)
+
+		if got := <-leaderDone; got != "leader metadata panic" {
+			t.Fatalf("leader panic = %v, want %q", got, "leader metadata panic")
+		}
+		res := <-waiterDone
+		if res.err != nil || res.ud != "googleapis.com" {
+			t.Fatalf("promoted waiter UniverseDomain() = (%q, %v), want (googleapis.com, nil)", res.ud, res.err)
+		}
+		if got := closeCredsCalls.Load(); got != 1 {
+			t.Fatalf("closeCreds calls after leader panic + promoted waiter = %d, want 1 (panicked leader released, promoted waiter still live)", got)
+		}
+		closeLazy()
+		if got := closeCredsCalls.Load(); got != 2 {
+			t.Fatalf("closeCreds calls after closeLazy = %d, want 2", got)
+		}
+	})
+
+	t.Run("error_and_success_never_double_close", func(t *testing.T) {
+		var errCloseCalls atomic.Int32
+		origDetect := detectAmbientCredentials
+		t.Cleanup(func() { detectAmbientCredentials = origDetect })
+		detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+			c := auth.NewCredentials(&auth.CredentialsOptions{
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					return "", &googleapi.Error{Code: http.StatusForbidden, Message: "forbidden"}
+				}),
+			})
+			return c, func() { errCloseCalls.Add(1) }, nil
+		}
+
+		var cfg Config
+		opts, cleanup, err := cfg.BigQueryRESTOptions(context.Background())
+		if err != nil {
+			t.Fatalf("BigQueryRESTOptions: %v", err)
+		}
+		var creds *auth.Credentials
+		for _, opt := range opts {
+			apply := reflect.ValueOf(opt).MethodByName("Apply")
+			if !apply.IsValid() {
+				continue
+			}
+			settings := reflect.New(apply.Type().In(0).Elem())
+			apply.Call([]reflect.Value{settings})
+			if ac := settings.Elem().FieldByName("AuthCredentials"); ac.IsValid() && !ac.IsNil() {
+				creds = ac.Interface().(*auth.Credentials)
+				break
+			}
+		}
+		if _, err := creds.UniverseDomain(context.Background()); err == nil {
+			t.Fatal("UniverseDomain() 403 = nil, want error")
+		}
+		cleanup()
+		if got := errCloseCalls.Load(); got != 1 {
+			t.Fatalf("closeCreds calls on permanent error + cleanup = %d, want 1", got)
+		}
+
+		var okCloseCalls atomic.Int32
+		detectAmbientCredentials = func(_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+			c := auth.NewCredentials(&auth.CredentialsOptions{
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					return "googleapis.com", nil
+				}),
+			})
+			return c, func() { okCloseCalls.Add(1) }, nil
+		}
+		opts2, cleanup2, err := cfg.BigQueryRESTOptions(context.Background())
+		if err != nil {
+			t.Fatalf("BigQueryRESTOptions: %v", err)
+		}
+		var creds2 *auth.Credentials
+		for _, opt := range opts2 {
+			apply := reflect.ValueOf(opt).MethodByName("Apply")
+			if !apply.IsValid() {
+				continue
+			}
+			settings := reflect.New(apply.Type().In(0).Elem())
+			apply.Call([]reflect.Value{settings})
+			if ac := settings.Elem().FieldByName("AuthCredentials"); ac.IsValid() && !ac.IsNil() {
+				creds2 = ac.Interface().(*auth.Credentials)
+				break
+			}
+		}
+		if ud, err := creds2.UniverseDomain(context.Background()); err != nil || ud != "googleapis.com" {
+			t.Fatalf("UniverseDomain() = (%q, %v), want (googleapis.com, nil)", ud, err)
+		}
+		if got := okCloseCalls.Load(); got != 0 {
+			t.Fatalf("closeCreds calls before cleanup on success = %d, want 0", got)
+		}
+		cleanup2()
+		if got := okCloseCalls.Load(); got != 1 {
+			t.Fatalf("closeCreds calls after cleanup on success = %d, want 1", got)
 		}
 	})
 }
