@@ -121,5 +121,8 @@ func DedupViewQueryForContract(c Contract, signal, project, dataset, table strin
 	default:
 		return "", fmt.Errorf("signal %q does not have a canonical deduplication view", signal)
 	}
+	if err := validateBigQueryTableRef(project, dataset, table); err != nil {
+		return "", err
+	}
 	return fmt.Sprintf(tmpl, project, dataset, table), nil
 }

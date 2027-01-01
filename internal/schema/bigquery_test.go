@@ -1404,11 +1404,15 @@ func TestCaseInsensitiveLookupsKeepFirstField(t *testing.T) {
 			Name: "TRACE_ID", Type: storagepb.TableFieldSchema_INT64, Mode: storagepb.TableFieldSchema_NULLABLE,
 		}
 		matchingFirst := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{matching, clashing}}
-		if diffs := CompatibilityDifferences(want, matchingFirst); len(diffs) != 0 {
-			t.Errorf("the first table column matches, but CompatibilityDifferences = %q", diffs)
+		wantMatchingFirst := []string{`TRACE_ID is a duplicate column (conflicts with "trace_id")`}
+		if diffs := CompatibilityDifferences(want, matchingFirst); !slices.Equal(diffs, wantMatchingFirst) {
+			t.Errorf("the first table column matches: CompatibilityDifferences = %q, want %q", diffs, wantMatchingFirst)
 		}
 		clashingFirst := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{clashing, matching}}
-		wantDiffs := []string{`trace_id (table column "TRACE_ID") has type INT64, want STRING`}
+		wantDiffs := []string{
+			`trace_id is a duplicate column (conflicts with "TRACE_ID")`,
+			`trace_id (table column "TRACE_ID") has type INT64, want STRING`,
+		}
 		if diffs := CompatibilityDifferences(want, clashingFirst); !slices.Equal(diffs, wantDiffs) {
 			t.Errorf("the first table column clashes: CompatibilityDifferences = %q, want %q", diffs, wantDiffs)
 		}
@@ -1670,4 +1674,225 @@ func TestCompatibilityDifferencesNameTableSpelling(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDedupViewQueryAndDestinationMetadataIdentifierValidation(t *testing.T) {
+	t.Run("accepts domain-scoped project identifiers", func(t *testing.T) {
+		q, err := DedupViewQueryForContract(ContractV1_1, SignalSpans, "example.com:my-proj", "otel_ds", "otel_spans")
+		if err != nil {
+			t.Fatalf("DedupViewQueryForContract(domain-scoped): %v", err)
+		}
+		if !strings.Contains(q, "`example.com:my-proj.otel_ds.otel_spans`") {
+			t.Fatalf("unexpected query:\n%s", q)
+		}
+		_, viewSQL, err := DestinationMetadata(SpansTableSchema(), "example.com:my-proj", "otel_ds", "otel_spans")
+		if err != nil {
+			t.Fatalf("DestinationMetadata(domain-scoped): %v", err)
+		}
+		if !strings.Contains(viewSQL, "`example.com:my-proj.otel_ds.otel_spans`") {
+			t.Fatalf("unexpected viewSQL:\n%s", viewSQL)
+		}
+	})
+
+	badCases := []struct {
+		name    string
+		project string
+		dataset string
+		table   string
+	}{
+		{name: "empty project", project: "", dataset: "my_ds", table: "otel_spans"},
+		{name: "backtick in project", project: "my-proj`bad", dataset: "my_ds", table: "otel_spans"},
+		{name: "semicolon in project", project: "my-proj; DROP TABLE x", dataset: "my_ds", table: "otel_spans"},
+		{name: "leading dash in project", project: "-bad-proj", dataset: "my_ds", table: "otel_spans"},
+		{name: "empty dataset", project: "my-proj", dataset: "", table: "otel_spans"},
+		{name: "backtick in dataset", project: "my-proj", dataset: "my_ds`bad", table: "otel_spans"},
+		{name: "hyphen in dataset", project: "my-proj", dataset: "my-ds", table: "otel_spans"},
+		{name: "empty table", project: "my-proj", dataset: "my_ds", table: ""},
+		{name: "backtick in table", project: "my-proj", dataset: "my_ds", table: "otel_spans`invalid_ident"},
+		{name: "space in table", project: "my-proj", dataset: "my_ds", table: "otel spans"},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, contract := range []Contract{ContractV1, ContractV1_1} {
+				for _, sig := range []string{SignalSpans, SignalLogs, SignalMetrics} {
+					if q, err := DedupViewQueryForContract(contract, sig, tc.project, tc.dataset, tc.table); err == nil {
+						t.Errorf("DedupViewQueryForContract(%s, %s, %q, %q, %q) succeeded, got %q", contract, sig, tc.project, tc.dataset, tc.table, q)
+					}
+				}
+			}
+			if _, q, err := DestinationMetadata(SpansTableSchema(), tc.project, tc.dataset, tc.table); err == nil {
+				t.Errorf("DestinationMetadata(%q, %q, %q) succeeded, got %q", tc.project, tc.dataset, tc.table, q)
+			}
+			if _, q, err := DestinationMetadataWithOptions(LogsTableSchema(), tc.project, tc.dataset, tc.table, DestinationOptions{}); err == nil {
+				t.Errorf("DestinationMetadataWithOptions(%q, %q, %q) succeeded, got %q", tc.project, tc.dataset, tc.table, q)
+			}
+			if _, q, err := DestinationMetadataForContract(ContractV1_1, MetricsTableSchemaForContract(ContractV1_1), tc.project, tc.dataset, tc.table, DestinationOptions{}); err == nil {
+				t.Errorf("DestinationMetadataForContract(%q, %q, %q) succeeded, got %q", tc.project, tc.dataset, tc.table, q)
+			}
+		})
+	}
+}
+
+func TestQuarantineDestinationMetadataPartitionGranularityAndClustering(t *testing.T) {
+	t.Run("applies valid PartitionGranularity and Clustering overrides", func(t *testing.T) {
+		customCluster := []string{"service_name", "error_code"}
+		md, err := QuarantineDestinationMetadataWithOptions(DestinationOptions{
+			PartitionGranularity: bq.HourPartitioningType,
+			Clustering:           customCluster,
+		})
+		if err != nil {
+			t.Fatalf("QuarantineDestinationMetadataWithOptions(valid custom): %v", err)
+		}
+		if md.TimePartitioning == nil || md.TimePartitioning.Type != bq.HourPartitioningType || md.TimePartitioning.Field != "ingest_time" {
+			t.Fatalf("TimePartitioning = %+v, want HOUR on ingest_time", md.TimePartitioning)
+		}
+		if md.Clustering == nil || !slices.Equal(md.Clustering.Fields, []string{"service_name", "error_code"}) {
+			t.Fatalf("Clustering = %+v, want [service_name error_code]", md.Clustering)
+		}
+		// Mutating the caller slice must not mutate the returned metadata.
+		customCluster[0] = "signal"
+		if md.Clustering.Fields[0] != "service_name" {
+			t.Fatalf("returned Clustering aliased caller slice: %v", md.Clustering.Fields)
+		}
+	})
+
+	t.Run("rejects invalid PartitionGranularity", func(t *testing.T) {
+		for _, bad := range []bq.TimePartitioningType{"INVALID", "MINUTE", "day"} {
+			if _, err := QuarantineDestinationMetadataWithOptions(DestinationOptions{
+				PartitionGranularity: bad,
+			}); err == nil {
+				t.Errorf("QuarantineDestinationMetadataWithOptions(PartitionGranularity=%q) succeeded, want error", bad)
+			}
+		}
+	})
+
+	t.Run("rejects invalid Clustering", func(t *testing.T) {
+		for _, bad := range [][]string{
+			{"nonexistent"},
+			{"raw_attributes"},
+			{"payload_ref"},
+			{"signal", "signal"},
+			{""},
+			{"signal", "error_code", "service_name", "trace_id", "span_id"},
+		} {
+			if _, err := QuarantineDestinationMetadataWithOptions(DestinationOptions{
+				Clustering: bad,
+			}); err == nil {
+				t.Errorf("QuarantineDestinationMetadataWithOptions(Clustering=%v) succeeded, want error", bad)
+			}
+		}
+	})
+}
+
+func TestCompatibilityDifferencesDuplicateCaseFoldedColumns(t *testing.T) {
+	col := func(name string, typ storagepb.TableFieldSchema_Type, mode storagepb.TableFieldSchema_Mode, children ...*storagepb.TableFieldSchema) *storagepb.TableFieldSchema {
+		return &storagepb.TableFieldSchema{Name: name, Type: typ, Mode: mode, Fields: children}
+	}
+	want := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+		col("trace_id", storagepb.TableFieldSchema_STRING, storagepb.TableFieldSchema_NULLABLE),
+		col("resource", storagepb.TableFieldSchema_STRUCT, storagepb.TableFieldSchema_NULLABLE,
+			col("attributes", storagepb.TableFieldSchema_JSON, storagepb.TableFieldSchema_NULLABLE),
+		),
+	}}
+
+	t.Run("wanted top-level duplicate with matching first reports duplicate", func(t *testing.T) {
+		have := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+			col("trace_id", storagepb.TableFieldSchema_STRING, storagepb.TableFieldSchema_NULLABLE),
+			col("TRACE_ID", storagepb.TableFieldSchema_INT64, storagepb.TableFieldSchema_REQUIRED),
+			col("resource", storagepb.TableFieldSchema_STRUCT, storagepb.TableFieldSchema_NULLABLE,
+				col("attributes", storagepb.TableFieldSchema_JSON, storagepb.TableFieldSchema_NULLABLE),
+			),
+		}}
+		diffs := CompatibilityDifferences(want, have)
+		joined := strings.Join(diffs, "; ")
+		wantSub := `TRACE_ID is a duplicate column (conflicts with "trace_id")`
+		if !strings.Contains(joined, wantSub) {
+			t.Fatalf("CompatibilityDifferences = %v, want %q", diffs, wantSub)
+		}
+	})
+
+	t.Run("wanted top-level duplicate with clashing first reports duplicate and first-wins mismatch", func(t *testing.T) {
+		have := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+			col("TRACE_ID", storagepb.TableFieldSchema_INT64, storagepb.TableFieldSchema_REQUIRED),
+			col("trace_id", storagepb.TableFieldSchema_STRING, storagepb.TableFieldSchema_NULLABLE),
+			col("resource", storagepb.TableFieldSchema_STRUCT, storagepb.TableFieldSchema_NULLABLE,
+				col("attributes", storagepb.TableFieldSchema_JSON, storagepb.TableFieldSchema_NULLABLE),
+			),
+		}}
+		diffs := CompatibilityDifferences(want, have)
+		joined := strings.Join(diffs, "; ")
+		for _, sub := range []string{
+			`trace_id is a duplicate column (conflicts with "TRACE_ID")`,
+			`trace_id (table column "TRACE_ID") has type INT64, want STRING`,
+			`trace_id (table column "TRACE_ID") has mode REQUIRED, want NULLABLE`,
+		} {
+			if !strings.Contains(joined, sub) {
+				t.Fatalf("CompatibilityDifferences = %v, want %q", diffs, sub)
+			}
+		}
+	})
+
+	t.Run("nested wanted STRUCT duplicate rejected", func(t *testing.T) {
+		have := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+			col("trace_id", storagepb.TableFieldSchema_STRING, storagepb.TableFieldSchema_NULLABLE),
+			col("resource", storagepb.TableFieldSchema_STRUCT, storagepb.TableFieldSchema_NULLABLE,
+				col("attributes", storagepb.TableFieldSchema_JSON, storagepb.TableFieldSchema_NULLABLE),
+				col("ATTRIBUTES", storagepb.TableFieldSchema_JSON, storagepb.TableFieldSchema_NULLABLE),
+			),
+		}}
+		diffs := CompatibilityDifferences(want, have)
+		joined := strings.Join(diffs, "; ")
+		wantSub := `resource.ATTRIBUTES is a duplicate column (conflicts with "attributes")`
+		if !strings.Contains(joined, wantSub) {
+			t.Fatalf("CompatibilityDifferences = %v, want %q", diffs, wantSub)
+		}
+	})
+
+	t.Run("extra top-level and nested extra STRUCT duplicates rejected", func(t *testing.T) {
+		have := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+			col("trace_id", storagepb.TableFieldSchema_STRING, storagepb.TableFieldSchema_NULLABLE),
+			col("resource", storagepb.TableFieldSchema_STRUCT, storagepb.TableFieldSchema_NULLABLE,
+				col("attributes", storagepb.TableFieldSchema_JSON, storagepb.TableFieldSchema_NULLABLE),
+			),
+			col("extra", storagepb.TableFieldSchema_STRING, storagepb.TableFieldSchema_NULLABLE),
+			col("EXTRA", storagepb.TableFieldSchema_STRING, storagepb.TableFieldSchema_NULLABLE),
+			col("extra_struct", storagepb.TableFieldSchema_STRUCT, storagepb.TableFieldSchema_NULLABLE,
+				col("k", storagepb.TableFieldSchema_STRING, storagepb.TableFieldSchema_NULLABLE),
+				col("K", storagepb.TableFieldSchema_STRING, storagepb.TableFieldSchema_NULLABLE),
+			),
+			col("extra_rep", storagepb.TableFieldSchema_STRUCT, storagepb.TableFieldSchema_REPEATED,
+				col("inner", storagepb.TableFieldSchema_STRUCT, storagepb.TableFieldSchema_NULLABLE,
+					col("tag", storagepb.TableFieldSchema_STRING, storagepb.TableFieldSchema_NULLABLE),
+					col("TAG", storagepb.TableFieldSchema_STRING, storagepb.TableFieldSchema_NULLABLE),
+				),
+			),
+		}}
+		diffs := CompatibilityDifferences(want, have)
+		joined := strings.Join(diffs, "; ")
+		for _, sub := range []string{
+			`EXTRA is a duplicate column (conflicts with "extra")`,
+			`extra_struct.K is a duplicate column (conflicts with "k")`,
+			`extra_rep.inner.TAG is a duplicate column (conflicts with "tag")`,
+		} {
+			if !strings.Contains(joined, sub) {
+				t.Fatalf("CompatibilityDifferences = %v, want %q", diffs, sub)
+			}
+		}
+	})
+
+	t.Run("additive extra NULLABLE STRUCT with unique REQUIRED subfield remains allowed", func(t *testing.T) {
+		have := &storagepb.TableSchema{Fields: []*storagepb.TableFieldSchema{
+			col("trace_id", storagepb.TableFieldSchema_STRING, storagepb.TableFieldSchema_NULLABLE),
+			col("resource", storagepb.TableFieldSchema_STRUCT, storagepb.TableFieldSchema_NULLABLE,
+				col("attributes", storagepb.TableFieldSchema_JSON, storagepb.TableFieldSchema_NULLABLE),
+			),
+			col("extra_struct", storagepb.TableFieldSchema_STRUCT, storagepb.TableFieldSchema_NULLABLE,
+				col("inner_required", storagepb.TableFieldSchema_STRING, storagepb.TableFieldSchema_REQUIRED),
+			),
+		}}
+		if diffs := CompatibilityDifferences(want, have); len(diffs) != 0 {
+			t.Fatalf("CompatibilityDifferences = %v, want empty", diffs)
+		}
+	})
 }
