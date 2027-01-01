@@ -100,6 +100,7 @@ func runIsolatedSubprocessTest(t *testing.T, testPattern, guardEnv string, extra
 			upper == "GOOGLE_API_USE_MTLS_ENDPOINT" ||
 			upper == "GOOGLE_API_USE_MTLS" ||
 			upper == "EXPERIMENTAL_GOOGLE_API_USE_S2A" ||
+			upper == "GOOGLE_API_GO_EXPERIMENTAL_ENABLE_NEW_AUTH_LIB" ||
 			upper == "GOOGLE_API_GO_EXPERIMENTAL_DISABLE_NEW_AUTH_LIB" ||
 			upper == "GOOGLE_AUTH_TRUST_BOUNDARY_ENABLED" ||
 			upper == "GOOGLE_CLOUD_UNIVERSE_DOMAIN" ||
@@ -1292,80 +1293,151 @@ func TestSovereignUniverseEnvAndEmbeddedJSONIsolation(t *testing.T) {
 	})
 
 	t.Run("lazy_loaded_ADC_file_sovereign_universe_fails_closed_when_forced_and_strips_when_auto", func(t *testing.T) {
-		resetAmbientAuthEnv(t)
-		t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", certCfgPath)
-		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "auto")
-		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
-
 		adcPath := filepath.Join(t.TempDir(), "sovereign_adc.json")
 		if err := os.WriteFile(adcPath, sovereignUserADC, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
-
-		// Forced mTLS + lazy sovereign ADC file -> fail closed at load time without dialing.
-		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
-		origForcedAuthClient := newAuthHTTPClient
-		var forcedBase *http.Transport
-		newAuthHTTPClient = func(opts *httptransport.Options) (*http.Client, error) {
-			forcedBase = opts.BaseRoundTripper.(*http.Transport)
-			return origForcedAuthClient(opts)
-		}
-		forcedCreds, forcedCleanup, err := Credentials(
-			credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
-			nil,
-		)
-		newAuthHTTPClient = origForcedAuthClient
-		if err != nil {
-			t.Fatalf("Credentials(lazy forced) unexpected init error = %v", err)
-		}
-		defer forcedCleanup()
-		if forcedBase == nil {
-			t.Fatal("forcedBase is nil")
-		}
-		forcedBase.Proxy = func(req *http.Request) (*url.URL, error) {
-			t.Errorf("unexpected outbound token request to %q on forced mTLS sovereign ADC", req.URL)
-			return nil, errors.New("unexpected network dial")
-		}
-		if _, err := forcedCreds.Token(context.Background()); err == nil || !strings.Contains(err.Error(), "mTLS") {
-			t.Fatalf("forcedCreds.Token() = %v, want fail-closed mTLS error", err)
+		gduUserADC := []byte(`{"type":"authorized_user","client_id":"id","client_secret":"secret","refresh_token":"gdu-refresh-tok"}`)
+		gduADCPath := filepath.Join(t.TempDir(), "gdu_adc.json")
+		if err := os.WriteFile(gduADCPath, gduUserADC, 0o600); err != nil {
+			t.Fatal(err)
 		}
 
-		// Auto mTLS + lazy sovereign ADC file -> strips GDU client cert & restores TokenURL.
-		unsetEnvForTest(t, "GOOGLE_API_USE_CLIENT_CERTIFICATE")
-		origAuthClient := newAuthHTTPClient
-		t.Cleanup(func() { newAuthHTTPClient = origAuthClient })
-		var capturedBase *http.Transport
-		newAuthHTTPClient = func(opts *httptransport.Options) (*http.Client, error) {
-			capturedBase = opts.BaseRoundTripper.(*http.Transport)
-			return origAuthClient(opts)
+		for _, mtlsMode := range []string{"auto", "never"} {
+			t.Run("mtls_"+mtlsMode, func(t *testing.T) {
+				resetAmbientAuthEnv(t)
+				t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", certCfgPath)
+				t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", mtlsMode)
+				t.Setenv("GOOGLE_API_USE_MTLS", "")
+				t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+
+				// Forced mTLS + lazy sovereign ADC file -> fail closed at load time without dialing.
+				for _, unsetBeforeLoad := range []bool{false, true} {
+					t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+					origForcedAuthClient := newAuthHTTPClient
+					var forcedBase *http.Transport
+					newAuthHTTPClient = func(opts *httptransport.Options) (*http.Client, error) {
+						forcedBase = opts.BaseRoundTripper.(*http.Transport)
+						return origForcedAuthClient(opts)
+					}
+					forcedCreds, forcedCleanup, err := Credentials(
+						credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+						nil,
+					)
+					newAuthHTTPClient = origForcedAuthClient
+					if err != nil {
+						t.Fatalf("Credentials(lazy forced, mtls=%s, unsetBeforeLoad=%v) unexpected init error = %v", mtlsMode, unsetBeforeLoad, err)
+					}
+					defer forcedCleanup()
+					if forcedBase == nil {
+						t.Fatal("forcedBase is nil")
+					}
+					if mtlsMode == "never" && forcedBase.TLSClientConfig != nil && forcedBase.TLSClientConfig.GetClientCertificate != nil {
+						t.Fatal("mtls=never attached GetClientCertificate on forced lazy credentials")
+					}
+					var forcedHits atomic.Int32
+					forcedBase.Proxy = func(req *http.Request) (*url.URL, error) {
+						forcedHits.Add(1)
+						t.Errorf("unexpected outbound token request to %q on forced mTLS sovereign ADC (mtls=%s, unsetBeforeLoad=%v)", req.URL, mtlsMode, unsetBeforeLoad)
+						return nil, errors.New("unexpected network dial")
+					}
+					if unsetBeforeLoad {
+						unsetEnvForTest(t, "GOOGLE_API_USE_CLIENT_CERTIFICATE")
+					}
+					if _, err := forcedCreds.Token(context.Background()); err == nil || !strings.Contains(err.Error(), "mTLS") {
+						t.Fatalf("forcedCreds.Token(mtls=%s, unsetBeforeLoad=%v) = %v, want fail-closed mTLS error", mtlsMode, unsetBeforeLoad, err)
+					}
+					if got := forcedHits.Load(); got != 0 {
+						t.Fatalf("forcedCreds outbound token hits (mtls=%s, unsetBeforeLoad=%v) = %d, want 0", mtlsMode, unsetBeforeLoad, got)
+					}
+				}
+
+				// Auto (unset) client cert + lazy sovereign ADC file -> strips GDU client cert (in auto)
+				// or keeps it detached (in never) and uses non-mTLS token URL.
+				unsetEnvForTest(t, "GOOGLE_API_USE_CLIENT_CERTIFICATE")
+				origAuthClient := newAuthHTTPClient
+				t.Cleanup(func() { newAuthHTTPClient = origAuthClient })
+				var capturedBase *http.Transport
+				newAuthHTTPClient = func(opts *httptransport.Options) (*http.Client, error) {
+					capturedBase = opts.BaseRoundTripper.(*http.Transport)
+					return origAuthClient(opts)
+				}
+				autoCreds, autoCleanup, err := Credentials(
+					credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+					nil,
+				)
+				newAuthHTTPClient = origAuthClient
+				if err != nil {
+					t.Fatalf("Credentials(lazy auto, mtls=%s) unexpected init error = %v", mtlsMode, err)
+				}
+				defer autoCleanup()
+				if capturedBase == nil {
+					t.Fatal("capturedBase is nil")
+				}
+				proxyErr := errors.New("intercepted lazy auto refresh")
+				var outboundURL string
+				capturedBase.Proxy = func(req *http.Request) (*url.URL, error) {
+					outboundURL = req.URL.String()
+					return nil, proxyErr
+				}
+				if _, err := autoCreds.Token(context.Background()); !errors.Is(err, proxyErr) {
+					t.Fatalf("autoCreds.Token(mtls=%s) = %v, want %v", mtlsMode, err, proxyErr)
+				}
+				if capturedBase.TLSClientConfig != nil && capturedBase.TLSClientConfig.GetClientCertificate != nil {
+					t.Fatalf("lazy load (mtls=%s) left ambient GDU GetClientCertificate attached for sovereign ADC file", mtlsMode)
+				}
+				if outboundURL == "" || outboundURL == credentials.GoogleMTLSTokenURL {
+					t.Fatalf("outboundURL (mtls=%s) = %q, want non-empty non-mTLS token URL", mtlsMode, outboundURL)
+				}
+			})
 		}
-		autoCreds, autoCleanup, err := Credentials(
-			credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
-			nil,
-		)
-		if err != nil {
-			t.Fatalf("Credentials(lazy auto) unexpected init error = %v", err)
-		}
-		defer autoCleanup()
-		if capturedBase == nil {
-			t.Fatal("capturedBase is nil")
-		}
-		proxyErr := errors.New("intercepted lazy auto refresh")
-		var outboundURL string
-		capturedBase.Proxy = func(req *http.Request) (*url.URL, error) {
-			outboundURL = req.URL.String()
-			return nil, proxyErr
-		}
-		if _, err := autoCreds.Token(context.Background()); !errors.Is(err, proxyErr) {
-			t.Fatalf("autoCreds.Token() = %v, want %v", err, proxyErr)
-		}
-		if capturedBase.TLSClientConfig != nil && capturedBase.TLSClientConfig.GetClientCertificate != nil {
-			t.Fatal("lazy load did not strip ambient GDU GetClientCertificate for sovereign ADC file")
-		}
-		if outboundURL == "" || outboundURL == credentials.GoogleMTLSTokenURL {
-			t.Fatalf("outboundURL = %q, want non-empty non-mTLS token URL", outboundURL)
-		}
+
+		// Forced client cert + mtls=never on a default-universe lazy ADC file must still
+		// keep the client certificate detached and avoid rewriting TokenURL to mTLS.
+		t.Run("mtls_never_default_universe_lazy_keeps_cert_detached_and_standard_token_url", func(t *testing.T) {
+			resetAmbientAuthEnv(t)
+			t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", certCfgPath)
+			t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+			t.Setenv("GOOGLE_API_USE_MTLS", "")
+			t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", gduADCPath)
+
+			origAuthClient := newAuthHTTPClient
+			t.Cleanup(func() { newAuthHTTPClient = origAuthClient })
+			var capturedBase *http.Transport
+			newAuthHTTPClient = func(opts *httptransport.Options) (*http.Client, error) {
+				capturedBase = opts.BaseRoundTripper.(*http.Transport)
+				return origAuthClient(opts)
+			}
+			creds, cleanup, err := Credentials(
+				credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+				nil,
+			)
+			if err != nil {
+				t.Fatalf("Credentials(lazy gdu forced, mtls=never) unexpected init error = %v", err)
+			}
+			defer cleanup()
+			if capturedBase == nil {
+				t.Fatal("capturedBase is nil")
+			}
+			if capturedBase.TLSClientConfig != nil && capturedBase.TLSClientConfig.GetClientCertificate != nil {
+				t.Fatal("mtls=never attached GetClientCertificate on default-universe lazy ADC")
+			}
+			proxyErr := errors.New("intercepted lazy gdu refresh")
+			var outboundURL string
+			capturedBase.Proxy = func(req *http.Request) (*url.URL, error) {
+				outboundURL = req.URL.String()
+				return nil, proxyErr
+			}
+			if _, err := creds.Token(context.Background()); !errors.Is(err, proxyErr) {
+				t.Fatalf("creds.Token(lazy gdu forced, mtls=never) = %v, want %v", err, proxyErr)
+			}
+			if outboundURL == "" || outboundURL == credentials.GoogleMTLSTokenURL {
+				t.Fatalf("outboundURL = %q, want standard non-mTLS token URL", outboundURL)
+			}
+		})
 	})
 }
 
@@ -4542,6 +4614,15 @@ func TestNewClientLegacyGoogleCredentialsImpersonateAndTrailingNilAuthCreds(t *t
 			{name: "EnableNewAuthLibrary_option", extra: []option.ClientOption{internaloption.EnableNewAuthLibrary()}},
 			{name: "GOOGLE_API_GO_EXPERIMENTAL_ENABLE_NEW_AUTH_LIB_true", enableEnv: "true"},
 			{name: "GOOGLE_API_GO_EXPERIMENTAL_DISABLE_NEW_AUTH_LIB_true", disableEnv: "true"},
+			{name: "WithHTTPClient", extra: []option.ClientOption{option.WithHTTPClient(&http.Client{})}},
+			{
+				name: "WithHTTPClient_and_SkipDialSettingsValidation",
+				extra: []option.ClientOption{
+					option.WithHTTPClient(&http.Client{}),
+					option.WithScopes("https://www.googleapis.com/auth/bigquery"),
+					internaloption.SkipDialSettingsValidation(),
+				},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Setenv("GOOGLE_API_GO_EXPERIMENTAL_ENABLE_NEW_AUTH_LIB", tc.enableEnv)
@@ -4562,8 +4643,8 @@ func TestNewClientLegacyGoogleCredentialsImpersonateAndTrailingNilAuthCreds(t *t
 				if err == nil {
 					t.Fatal("NewClient(ImpersonateCredentials) succeeded, want fail-closed error")
 				}
-				if !strings.Contains(err.Error(), "ImpersonatedCredentials") {
-					t.Fatalf("NewClient(ImpersonateCredentials) error = %v, want guidance naming ImpersonatedCredentials", err)
+				if !strings.Contains(err.Error(), "googlehttp: option.ImpersonateCredentials is not supported") {
+					t.Fatalf("NewClient(ImpersonateCredentials) error = %v, want googlehttp ImpersonateCredentials rejection", err)
 				}
 			})
 		}
@@ -4644,6 +4725,9 @@ func TestNewClientLegacyGoogleCredentialsImpersonateAndTrailingNilAuthCreds(t *t
 						}
 						if reqErr == nil {
 							t.Fatalf("client.Get() succeeded with mismatched universes (cred=%q client=%q), want universe mismatch error", dir.credUniverse, dir.clientUniverse)
+						}
+						if !strings.Contains(reqErr.Error(), "does not match the universe domain found in the credentials") {
+							t.Fatalf("client.Get() error = %v, want canonical universe domain mismatch phrasing", reqErr)
 						}
 						if apiHits.Load() != 0 {
 							t.Fatalf("API server received %d hits, want 0", apiHits.Load())
@@ -5245,6 +5329,29 @@ func TestCredentialsForUniverseMTLSNeverAndCustomTokenURL(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "mTLS client certificate is not supported for universe domain") {
 				t.Fatalf("sovereign ambient cert under %s=never error = %v, want non-GDU rejection", envName, err)
 			}
+
+			// Lazy sovereign ADC file with forced ambient cert under never must also fail closed before connecting.
+			sovereignADCPath := filepath.Join(t.TempDir(), "sovereign_lazy_adc.json")
+			sovereignADC := []byte(`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok","universe_domain":"sovereign.example"}`)
+			if err := os.WriteFile(sovereignADCPath, sovereignADC, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", sovereignADCPath)
+			hits.Store(0)
+			lazyCreds, lazyCleanup, err := Credentials(
+				credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+				nil,
+			)
+			if err != nil {
+				t.Fatalf("Credentials(lazy sovereign under %s=never) unexpected init error = %v", envName, err)
+			}
+			defer lazyCleanup()
+			if _, err := lazyCreds.Token(context.Background()); err == nil || !strings.Contains(err.Error(), "mTLS client certificate is not supported for universe domain") {
+				t.Fatalf("lazyCreds.Token(sovereign under %s=never) error = %v, want non-GDU rejection", envName, err)
+			}
+			if got := hits.Load(); got != 0 {
+				t.Fatalf("lazy sovereign ADC under %s=never dialed oauth endpoint %d times, want 0", envName, got)
+			}
 		})
 	}
 
@@ -5605,6 +5712,9 @@ func TestLegacyCredentialsLifecycleBodyCloseTokenSourceAndEmbeddedOptions(t *tes
 					if reqErr == nil {
 						t.Fatal("client.Get() succeeded with nil TokenSource, want error")
 					}
+					if !strings.Contains(reqErr.Error(), "Source is nil") {
+						t.Fatalf("client.Get() error = %v, want nil TokenSource error", reqErr)
+					}
 				})
 			}
 		}
@@ -5612,6 +5722,7 @@ func TestLegacyCredentialsLifecycleBodyCloseTokenSourceAndEmbeddedOptions(t *tes
 
 	t.Run("short_lived_token_source_leaks_zero_goroutines_past_cleanup", func(t *testing.T) {
 		resetAmbientAuthEnv(t)
+		t.Setenv("GOOGLE_API_GO_EXPERIMENTAL_ENABLE_NEW_AUTH_LIB", "")
 		baseline := goleak.IgnoreCurrent()
 
 		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -5699,6 +5810,7 @@ func TestLegacyCredentialsLifecycleBodyCloseTokenSourceAndEmbeddedOptions(t *tes
 
 	t.Run("zero_expiry_rotating_token_source_rotates_per_request", func(t *testing.T) {
 		resetAmbientAuthEnv(t)
+		t.Setenv("GOOGLE_API_GO_EXPERIMENTAL_ENABLE_NEW_AUTH_LIB", "")
 
 		var mu sync.Mutex
 		var gotAuths []string
@@ -5750,17 +5862,24 @@ func TestLegacyCredentialsLifecycleBodyCloseTokenSourceAndEmbeddedOptions(t *tes
 	})
 
 	t.Run("universeValidatingRoundTripper_closes_request_body_on_errors", func(t *testing.T) {
+		providerErr := errors.New("boom")
 		cases := []struct {
-			name             string
-			configuredDomain string
-			credProvider     func() (string, error)
+			name              string
+			configuredDomain  string
+			cancelCtx         bool
+			credProvider      func() (string, error)
+			wantErrSentinel   error
+			wantErrSubstr     string
+			wantProviderCalls int32
 		}{
 			{
 				name:             "universe_provider_error",
 				configuredDomain: "googleapis.com",
 				credProvider: func() (string, error) {
-					return "", errors.New("boom")
+					return "", providerErr
 				},
+				wantErrSentinel:   providerErr,
+				wantProviderCalls: 1,
 			},
 			{
 				name:             "universe_mismatch",
@@ -5768,19 +5887,45 @@ func TestLegacyCredentialsLifecycleBodyCloseTokenSourceAndEmbeddedOptions(t *tes
 				credProvider: func() (string, error) {
 					return "sovereign.example", nil
 				},
+				wantErrSubstr:     "does not match the universe domain found in the credentials",
+				wantProviderCalls: 1,
+			},
+			{
+				name:             "already_canceled_context",
+				configuredDomain: "googleapis.com",
+				cancelCtx:        true,
+				credProvider: func() (string, error) {
+					return "googleapis.com", nil
+				},
+				wantErrSentinel:   context.Canceled,
+				wantProviderCalls: 0,
 			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				var baseCalls atomic.Int32
+				var providerCalls atomic.Int32
 				rt := &universeValidatingRoundTripper{
-					base:             http.DefaultTransport,
+					base: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+						baseCalls.Add(1)
+						return nil, errors.New("unexpected base RoundTrip call")
+					}),
 					configuredDomain: tc.configuredDomain,
 					creds: &google.Credentials{
-						UniverseDomainProvider: tc.credProvider,
+						UniverseDomainProvider: func() (string, error) {
+							providerCalls.Add(1)
+							return tc.credProvider()
+						},
 					},
 				}
+				reqCtx := context.Background()
+				if tc.cancelCtx {
+					var cancel context.CancelFunc
+					reqCtx, cancel = context.WithCancel(reqCtx)
+					cancel()
+				}
 				body := &trackingReadCloser{Reader: strings.NewReader("payload")}
-				req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://example.test/upload", body)
+				req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "https://example.test/upload", body)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -5791,11 +5936,244 @@ func TestLegacyCredentialsLifecycleBodyCloseTokenSourceAndEmbeddedOptions(t *tes
 				if rtErr == nil {
 					t.Fatal("RoundTrip() succeeded, want error")
 				}
+				if tc.wantErrSentinel != nil && !errors.Is(rtErr, tc.wantErrSentinel) {
+					t.Fatalf("RoundTrip() error = %v, want errors.Is(_, %v)", rtErr, tc.wantErrSentinel)
+				}
+				if tc.wantErrSubstr != "" && !strings.Contains(rtErr.Error(), tc.wantErrSubstr) {
+					t.Fatalf("RoundTrip() error = %v, want substring %q", rtErr, tc.wantErrSubstr)
+				}
+				if got := providerCalls.Load(); got != tc.wantProviderCalls {
+					t.Fatalf("UniverseDomainProvider calls = %d, want %d", got, tc.wantProviderCalls)
+				}
+				if got := baseCalls.Load(); got != 0 {
+					t.Fatalf("base RoundTrip calls = %d, want 0", got)
+				}
 				if !body.closed.Load() {
 					t.Fatalf("RoundTrip() returned error %v without closing req.Body", rtErr)
 				}
 			})
 		}
+	})
+
+	t.Run("legacy_credentials_guards_NoAuth_APIKey_InternalCredentials_and_env_universe", func(t *testing.T) {
+		t.Run("NoAuth_and_APIKey_bypass_legacy_universe_wrapper", func(t *testing.T) {
+			resetAmbientAuthEnv(t)
+			t.Setenv("GOOGLE_API_GO_EXPERIMENTAL_ENABLE_NEW_AUTH_LIB", "")
+
+			var apiHits atomic.Int32
+			var lastAuth atomic.Value
+			var lastKey atomic.Value
+			apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				apiHits.Add(1)
+				lastAuth.Store(r.Header.Get("Authorization"))
+				gotKey := r.Header.Get("X-Goog-Api-Key")
+				if gotKey == "" {
+					gotKey = r.URL.Query().Get("key")
+				}
+				lastKey.Store(gotKey)
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(apiSrv.Close)
+
+			sovereignCreds := &google.Credentials{
+				TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "sovereign-tok"}),
+				UniverseDomainProvider: func() (string, error) {
+					return "sovereign.example", nil
+				},
+			}
+			for _, tc := range []struct {
+				name       string
+				overrideOp option.ClientOption
+				wantKey    string
+			}{
+				{name: "WithoutAuthentication", overrideOp: option.WithoutAuthentication()},
+				{name: "WithAPIKey", overrideOp: option.WithAPIKey("test-api-key"), wantKey: "test-api-key"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					apiHits.Store(0)
+					lastAuth.Store("")
+					lastKey.Store("")
+					client, endpoint, cleanup, err := NewClient(
+						context.Background(),
+						[]string{"https://www.googleapis.com/auth/bigquery"},
+						option.WithCredentials(sovereignCreds),
+						tc.overrideOp,
+						internaloption.SkipDialSettingsValidation(),
+						option.WithEndpoint(apiSrv.URL),
+						WithoutAmbientClientCert(),
+					)
+					if err != nil {
+						t.Fatalf("NewClient(%s) error = %v", tc.name, err)
+					}
+					defer cleanup()
+
+					resp, reqErr := client.Get(endpoint)
+					if resp != nil {
+						_ = resp.Body.Close()
+					}
+					if reqErr != nil {
+						t.Fatalf("client.Get(%s) error = %v, want NoAuth/APIKey to bypass legacy universe wrapper", tc.name, reqErr)
+					}
+					if apiHits.Load() != 1 {
+						t.Fatalf("API hits = %d, want 1", apiHits.Load())
+					}
+					if gotAuth, _ := lastAuth.Load().(string); gotAuth != "" {
+						t.Fatalf("Authorization = %q, want empty", gotAuth)
+					}
+					if gotKey, _ := lastKey.Load().(string); gotKey != tc.wantKey {
+						t.Fatalf("X-Goog-Api-Key = %q, want %q", gotKey, tc.wantKey)
+					}
+				})
+			}
+		})
+
+		t.Run("InternalCredentials_takes_precedence_over_Credentials", func(t *testing.T) {
+			resetAmbientAuthEnv(t)
+			t.Setenv("GOOGLE_API_GO_EXPERIMENTAL_ENABLE_NEW_AUTH_LIB", "")
+
+			var apiHits atomic.Int32
+			var lastAuth atomic.Value
+			apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				apiHits.Add(1)
+				lastAuth.Store(r.Header.Get("Authorization"))
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(apiSrv.Close)
+
+			gduCreds := &google.Credentials{
+				TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "gdu-tok"}),
+				UniverseDomainProvider: func() (string, error) {
+					return "googleapis.com", nil
+				},
+			}
+			sovereignCreds := &google.Credentials{
+				TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "sovereign-tok"}),
+				UniverseDomainProvider: func() (string, error) {
+					return "sovereign.example", nil
+				},
+			}
+
+			// InternalCredentials=sovereign + Credentials=GDU on GDU client must fail closed.
+			cFail, epFail, clFail, err := NewClient(
+				context.Background(),
+				[]string{"https://www.googleapis.com/auth/bigquery"},
+				internaloption.WithCredentials(sovereignCreds),
+				option.WithCredentials(gduCreds),
+				internaloption.SkipDialSettingsValidation(),
+				option.WithEndpoint(apiSrv.URL),
+				WithoutAmbientClientCert(),
+			)
+			if err != nil {
+				t.Fatalf("NewClient(InternalCredentials=sovereign) error = %v", err)
+			}
+			defer clFail()
+			respFail, errFail := cFail.Get(epFail)
+			if respFail != nil {
+				_ = respFail.Body.Close()
+			}
+			if errFail == nil || !strings.Contains(errFail.Error(), "does not match the universe domain found in the credentials") {
+				t.Fatalf("client.Get(InternalCredentials=sovereign) error = %v, want canonical universe mismatch", errFail)
+			}
+			if apiHits.Load() != 0 {
+				t.Fatalf("API hits after mismatched InternalCredentials = %d, want 0", apiHits.Load())
+			}
+
+			// InternalCredentials=GDU + Credentials=sovereign on GDU client must succeed using InternalCredentials.
+			cOK, epOK, clOK, err := NewClient(
+				context.Background(),
+				[]string{"https://www.googleapis.com/auth/bigquery"},
+				internaloption.WithCredentials(gduCreds),
+				option.WithCredentials(sovereignCreds),
+				internaloption.SkipDialSettingsValidation(),
+				option.WithEndpoint(apiSrv.URL),
+				WithoutAmbientClientCert(),
+			)
+			if err != nil {
+				t.Fatalf("NewClient(InternalCredentials=GDU) error = %v", err)
+			}
+			defer clOK()
+			respOK, errOK := cOK.Get(epOK)
+			if respOK != nil {
+				_ = respOK.Body.Close()
+			}
+			if errOK != nil {
+				t.Fatalf("client.Get(InternalCredentials=GDU) error = %v, want 200 OK", errOK)
+			}
+			if gotAuth, _ := lastAuth.Load().(string); gotAuth != "Bearer gdu-tok" {
+				t.Fatalf("Authorization = %q, want Bearer gdu-tok", gotAuth)
+			}
+		})
+
+		t.Run("GOOGLE_CLOUD_UNIVERSE_DOMAIN_env_applies_to_legacy_WithCredentials", func(t *testing.T) {
+			resetAmbientAuthEnv(t)
+			t.Setenv("GOOGLE_API_GO_EXPERIMENTAL_ENABLE_NEW_AUTH_LIB", "")
+			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "sovereign.example")
+
+			var apiHits atomic.Int32
+			var lastAuth atomic.Value
+			apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				apiHits.Add(1)
+				lastAuth.Store(r.Header.Get("Authorization"))
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(apiSrv.Close)
+
+			gduCreds := &google.Credentials{
+				TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "gdu-env-tok"}),
+				UniverseDomainProvider: func() (string, error) {
+					return "googleapis.com", nil
+				},
+			}
+			cMismatch, epMismatch, clMismatch, err := NewClient(
+				context.Background(),
+				[]string{"https://www.googleapis.com/auth/bigquery"},
+				option.WithCredentials(gduCreds),
+				option.WithEndpoint(apiSrv.URL),
+				WithoutAmbientClientCert(),
+			)
+			if err != nil {
+				t.Fatalf("NewClient(env universe mismatch) error = %v", err)
+			}
+			defer clMismatch()
+			respMismatch, errMismatch := cMismatch.Get(epMismatch)
+			if respMismatch != nil {
+				_ = respMismatch.Body.Close()
+			}
+			if errMismatch == nil || !strings.Contains(errMismatch.Error(), "does not match the universe domain found in the credentials") {
+				t.Fatalf("client.Get(env universe mismatch) error = %v, want canonical universe mismatch", errMismatch)
+			}
+			if apiHits.Load() != 0 {
+				t.Fatalf("API hits on env universe mismatch = %d, want 0", apiHits.Load())
+			}
+
+			sovereignCreds := &google.Credentials{
+				TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "sov-env-tok"}),
+				UniverseDomainProvider: func() (string, error) {
+					return "sovereign.example", nil
+				},
+			}
+			cMatch, epMatch, clMatch, err := NewClient(
+				context.Background(),
+				[]string{"https://www.googleapis.com/auth/bigquery"},
+				option.WithCredentials(sovereignCreds),
+				option.WithEndpoint(apiSrv.URL),
+				WithoutAmbientClientCert(),
+			)
+			if err != nil {
+				t.Fatalf("NewClient(env universe match) error = %v", err)
+			}
+			defer clMatch()
+			respMatch, errMatch := cMatch.Get(epMatch)
+			if respMatch != nil {
+				_ = respMatch.Body.Close()
+			}
+			if errMatch != nil {
+				t.Fatalf("client.Get(env universe match) error = %v, want 200 OK", errMatch)
+			}
+			if gotAuth, _ := lastAuth.Load().(string); gotAuth != "Bearer sov-env-tok" {
+				t.Fatalf("Authorization = %q, want Bearer sov-env-tok", gotAuth)
+			}
+		})
 	})
 
 	t.Run("WithTokenSource_combined_with_explicit_credentials_fails_closed", func(t *testing.T) {
@@ -5903,6 +6281,9 @@ func TestLegacyCredentialsLifecycleBodyCloseTokenSourceAndEmbeddedOptions(t *tes
 		}
 		if reqErr == nil {
 			t.Fatal("client.Get() succeeded with embedded WithUniverseDomain(sovereign.example) and GDU creds, want mismatch error")
+		}
+		if !strings.Contains(reqErr.Error(), "does not match the universe domain found in the credentials") {
+			t.Fatalf("client.Get() error = %v, want canonical universe domain mismatch phrasing", reqErr)
 		}
 		if apiHits.Load() != 0 {
 			t.Fatalf("API hits = %d, want 0", apiHits.Load())

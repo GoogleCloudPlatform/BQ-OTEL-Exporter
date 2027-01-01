@@ -344,6 +344,13 @@ func credentialsForUniverse(
 						base.CloseIdleConnections()
 						return nil, nil, fmt.Errorf("mTLS client certificate is not supported for universe domain %q", authUniverse)
 					}
+					set, enabled := ambientClientCertEnvState()
+					ambientClientCertForced = set && enabled
+					// Under GOOGLE_API_USE_MTLS_ENDPOINT=never, the token transport
+					// omits client-cert attachment and GoogleMTLSTokenURL rewriting
+					// (matching standard non-mTLS API connections), while keeping
+					// ambientClientCertForced recorded so lazy sovereign ADC still
+					// fails closed when GOOGLE_API_USE_CLIENT_CERTIFICATE=true.
 					if mtlsEnabled {
 						base.TLSClientConfig = CloneTLSConfigWithFloor(base.TLSClientConfig)
 						base.TLSClientConfig.GetClientCertificate = opts.ClientCertProvider
@@ -351,8 +358,6 @@ func credentialsForUniverse(
 							detect.TokenURL = credentials.GoogleMTLSTokenURL
 						}
 						ambientClientCertAttached = true
-						set, enabled := ambientClientCertEnvState()
-						ambientClientCertForced = set && enabled
 					}
 				}
 			}
@@ -517,19 +522,25 @@ func (l *lazyCredentials) load() (*auth.Credentials, error) {
 				l.err = err
 				return
 			}
-			if (l.ambientClientCertAttached || l.explicitClientCertAttached) && loadedUniverse != "" && loadedUniverse != "googleapis.com" {
-				if l.ambientClientCertAttached {
-					if set, enabled := ambientClientCertEnvState(); l.ambientClientCertForced || (set && enabled) {
-						l.err = fmt.Errorf("mTLS client certificate is not supported for universe domain %q", loadedUniverse)
-						return
+			if loadedUniverse != "" && loadedUniverse != "googleapis.com" {
+				if l.ambientClientCertForced {
+					l.err = fmt.Errorf("mTLS client certificate is not supported for universe domain %q", loadedUniverse)
+					return
+				}
+				if l.ambientClientCertAttached || l.explicitClientCertAttached {
+					if l.ambientClientCertAttached {
+						if set, enabled := ambientClientCertEnvState(); set && enabled {
+							l.err = fmt.Errorf("mTLS client certificate is not supported for universe domain %q", loadedUniverse)
+							return
+						}
 					}
+					if l.baseTransport != nil && l.baseTransport.TLSClientConfig != nil {
+						tlsCfg := CloneTLSConfigWithFloor(l.baseTransport.TLSClientConfig)
+						tlsCfg.GetClientCertificate = nil
+						l.baseTransport.TLSClientConfig = tlsCfg
+					}
+					l.detect.TokenURL = l.origTokenURL
 				}
-				if l.baseTransport != nil && l.baseTransport.TLSClientConfig != nil {
-					tlsCfg := CloneTLSConfigWithFloor(l.baseTransport.TLSClientConfig)
-					tlsCfg.GetClientCertificate = nil
-					l.baseTransport.TLSClientConfig = tlsCfg
-				}
-				l.detect.TokenURL = l.origTokenURL
 			}
 			certInfo, err := inspectExternalAccountCertificateSource(header.Type, data)
 			if err != nil {
@@ -1257,6 +1268,9 @@ func newClientWithOptions(
 	opts ...option.ClientOption,
 ) (*http.Client, string, func(), error) {
 	if dsVal, ok := applyDialSettings(nil, opts); ok {
+		if dialSettingsNonNilField(dsVal, "ImpersonationConfig") {
+			return nil, "", nil, errors.New("googlehttp: option.ImpersonateCredentials is not supported; use googlehttp.ImpersonatedCredentials with option.WithAuthCredentials")
+		}
 		if dialSettingsNonNilField(dsVal, "HTTPClient") {
 			if extractTLSConfig(opts) != nil {
 				return nil, "", nil, errors.New("googlehttp: WithTLSConfig cannot be combined with option.WithHTTPClient")
@@ -1267,9 +1281,6 @@ func newClientWithOptions(
 				client = hardenImpersonationHTTPClient(client, clientTimeout)
 			}
 			return client, endpoint, func() {}, err
-		}
-		if dialSettingsNonNilField(dsVal, "ImpersonationConfig") {
-			return nil, "", nil, errors.New("googlehttp: option.ImpersonateCredentials is not supported; use googlehttp.ImpersonatedCredentials with option.WithAuthCredentials")
 		}
 		if dialSettingsNonNilField(dsVal, "TokenSource") &&
 			(dialSettingsNonNilField(dsVal, "Credentials") ||
@@ -1590,8 +1601,10 @@ func checkDeclaredCredentialType(data []byte, expected credentials.CredType) err
 // through credentialsForUniverse and replaces them with
 // option.WithAuthCredentials so httptransport.NewClient never invokes
 // resolveDetectOptions or attaches client certificates to sovereign token
-// exchanges. Conflicting or multi-credential option combinations are left
-// untouched so DialSettings.Validate produces its standard error.
+// exchanges. Combining raw credential options with option.WithTokenSource or
+// supplying multiple raw credential options fails closed immediately here;
+// other non-raw auth option combinations are left untouched so
+// DialSettings.Validate produces its standard error.
 func resolveRawCredentialOptions(scopes []string, opts []option.ClientOption) ([]option.ClientOption, func(), error) {
 	dsVal, ok := applyDialSettings(scopes, opts)
 	if !ok {
@@ -1886,6 +1899,12 @@ func closeRequestBody(req *http.Request) {
 }
 
 func (u *universeValidatingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req != nil {
+		if err := req.Context().Err(); err != nil {
+			closeRequestBody(req)
+			return nil, err
+		}
+	}
 	credDomain, err := u.creds.GetUniverseDomain()
 	if err != nil {
 		closeRequestBody(req)
@@ -1901,7 +1920,10 @@ func (u *universeValidatingRoundTripper) RoundTrip(req *http.Request) (*http.Res
 	}
 	if got != want {
 		closeRequestBody(req)
-		return nil, fmt.Errorf("googlehttp: configured universe domain %q does not match credentials universe domain %q", want, got)
+		return nil, fmt.Errorf(
+			"the configured universe domain (%q) does not match the universe domain found in the credentials (%q)",
+			want, got,
+		)
 	}
 	return u.base.RoundTrip(req)
 }
