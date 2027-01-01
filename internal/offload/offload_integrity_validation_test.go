@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -167,6 +168,17 @@ func TestGCSUploadResponseIntegrityValidation(t *testing.T) {
 		if err == nil || len(refs) != 0 {
 			t.Fatalf("OffloadSpan() = (%+v, %v), want permanent md5 error on 412 metadata GET", refs, err)
 		}
+		var md5Err *ObjectMD5MismatchError
+		if !errors.As(err, &md5Err) {
+			t.Fatalf("error = %T (%v), want *ObjectMD5MismatchError", err, err)
+		}
+		if md5Err.Object == "" || !strings.HasPrefix(md5Err.Object, "otel-offload/spans/2026-10-11/") {
+			t.Errorf("md5Err.Object = %q, want prefix otel-offload/spans/2026-10-11/", md5Err.Object)
+		}
+		if md5Err.StoreMD5 != "" || md5Err.LocalMD5 != wantMD5Hex || md5Err.Operation != OpMetadataGet {
+			t.Errorf("ObjectMD5MismatchError = %+v, want StoreMD5=%q LocalMD5=%q Operation=%q",
+				md5Err, "", wantMD5Hex, OpMetadataGet)
+		}
 		if code, perm, op := ClassifyOffloadFailure(err); code != "md5_mismatch" || !perm || op != OpMetadataGet {
 			t.Errorf("ClassifyOffloadFailure() = (%q, %v, %q), want (md5_mismatch, true, %q)", code, perm, op, OpMetadataGet)
 		}
@@ -237,33 +249,59 @@ func TestGCSUploadResponseIntegrityValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("2xx_non_integer_size_rejected", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodPost && r.URL.Path == "/upload/storage/v1/b/"+bucket+"/o" {
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(map[string]string{
-					"generation":  "2002",
-					"size":        "not-a-number",
-					"contentType": "text/plain; charset=utf-8",
-				})
-				return
-			}
-			w.WriteHeader(http.StatusNotFound)
-		}))
-		defer srv.Close()
+	t.Run("2xx_non_integer_and_overflow_size_rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			size string
+		}{
+			{name: "non_integer", size: "not-a-number"},
+			{name: "int64_overflow", size: "99999999999999999999999999"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var uploadCalls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost && r.URL.Path == "/upload/storage/v1/b/"+bucket+"/o" {
+						uploadCalls.Add(1)
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]string{
+							"generation":  "2002",
+							"size":        tc.size,
+							"contentType": "text/plain; charset=utf-8",
+						})
+						return
+					}
+					w.WriteHeader(http.StatusNotFound)
+				}))
+				defer srv.Close()
 
-		store, err := NewGCSBlobStore(
-			context.Background(),
-			option.WithEndpoint(srv.URL),
-			option.WithoutAuthentication(),
-		)
-		if err != nil {
-			t.Fatalf("NewGCSBlobStore() error = %v", err)
-		}
-		defer func() { _ = store.Close() }()
+				store, err := NewGCSBlobStore(
+					context.Background(),
+					option.WithEndpoint(srv.URL),
+					option.WithoutAuthentication(),
+				)
+				if err != nil {
+					t.Fatalf("NewGCSBlobStore() error = %v", err)
+				}
+				defer func() { _ = store.Close() }()
 
-		if _, err := store.WriteObjectWithMetadata(context.Background(), bucket, "obj/key", "text/plain; charset=utf-8", []byte(payload)); err == nil {
-			t.Fatal("WriteObjectWithMetadata() succeeded with non-integer size, want error")
+				_, err = store.WriteObjectWithMetadata(context.Background(), bucket, "obj/key", "text/plain; charset=utf-8", []byte(payload))
+				if err == nil {
+					t.Fatalf("WriteObjectWithMetadata(size=%q) succeeded, want error", tc.size)
+				}
+				if got := uploadCalls.Load(); got != 1 {
+					t.Errorf("uploadCalls = %d, want 1", got)
+				}
+				if !strings.Contains(err.Error(), "parsing GCS upload response size: invalid integer") {
+					t.Errorf("error = %q, want substring %q", err.Error(), "parsing GCS upload response size: invalid integer")
+				}
+				var sizeErr *ObjectSizeMismatchError
+				if errors.As(err, &sizeErr) {
+					t.Errorf("error = %T (%v), must not unwrap as *ObjectSizeMismatchError", err, err)
+				}
+				if code, perm, op := ClassifyOffloadFailure(err); code != "unknown" || perm || op != OpUnknown {
+					t.Errorf("ClassifyOffloadFailure() = (%q, %v, %q), want (unknown, false, %q)", code, perm, op, OpUnknown)
+				}
+			})
 		}
 	})
 
@@ -577,10 +615,14 @@ func TestValidateBucketAndPrefixAndAuthorizer(t *testing.T) {
 
 	validPrefixes := []string{
 		"",
+		"/",
 		"otel-offload",
 		"custom-prefix",
 		"a/b/c",
 		"/trimmed/prefix/",
+		"Team A/logs",
+		"/Team A/logs/",
+		"prefix space",
 	}
 	memStore := NewMemoryBlobStore()
 	for _, p := range validPrefixes {
@@ -603,15 +645,24 @@ func TestValidateBucketAndPrefixAndAuthorizer(t *testing.T) {
 		"a/../b",
 		"a/./b",
 		"a//b",
-		"/",
+		"//",
 		"///",
+		"//a/b",
+		"a/b//",
+		"   ",
+		" / ",
+		"a/   /b",
 		"gs://bucket/prefix",
 		"prefix?x=1",
 		"prefix#frag",
+		"prefix%2fsub",
 		"prefix\\sub",
+		"prefix\ttab",
+		"prefix\rline",
 		"prefix\nline",
 		"prefix\x00null",
-		"prefix space",
+		"prefix\x7fdel",
+		"prefix\u0085nel",
 		"prefix\u00a0nbsp",
 	}
 	for _, p := range invalidPrefixes {
@@ -662,7 +713,6 @@ func TestOffloadBucketAndURLValidation(t *testing.T) {
 		"my-bucket?kmsKeyName=evil#frag",
 		"my-bucket#frag",
 		"my bucket",
-		" my-bucket ",
 		"my-bucket\nctrl",
 		"my-bucket\x00",
 		"My-Bucket",
@@ -681,18 +731,54 @@ func TestOffloadBucketAndURLValidation(t *testing.T) {
 
 	memStore := NewMemoryBlobStore()
 	for _, bucket := range invalidBuckets {
+		if err := ValidateBucket(bucket); !errors.Is(err, errInvalidOffloadBucket) {
+			t.Errorf("ValidateBucket(%q) = %v, want errInvalidOffloadBucket", bucket, err)
+		}
 		if _, err := New(memStore, Options{
 			Bucket:         bucket,
 			MinBytes:       16,
 			MaxObjectBytes: 64,
-		}); err == nil {
-			t.Errorf("New(Bucket=%q) succeeded, want validation error", bucket)
+		}); !errors.Is(err, errInvalidOffloadBucket) {
+			t.Errorf("New(Bucket=%q) error = %v, want errInvalidOffloadBucket", bucket, err)
 		}
-		if _, err := buildGCSUploadURL(defaultGCSEndpoint, bucket, "otel-offload/spans/2026-10-11/abc", ""); err == nil {
-			t.Errorf("buildGCSUploadURL(bucket=%q) succeeded, want validation error", bucket)
+		if _, err := buildGCSUploadURL(defaultGCSEndpoint, bucket, "otel-offload/spans/2026-10-11/abc", ""); !errors.Is(err, errInvalidOffloadBucket) {
+			t.Errorf("buildGCSUploadURL(bucket=%q) error = %v, want errInvalidOffloadBucket", bucket, err)
 		}
-		if _, err := buildGCSMetadataURL(defaultGCSEndpoint, bucket, "otel-offload/spans/2026-10-11/abc"); err == nil {
-			t.Errorf("buildGCSMetadataURL(bucket=%q) succeeded, want validation error", bucket)
+		if _, err := buildGCSMetadataURL(defaultGCSEndpoint, bucket, "otel-offload/spans/2026-10-11/abc"); !errors.Is(err, errInvalidOffloadBucket) {
+			t.Errorf("buildGCSMetadataURL(bucket=%q) error = %v, want errInvalidOffloadBucket", bucket, err)
+		}
+	}
+
+	// ValidateBucket and raw GCS URL builders stay strict on untrimmed whitespace,
+	// whereas New trims surrounding whitespace before validation.
+	for _, rawBucket := range []string{" my-bucket ", "my-bucket\n", "\tmy-bucket\r\n"} {
+		if err := ValidateBucket(rawBucket); !errors.Is(err, errInvalidOffloadBucket) {
+			t.Errorf("ValidateBucket(%q) = %v, want errInvalidOffloadBucket", rawBucket, err)
+		}
+		if _, err := buildGCSUploadURL(defaultGCSEndpoint, rawBucket, "otel-offload/spans/2026-10-11/abc", ""); !errors.Is(err, errInvalidOffloadBucket) {
+			t.Errorf("buildGCSUploadURL(bucket=%q) error = %v, want errInvalidOffloadBucket", rawBucket, err)
+		}
+		if _, err := buildGCSMetadataURL(defaultGCSEndpoint, rawBucket, "otel-offload/spans/2026-10-11/abc"); !errors.Is(err, errInvalidOffloadBucket) {
+			t.Errorf("buildGCSMetadataURL(bucket=%q) error = %v, want errInvalidOffloadBucket", rawBucket, err)
+		}
+		off, err := New(memStore, Options{
+			Bucket:         rawBucket,
+			MinBytes:       16,
+			MaxObjectBytes: 64,
+			Now:            func() time.Time { return fixedOffloadTime },
+		})
+		if err != nil {
+			t.Errorf("New(Bucket=%q) = %v, want trimmed bucket to succeed", rawBucket, err)
+			continue
+		}
+		sp := ptrace.NewSpan()
+		sp.Attributes().PutStr("prompt", strings.Repeat("Z", 32))
+		refs, err := off.OffloadSpan(context.Background(), sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		if err != nil || len(refs) != 1 {
+			t.Fatalf("OffloadSpan(Bucket=%q) = (%+v, %v), want 1 ref", rawBucket, refs, err)
+		}
+		if !strings.HasPrefix(refs[0].ObjectRef.URI, "gs://my-bucket/otel-offload/spans/") {
+			t.Errorf("OffloadSpan(Bucket=%q) URI = %q, want prefix gs://my-bucket/otel-offload/spans/", rawBucket, refs[0].ObjectRef.URI)
 		}
 	}
 
@@ -714,8 +800,8 @@ func TestOffloadBucketAndURLValidation(t *testing.T) {
 	defer func() { _ = store.Close() }()
 
 	_, err = store.WriteObjectWithMetadata(context.Background(), "my-bucket?kmsKeyName=evil#frag", "obj", "text/plain", []byte("hello"))
-	if err == nil {
-		t.Fatal("WriteObjectWithMetadata() succeeded with invalid bucket, want error")
+	if !errors.Is(err, errInvalidOffloadBucket) {
+		t.Fatalf("WriteObjectWithMetadata() error = %v, want errInvalidOffloadBucket", err)
 	}
 	if hits.Load() != 0 {
 		t.Errorf("HTTP server received %d requests for invalid bucket, want 0", hits.Load())
@@ -726,16 +812,22 @@ func TestOffloadBucketAndURLValidation(t *testing.T) {
 }
 
 type trackingCloserBlobStore struct {
+	writeCalls atomic.Int32
 	closeCalls atomic.Int32
+	closeErr   error
 }
 
 func (s *trackingCloserBlobStore) WriteObject(_ context.Context, _, _, _ string, _ []byte) (string, error) {
-	return "1", nil
+	if s.closeCalls.Load() > 0 {
+		return "", errors.New("write on closed store")
+	}
+	n := s.writeCalls.Add(1)
+	return fmt.Sprintf("%d", n), nil
 }
 
 func (s *trackingCloserBlobStore) Close() error {
 	s.closeCalls.Add(1)
-	return nil
+	return s.closeErr
 }
 
 type uncomparableFuncCloserStore struct {
@@ -770,37 +862,57 @@ func (s decoratedValueBlobStore) Close() error {
 	return nil
 }
 
+type nilSafeSliceBlobStore []string
+
+func (s nilSafeSliceBlobStore) WriteObject(_ context.Context, _, _, _ string, _ []byte) (string, error) {
+	return "1", nil
+}
+
 func TestOffloaderSetStoreAndCloseLifecycle(t *testing.T) {
-	t.Run("SetStore_closes_replaced_closer_and_skips_same_pointer", func(t *testing.T) {
+	t.Run("SetStore_replaces_without_closing_wrapped_or_replaced_store", func(t *testing.T) {
 		first := &trackingCloserBlobStore{}
 		second := &trackingCloserBlobStore{}
 		off, err := New(first, Options{
 			Bucket:         "lifecycle-bucket",
 			MinBytes:       16,
 			MaxObjectBytes: 64,
+			Now:            func() time.Time { return fixedOffloadTime },
 		})
 		if err != nil {
 			t.Fatalf("New() error = %v", err)
 		}
 
-		// Re-setting the exact same store pointer must not close it.
-		off.SetStore(first)
+		// Wrapping the live store in place via SetStore(&wrapper{inner: off.Store()})
+		// must NOT close the inner store.
+		var wrapperCloses atomic.Int32
+		off.SetStore(decoratedValueBlobStore{inner: off.Store(), closeCalls: &wrapperCloses})
 		if got := first.closeCalls.Load(); got != 0 {
-			t.Fatalf("SetStore(same) closeCalls = %d, want 0", got)
+			t.Fatalf("after wrapping Store(), first.closeCalls = %d, want 0", got)
+		}
+		sp := ptrace.NewSpan()
+		sp.Attributes().PutStr("prompt", strings.Repeat("W", 32))
+		if refs, err := off.OffloadSpan(context.Background(), sp, pcommon.NewResource(), pcommon.NewInstrumentationScope()); err != nil || len(refs) != 1 {
+			t.Fatalf("OffloadSpan() through wrapped store = (%+v, %v), want 1 ref", refs, err)
+		}
+		if got := first.writeCalls.Load(); got != 1 {
+			t.Fatalf("first.writeCalls through wrapper = %d, want 1", got)
 		}
 
-		// Replacing with a new store closes the old store once.
+		// Replacing with a new store detaches the previous store without closing it.
 		off.SetStore(second)
-		if got := first.closeCalls.Load(); got != 1 {
-			t.Fatalf("after SetStore(second), first.closeCalls = %d, want 1", got)
+		if got := wrapperCloses.Load(); got != 0 {
+			t.Fatalf("after SetStore(second), wrapperCloses = %d, want 0", got)
 		}
-		if got := second.closeCalls.Load(); got != 0 {
-			t.Fatalf("after SetStore(second), second.closeCalls = %d, want 0", got)
+		if got := first.closeCalls.Load(); got != 0 {
+			t.Fatalf("after SetStore(second), first.closeCalls = %d, want 0", got)
 		}
 
-		// Close detaches store so subsequent SetStore(nil) and Close() do not double-close.
+		// Close detaches and closes the currently active store exactly once.
 		if err := off.Close(); err != nil {
 			t.Fatalf("Close() error = %v", err)
+		}
+		if off.Store() != nil {
+			t.Fatalf("after Close(), Store() = %T(%v), want nil", off.Store(), off.Store())
 		}
 		if got := second.closeCalls.Load(); got != 1 {
 			t.Fatalf("after Close(), second.closeCalls = %d, want 1", got)
@@ -814,7 +926,7 @@ func TestOffloaderSetStoreAndCloseLifecycle(t *testing.T) {
 		}
 	})
 
-	t.Run("SetStore_handles_uncomparable_store_without_panic", func(t *testing.T) {
+	t.Run("SetStore_handles_uncomparable_store_without_panic_or_close", func(t *testing.T) {
 		var c1, c2 atomic.Int32
 		s1 := uncomparableFuncCloserStore{fn: func() {}, closeCalls: &c1}
 		s2 := uncomparableFuncCloserStore{fn: func() {}, closeCalls: &c2}
@@ -826,47 +938,24 @@ func TestOffloaderSetStoreAndCloseLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New() error = %v", err)
 		}
-		off.SetStore(s2)
-		if got := c1.Load(); got != 1 {
-			t.Fatalf("replaced uncomparable store closeCalls = %d, want 1", got)
-		}
-		off.SetStore(nil)
-		if got := c2.Load(); got != 1 {
-			t.Fatalf("cleared uncomparable store closeCalls = %d, want 1", got)
-		}
-	})
-
-	t.Run("SetStore_handles_value_struct_wrapping_uncomparable_store_without_panic", func(t *testing.T) {
-		var c1, c2 atomic.Int32
-		s1 := decoratedValueBlobStore{
-			inner:      uncomparableFuncCloserStore{fn: func() {}},
-			closeCalls: &c1,
-		}
-		s2 := decoratedValueBlobStore{
-			inner:      uncomparableFuncCloserStore{fn: func() {}},
-			closeCalls: &c2,
-		}
-		off, err := New(s1, Options{
-			Bucket:         "lifecycle-bucket",
-			MinBytes:       16,
-			MaxObjectBytes: 64,
-		})
-		if err != nil {
-			t.Fatalf("New() error = %v", err)
+		// Re-installing the same uncomparable store must neither panic nor close it.
+		off.SetStore(off.Store())
+		if got := c1.Load(); got != 0 {
+			t.Fatalf("after SetStore(off.Store()), c1 = %d, want 0", got)
 		}
 		off.SetStore(s2)
-		if got := c1.Load(); got != 1 {
-			t.Fatalf("replaced value-struct decorator closeCalls = %d, want 1", got)
+		if got := c1.Load(); got != 0 {
+			t.Fatalf("after SetStore(s2), c1 = %d, want 0", got)
 		}
 		if err := off.Close(); err != nil {
 			t.Fatalf("Close() error = %v", err)
 		}
 		if got := c2.Load(); got != 1 {
-			t.Fatalf("closed value-struct decorator closeCalls = %d, want 1", got)
+			t.Fatalf("after Close(), c2 = %d, want 1", got)
 		}
 	})
 
-	t.Run("New_and_SetStore_normalize_typed_nil_closer_store", func(t *testing.T) {
+	t.Run("New_and_SetStore_normalize_typed_nil_pointer_store_only", func(t *testing.T) {
 		var typedNil *trackingCloserBlobStore
 		off, err := New(typedNil, Options{
 			Bucket:         "lifecycle-bucket",
@@ -889,11 +978,130 @@ func TestOffloaderSetStoreAndCloseLifecycle(t *testing.T) {
 		if got := off.Store(); got != nil {
 			t.Fatalf("SetStore(typedNil).Store() = %T(%v), want nil", got, got)
 		}
-		if got := realStore.closeCalls.Load(); got != 1 {
-			t.Fatalf("realStore.closeCalls after SetStore(typedNil) = %d, want 1", got)
+		if got := realStore.closeCalls.Load(); got != 0 {
+			t.Fatalf("realStore.closeCalls after SetStore(typedNil) = %d, want 0", got)
 		}
 		if err := off.Close(); err != nil {
 			t.Fatalf("Close() after SetStore(typedNil) error = %v", err)
+		}
+
+		// Non-pointer nil-slice BlobStore with a valid value receiver must be preserved.
+		var nilSliceStore nilSafeSliceBlobStore
+		off.SetStore(nilSliceStore)
+		if got := off.Store(); got == nil {
+			t.Fatal("SetStore(nilSafeSliceBlobStore(nil)).Store() = nil, want non-nil value-receiver store")
+		}
+	})
+
+	t.Run("Close_invalidates_cache_so_reupload_runs_after_SetStore", func(t *testing.T) {
+		first := &trackingCloserBlobStore{}
+		second := &trackingCloserBlobStore{}
+		off, err := New(first, Options{
+			Bucket:         "lifecycle-bucket",
+			MinBytes:       16,
+			MaxObjectBytes: 64,
+			CacheSize:      8,
+			Now:            func() time.Time { return fixedOffloadTime },
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		payload := strings.Repeat("C", 32)
+
+		// First upload populates the generation cache; second upload hits cache.
+		var cacheKey string
+		for i := 0; i < 2; i++ {
+			sp := ptrace.NewSpan()
+			sp.Attributes().PutStr("prompt", payload)
+			refs, err := off.OffloadSpan(context.Background(), sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+			if err != nil || len(refs) != 1 {
+				t.Fatalf("attempt %d: OffloadSpan() = (%+v, %v), want 1 ref", i+1, refs, err)
+			}
+			cacheKey = strings.TrimPrefix(refs[0].ObjectRef.URI, "gs://")
+		}
+		if got := first.writeCalls.Load(); got != 1 {
+			t.Fatalf("first.writeCalls = %d, want 1 (second upload must hit LRU cache)", got)
+		}
+		if _, _, ok := off.cache.get(cacheKey); !ok {
+			t.Fatalf("generation cache missing %q before Close", cacheKey)
+		}
+
+		// Close closes first and immediately clears cached generations (prior to SetStore).
+		if err := off.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		if got := first.closeCalls.Load(); got != 1 {
+			t.Fatalf("first.closeCalls = %d, want 1", got)
+		}
+		if _, _, ok := off.cache.get(cacheKey); ok {
+			t.Fatalf("generation cache still contains %q after Close", cacheKey)
+		}
+
+		// After installing a new store, uploading the same payload must write to second.
+		off.SetStore(second)
+		sp := ptrace.NewSpan()
+		sp.Attributes().PutStr("prompt", payload)
+		if refs, err := off.OffloadSpan(context.Background(), sp, pcommon.NewResource(), pcommon.NewInstrumentationScope()); err != nil || len(refs) != 1 {
+			t.Fatalf("OffloadSpan() after Close+SetStore = (%+v, %v), want 1 ref", refs, err)
+		}
+		if got := second.writeCalls.Load(); got != 1 {
+			t.Fatalf("second.writeCalls = %d, want 1 (cache must be invalidated on Close)", got)
+		}
+	})
+
+	t.Run("Close_propagates_error_and_detaches_store", func(t *testing.T) {
+		wantErr := errors.New("close boom")
+		failing := &trackingCloserBlobStore{closeErr: wantErr}
+		off, err := New(failing, Options{
+			Bucket:         "lifecycle-bucket",
+			MinBytes:       16,
+			MaxObjectBytes: 64,
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		if err := off.Close(); !errors.Is(err, wantErr) {
+			t.Fatalf("first Close() error = %v, want %v", err, wantErr)
+		}
+		if got := failing.closeCalls.Load(); got != 1 {
+			t.Fatalf("failing.closeCalls after first Close() = %d, want 1", got)
+		}
+		if got := off.Store(); got != nil {
+			t.Fatalf("Store() after failed Close() = %T(%v), want nil", got, got)
+		}
+		if err := off.Close(); err != nil {
+			t.Fatalf("second Close() error = %v, want nil after detach", err)
+		}
+		if got := failing.closeCalls.Load(); got != 1 {
+			t.Fatalf("failing.closeCalls after second Close() = %d, want 1", got)
+		}
+	})
+
+	t.Run("concurrent_SetStore_Store_and_Close_race_safe", func(t *testing.T) {
+		off, err := New(&trackingCloserBlobStore{}, Options{
+			Bucket:         "lifecycle-bucket",
+			MinBytes:       16,
+			MaxObjectBytes: 64,
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 50; i++ {
+					off.SetStore(&trackingCloserBlobStore{})
+					_ = off.Store()
+					_ = off.Close()
+				}
+			}()
+		}
+		wg.Wait()
+		if err := off.Close(); err != nil {
+			t.Fatalf("final Close() error = %v", err)
 		}
 	})
 }
@@ -960,6 +1168,110 @@ func TestGCSURLBuildersRejectInvalidObjectNames(t *testing.T) {
 				if !perm || code != "invalid_argument" || op != OpMetadataGet {
 					t.Fatalf("metadata ClassifyOffloadFailure(%v) = (%q, %v, %q), want (invalid_argument, true, metadata_get)", err, code, perm, op)
 				}
+			}
+		})
+	}
+}
+
+func TestPrefixObjectKeysAndGCSURLEscaping(t *testing.T) {
+	payload := strings.Repeat("S", 48)
+	sum := md5.Sum([]byte(payload))
+	wantMD5B64 := base64.StdEncoding.EncodeToString(sum[:])
+
+	for _, tc := range []struct {
+		name           string
+		bucket         string
+		wantBucket     string
+		prefix         string
+		wantKeyPrefix  string
+		wantURIEscaped string
+	}{
+		{
+			name:          "empty_prefix_uses_default_otel_offload",
+			bucket:        "my-bucket",
+			wantBucket:    "my-bucket",
+			prefix:        "",
+			wantKeyPrefix: "otel-offload/spans/2026-10-11/",
+		},
+		{
+			name:          "single_slash_writes_at_bucket_root",
+			bucket:        "my-bucket",
+			wantBucket:    "my-bucket",
+			prefix:        "/",
+			wantKeyPrefix: "spans/2026-10-11/",
+		},
+		{
+			name:           "interior_space_preserved_and_url_encoded",
+			bucket:         "my-bucket\n",
+			wantBucket:     "my-bucket",
+			prefix:         "Team A/logs",
+			wantKeyPrefix:  "Team A/logs/spans/2026-10-11/",
+			wantURIEscaped: "Team%20A%2Flogs%2Fspans%2F2026-10-11%2F",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotUploadName, gotMetaRawPath string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/upload/storage/v1/b/"+tc.wantBucket+"/o":
+					gotUploadName = r.URL.Query().Get("name")
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_, _ = w.Write([]byte(`{"error":{"code":412,"message":"Precondition Failed"}}`))
+				case r.Method == http.MethodGet && strings.HasPrefix(r.URL.EscapedPath(), "/storage/v1/b/"+tc.wantBucket+"/o/"):
+					gotMetaRawPath = r.URL.EscapedPath()
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]string{
+						"generation":  "4242",
+						"size":        fmt.Sprintf("%d", len(payload)),
+						"contentType": "text/plain; charset=utf-8",
+						"md5Hash":     wantMD5B64,
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			store, err := NewGCSBlobStore(
+				context.Background(),
+				option.WithEndpoint(srv.URL),
+				option.WithoutAuthentication(),
+			)
+			if err != nil {
+				t.Fatalf("NewGCSBlobStore() error = %v", err)
+			}
+			defer func() { _ = store.Close() }()
+
+			off, err := New(store, Options{
+				Bucket:         tc.bucket,
+				Prefix:         tc.prefix,
+				MinBytes:       16,
+				MaxObjectBytes: 512,
+				CacheSize:      8,
+				Now:            func() time.Time { return fixedOffloadTime },
+			})
+			if err != nil {
+				t.Fatalf("New(Bucket=%q, Prefix=%q) error = %v", tc.bucket, tc.prefix, err)
+			}
+
+			sp := ptrace.NewSpan()
+			sp.Attributes().PutStr("prompt", payload)
+			refs, err := off.OffloadSpan(context.Background(), sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+			if err != nil || len(refs) != 1 {
+				t.Fatalf("OffloadSpan() = (%+v, %v), want 1 ref", refs, err)
+			}
+			wantURIPrefix := "gs://" + tc.wantBucket + "/" + tc.wantKeyPrefix
+			if !strings.HasPrefix(refs[0].ObjectRef.URI, wantURIPrefix) {
+				t.Errorf("URI = %q, want prefix %q", refs[0].ObjectRef.URI, wantURIPrefix)
+			}
+			if !strings.HasPrefix(gotUploadName, tc.wantKeyPrefix) {
+				t.Errorf("upload query name = %q, want prefix %q", gotUploadName, tc.wantKeyPrefix)
+			}
+			if tc.prefix == "/" && strings.HasPrefix(gotUploadName, defaultPrefix+"/") {
+				t.Errorf("single slash prefix fell back to default prefix: %q", gotUploadName)
+			}
+			if tc.wantURIEscaped != "" && !strings.Contains(gotMetaRawPath, tc.wantURIEscaped) {
+				t.Errorf("metadata EscapedPath = %q, want substring %q", gotMetaRawPath, tc.wantURIEscaped)
 			}
 		})
 	}

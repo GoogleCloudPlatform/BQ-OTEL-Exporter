@@ -624,29 +624,34 @@ func ValidateBucket(bucket string) error {
 }
 
 // ValidatePrefix verifies an optional object-key prefix for offload paths. An
-// empty prefix is valid and selects the default prefix. Non-empty prefixes
-// must not contain whitespace, control characters, URI schemes, backslashes,
-// query/fragment delimiters, empty interior segments, or dot traversal
-// segments ("." or "..").
+// empty prefix is valid and selects the default prefix; a single "/" selects
+// the bucket root. Non-empty prefixes allow ordinary interior ASCII spaces
+// (for example, "Team A/logs") and must not contain control characters,
+// non-ASCII-space whitespace, URI schemes, backslashes, percent signs,
+// query/fragment delimiters, consecutive slashes, whitespace-only segments, or
+// dot traversal segments ("." or "..").
 func ValidatePrefix(prefix string) error {
-	if prefix == "" {
+	if prefix == "" || prefix == "/" {
 		return nil
 	}
-	if strings.Contains(prefix, "://") || strings.ContainsAny(prefix, `\?#`) {
-		return errors.New("offload prefix must not contain URI schemes, backslashes, or query/fragment delimiters")
+	if strings.Contains(prefix, "://") || strings.ContainsAny(prefix, `\?#%`) {
+		return errors.New("offload prefix must not contain URI schemes, backslashes, percent signs, or query/fragment delimiters")
 	}
 	for _, r := range prefix {
-		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
-			return errors.New("offload prefix must not contain whitespace or control characters")
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ') {
+			return errors.New("offload prefix must not contain control characters or non-space whitespace")
 		}
+	}
+	if strings.Contains(prefix, "//") {
+		return errors.New("offload prefix must not contain empty path segments")
 	}
 	trimmed := strings.Trim(prefix, "/")
 	if trimmed == "" {
 		return errors.New("offload prefix must contain at least one path segment")
 	}
 	for _, seg := range strings.Split(trimmed, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return errors.New("offload prefix must not contain empty or dot path segments")
+		if seg == "" || strings.TrimSpace(seg) == "" || seg == "." || seg == ".." {
+			return errors.New("offload prefix must not contain empty, whitespace-only, or dot path segments")
 		}
 	}
 	return nil
@@ -1450,7 +1455,8 @@ type Offloader struct {
 
 // New constructs an Offloader for the given BlobStore and options.
 func New(store BlobStore, opts Options) (*Offloader, error) {
-	if err := ValidateBucket(opts.Bucket); err != nil {
+	bucket := strings.TrimSpace(opts.Bucket)
+	if err := ValidateBucket(bucket); err != nil {
 		return nil, err
 	}
 	if err := ValidatePrefix(opts.Prefix); err != nil {
@@ -1487,7 +1493,7 @@ func New(store BlobStore, opts Options) (*Offloader, error) {
 	}
 	return &Offloader{
 		store:          normalizeBlobStore(store),
-		bucket:         opts.Bucket,
+		bucket:         bucket,
 		prefix:         prefix,
 		authorizer:     opts.Authorizer,
 		minBytes:       opts.MinBytes,
@@ -1514,7 +1520,7 @@ func normalizeBlobStore(store BlobStore) BlobStore {
 	}
 	v := reflect.ValueOf(store)
 	switch v.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+	case reflect.Interface, reflect.Pointer:
 		if v.IsNil() {
 			return nil
 		}
@@ -1522,35 +1528,21 @@ func normalizeBlobStore(store BlobStore) BlobStore {
 	return store
 }
 
-func sameBlobStore(a, b BlobStore) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
-	if va.Type() != vb.Type() || !va.Comparable() || !vb.Comparable() {
-		return false
-	}
-	return a == b
-}
-
-// SetStore replaces the underlying BlobStore in a thread-safe manner, clears
-// any cached object generations from the previous store, and closes the
-// replaced store if it implements io.Closer and is distinct from store.
+// SetStore replaces the underlying BlobStore in a thread-safe manner and clears
+// any cached object generations from the previous store. SetStore does not
+// close the previously installed store because callers may wrap and retain it
+// (for example, installing a decorator around Store()); callers that discard a
+// replaced store are responsible for closing it. Offloader.Close closes the
+// currently active store.
 func (o *Offloader) SetStore(store BlobStore) {
 	if o == nil {
 		return
 	}
 	store = normalizeBlobStore(store)
 	o.mu.Lock()
-	prev := o.store
 	o.store = store
 	o.mu.Unlock()
 	o.cache.clear()
-	if prev != nil && !sameBlobStore(prev, store) {
-		if closer, ok := prev.(io.Closer); ok {
-			_ = closer.Close()
-		}
-	}
 }
 
 // Store returns the currently configured BlobStore.
@@ -1563,9 +1555,9 @@ func (o *Offloader) Store() BlobStore {
 	return o.store
 }
 
-// Close detaches and closes the underlying BlobStore if it implements
-// io.Closer, clearing cached object generations so subsequent Close or
-// SetStore(nil) calls do not close the same store twice.
+// Close detaches and closes the currently active BlobStore if it implements
+// io.Closer, clearing cached object generations so subsequent Close calls do
+// not close the same store twice or reuse stale cache entries.
 func (o *Offloader) Close() error {
 	if o == nil {
 		return nil

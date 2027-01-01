@@ -115,12 +115,18 @@ func TestNewValidation(t *testing.T) {
 	store := NewMemoryBlobStore()
 	if _, err := New(store, Options{MinBytes: 10, MaxObjectBytes: 20}); err == nil {
 		t.Fatal("expected error for empty bucket")
+	} else if !errors.Is(err, errInvalidOffloadBucket) {
+		t.Fatalf("empty bucket error = %v, want errInvalidOffloadBucket", err)
 	}
-	if _, err := New(store, Options{Bucket: "b", MinBytes: 0, MaxObjectBytes: 20}); err == nil {
+	if _, err := New(store, Options{Bucket: "test-bucket", MinBytes: 0, MaxObjectBytes: 20}); err == nil {
 		t.Fatal("expected error for non-positive min_bytes")
+	} else if !strings.Contains(err.Error(), "min_bytes") {
+		t.Fatalf("non-positive min_bytes error = %v, want substring %q", err, "min_bytes")
 	}
-	if _, err := New(store, Options{Bucket: "b", MinBytes: 30, MaxObjectBytes: 20}); err == nil {
+	if _, err := New(store, Options{Bucket: "test-bucket", MinBytes: 30, MaxObjectBytes: 20}); err == nil {
 		t.Fatal("expected error when max_object_bytes < min_bytes")
+	} else if !strings.Contains(err.Error(), "max_object_bytes") {
+		t.Fatalf("max_object_bytes < min_bytes error = %v, want substring %q", err, "max_object_bytes")
 	}
 }
 

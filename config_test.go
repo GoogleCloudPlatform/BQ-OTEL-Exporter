@@ -27,9 +27,12 @@ import (
 	"go.opentelemetry.io/collector/config/configtls"
 	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/confmap/confmaptest"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 	"gopkg.in/yaml.v3"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/metadata"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
@@ -3212,6 +3215,135 @@ func TestConfigValidate_LimitsOnOversize(t *testing.T) {
 			err := cfg.Validate()
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "on_oversize")
+		})
+	}
+}
+
+func TestConfigValidate_OffloadBucketAndPrefixEndToEnd(t *testing.T) {
+	fixedTime := time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name          string
+		bucket        string
+		prefix        string
+		wantURIPrefix string
+	}{
+		{
+			name:          "interior_space_prefix_and_trimmed_bucket",
+			bucket:        "my-bucket\n",
+			prefix:        "Team A/logs",
+			wantURIPrefix: "gs://my-bucket/Team A/logs/spans/2026-10-11/",
+		},
+		{
+			name:          "single_slash_prefix_writes_at_bucket_root",
+			bucket:        "my-bucket",
+			prefix:        "/",
+			wantURIPrefix: "gs://my-bucket/spans/2026-10-11/",
+		},
+		{
+			name:          "empty_prefix_uses_default_otel_offload",
+			bucket:        "my-bucket",
+			prefix:        "",
+			wantURIPrefix: "gs://my-bucket/otel-offload/spans/2026-10-11/",
+		},
+	} {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.Offload.Enabled = true
+			cfg.Offload.Bucket = tc.bucket
+			cfg.Offload.Prefix = tc.prefix
+			require.NoError(t, cfg.Validate())
+
+			store := offload.NewMemoryBlobStore()
+			off, err := offload.New(store, offload.Options{
+				Bucket:         cfg.Offload.Bucket,
+				Prefix:         cfg.Offload.Prefix,
+				MinBytes:       16,
+				MaxObjectBytes: 512,
+				CacheSize:      8,
+				Now:            func() time.Time { return fixedTime },
+			})
+			require.NoError(t, err)
+
+			sp := ptrace.NewSpan()
+			sp.Attributes().PutStr("prompt", strings.Repeat("P", 48))
+			refs, err := off.OffloadSpan(context.Background(), sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+			require.NoError(t, err)
+			require.Len(t, refs, 1)
+			assert.True(t, strings.HasPrefix(refs[0].ObjectRef.URI, tc.wantURIPrefix), "URI=%q want prefix %q", refs[0].ObjectRef.URI, tc.wantURIPrefix)
+			if tc.prefix == "/" {
+				assert.NotContains(t, refs[0].ObjectRef.URI, "/otel-offload/")
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		bucket string
+	}{
+		{name: "gs_scheme", bucket: "gs://my-bucket"},
+		{name: "uppercase", bucket: "My-Bucket"},
+		{name: "too_short", bucket: "ab"},
+		{name: "consecutive_dots", bucket: "my..bucket"},
+		{name: "ipv4_address", bucket: "192.168.5.4"},
+		{name: "query_injection", bucket: "my-bucket?kmsKeyName=evil"},
+		{name: "fragment_injection", bucket: "my-bucket#frag"},
+		{name: "interior_space", bucket: "my bucket"},
+		{name: "interior_newline", bucket: "my-bucket\nctrl"},
+	} {
+		t.Run("invalid_bucket/"+tc.name, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.Offload.Enabled = true
+			cfg.Offload.Bucket = tc.bucket
+			err := cfg.Validate()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "offload.bucket")
+
+			_, newErr := offload.New(offload.NewMemoryBlobStore(), offload.Options{
+				Bucket:         cfg.Offload.Bucket,
+				MinBytes:       16,
+				MaxObjectBytes: 64,
+			})
+			require.Error(t, newErr)
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		prefix string
+	}{
+		{name: "double_slash", prefix: "//"},
+		{name: "triple_slash", prefix: "///"},
+		{name: "empty_interior_segment", prefix: "a//b"},
+		{name: "parent_traversal", prefix: "../x"},
+		{name: "dot_segment", prefix: "a/./b"},
+		{name: "query_delim", prefix: "a?b"},
+		{name: "fragment_delim", prefix: "a#b"},
+		{name: "percent_delim", prefix: "prefix%2fsub"},
+		{name: "backslash", prefix: `a\b`},
+		{name: "tab_char", prefix: "a\tb"},
+		{name: "newline_char", prefix: "a\nb"},
+		{name: "nbsp_char", prefix: "a\u00a0b"},
+		{name: "spaces_only", prefix: "   "},
+		{name: "spaces_around_slash", prefix: " / "},
+		{name: "uri_scheme", prefix: "gs://my-bucket"},
+	} {
+		t.Run("invalid_prefix/"+tc.name, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.Offload.Enabled = true
+			cfg.Offload.Bucket = "my-bucket"
+			cfg.Offload.Prefix = tc.prefix
+			err := cfg.Validate()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "offload.prefix")
+
+			_, newErr := offload.New(offload.NewMemoryBlobStore(), offload.Options{
+				Bucket:         cfg.Offload.Bucket,
+				Prefix:         cfg.Offload.Prefix,
+				MinBytes:       16,
+				MaxObjectBytes: 64,
+			})
+			require.Error(t, newErr)
 		})
 	}
 }
