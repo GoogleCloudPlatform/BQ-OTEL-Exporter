@@ -1103,6 +1103,137 @@ geomean,1.000e-05,,1.005e-05
 `,
 			wantErr: "expected 7 CSV columns",
 		},
+		{
+			name: "non_empty_rec0_on_column_header",
+			csv: `goos: linux
+BENCH,direct,,routing_disabled,,,
+,sec/op,CI,sec/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6
+`,
+			wantErr: "unexpected or malformed benchstat CSV header",
+		},
+		{
+			name: "whitespace_rec0_on_column_header",
+			csv: "goos: linux\n" +
+				" ,direct,,routing_disabled,,,\n" +
+				",sec/op,CI,sec/op,CI,vs base,P\n" +
+				"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n",
+			wantErr: "unexpected or malformed benchstat CSV header",
+		},
+		{
+			name: "whitespace_rec0_on_back_to_back_column_header",
+			csv: "goos: linux\n" +
+				",direct,,routing_disabled,,,\n" +
+				",sec/op,CI,sec/op,CI,vs base,P\n" +
+				"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n" +
+				" ,direct,,routing_disabled,,,\n" +
+				",allocs/op,CI,allocs/op,CI,vs base,P\n" +
+				"SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6\n",
+			wantErr: "unexpected or malformed benchstat CSV header",
+		},
+		{
+			name: "empty_rec1_on_column_header",
+			csv: `goos: linux
+,,,routing_disabled,,,
+,sec/op,CI,sec/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6
+`,
+			wantErr: "unexpected or malformed benchstat CSV header",
+		},
+		{
+			name: "whitespace_rec1_on_column_header",
+			csv: "goos: linux\n" +
+				",  ,,routing_disabled,,,\n" +
+				",sec/op,CI,sec/op,CI,vs base,P\n" +
+				"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n",
+			wantErr: "unexpected or malformed benchstat CSV header",
+		},
+		{
+			name: "empty_rec3_on_column_header",
+			csv: `goos: linux
+,direct,,,,,
+,sec/op,CI,sec/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6
+`,
+			wantErr: "unexpected or malformed benchstat CSV header",
+		},
+		{
+			name: "whitespace_rec3_on_column_header",
+			csv: "goos: linux\n" +
+				",direct,,  ,,,\n" +
+				",sec/op,CI,sec/op,CI,vs base,P\n" +
+				"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n",
+			wantErr: "unexpected or malformed benchstat CSV header",
+		},
+		{
+			name: "non_empty_rec0_on_unit_header",
+			csv: `goos: linux
+,direct,,routing_disabled,,,
+name,sec/op,CI,sec/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6
+`,
+			wantErr: "unrecognized benchstat unit header",
+		},
+		{
+			name: "whitespace_rec0_on_unit_header",
+			csv: "goos: linux\n" +
+				",direct,,routing_disabled,,,\n" +
+				" ,sec/op,CI,sec/op,CI,vs base,P\n" +
+				"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n",
+			wantErr: "unrecognized benchstat unit header",
+		},
+		{
+			name: "bad_rec2_only_on_unit_header",
+			csv: `goos: linux
+,direct,,routing_disabled,,,
+,sec/op,+-CI,sec/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6
+`,
+			wantErr: "unrecognized benchstat unit header",
+		},
+		{
+			name: "bad_rec4_only_on_unit_header",
+			csv: `goos: linux
+,direct,,routing_disabled,,,
+,sec/op,CI,sec/op,+-CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6
+`,
+			wantErr: "unrecognized benchstat unit header",
+		},
+		{
+			name: "bad_rec6_on_unit_header",
+			csv: `goos: linux
+,direct,,routing_disabled,,,
+,sec/op,CI,sec/op,CI,vs base,p-value
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6
+`,
+			wantErr: "unrecognized benchstat unit header",
+		},
+		{
+			name: "non_7_column_unit_header",
+			csv: `goos: linux
+,direct,,routing_disabled,,,
+,sec/op,CI,sec/op,CI,vs base
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6
+`,
+			wantErr: "unrecognized benchstat unit header",
+		},
+		{
+			name: "whitespace_only_unit_headers",
+			csv: "goos: linux\n" +
+				",direct,,routing_disabled,,,\n" +
+				",  ,CI,  ,CI,vs base,P\n" +
+				"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n",
+			wantErr: "mismatched CSV unit headers",
+		},
+		{
+			name: "dangling_column_header_before_whitespace_only_separator",
+			csv: "goos: linux\n" +
+				",direct,,routing_disabled,,,\n" +
+				"   \n" +
+				validPrefix,
+			wantErr: "column header not followed by benchstat unit header",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1420,6 +1551,78 @@ SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
 				name: "timing_nan_cand",
 				rows: []benchRow{
 					func() benchRow { r := validTiming; r.candVal = math.NaN(); return r }(),
+					validAlloc,
+				},
+				wantErr: "non-positive or non-finite sec/op candidate median",
+			},
+			{
+				name: "timing_nan_base",
+				rows: []benchRow{
+					func() benchRow { r := validTiming; r.baseVal = math.NaN(); return r }(),
+					validAlloc,
+				},
+				wantErr: "non-positive or non-finite sec/op base median",
+			},
+			{
+				name: "timing_pos_inf_base",
+				rows: []benchRow{
+					func() benchRow { r := validTiming; r.baseVal = math.Inf(1); return r }(),
+					validAlloc,
+				},
+				wantErr: "non-positive or non-finite sec/op base median",
+			},
+			{
+				name: "timing_neg_inf_base",
+				rows: []benchRow{
+					func() benchRow { r := validTiming; r.baseVal = math.Inf(-1); return r }(),
+					validAlloc,
+				},
+				wantErr: "non-positive or non-finite sec/op base median",
+			},
+			{
+				name: "timing_pos_inf_cand",
+				rows: []benchRow{
+					func() benchRow { r := validTiming; r.candVal = math.Inf(1); return r }(),
+					validAlloc,
+				},
+				wantErr: "non-positive or non-finite sec/op candidate median",
+			},
+			{
+				name: "timing_neg_inf_cand",
+				rows: []benchRow{
+					func() benchRow { r := validTiming; r.candVal = math.Inf(-1); return r }(),
+					validAlloc,
+				},
+				wantErr: "non-positive or non-finite sec/op candidate median",
+			},
+			{
+				name: "timing_negative_base",
+				rows: []benchRow{
+					func() benchRow { r := validTiming; r.baseVal = -1e-5; return r }(),
+					validAlloc,
+				},
+				wantErr: "non-positive or non-finite sec/op base median",
+			},
+			{
+				name: "timing_zero_cand",
+				rows: []benchRow{
+					func() benchRow { r := validTiming; r.candVal = 0; return r }(),
+					validAlloc,
+				},
+				wantErr: "non-positive or non-finite sec/op candidate median",
+			},
+			{
+				name: "timing_neg_zero_base",
+				rows: []benchRow{
+					func() benchRow { r := validTiming; r.baseVal = math.Copysign(0, -1); return r }(),
+					validAlloc,
+				},
+				wantErr: "non-positive or non-finite sec/op base median",
+			},
+			{
+				name: "timing_neg_zero_cand",
+				rows: []benchRow{
+					func() benchRow { r := validTiming; r.candVal = math.Copysign(0, -1); return r }(),
 					validAlloc,
 				},
 				wantErr: "non-positive or non-finite sec/op candidate median",
@@ -1928,6 +2131,38 @@ geomean                                           10.00         60.00       +500
 			name: "metadata_leading_whitespace",
 			csv:  "  pkg: example.com/indented\n" + validPrefix,
 		},
+		{
+			name: "metadata_nul_control_rune_in_key",
+			csv:  "go\x00os: linux\n" + validPrefix,
+		},
+		{
+			name: "metadata_del_control_rune_in_key",
+			csv:  "go\x7fos: linux\n" + validPrefix,
+		},
+		{
+			name: "metadata_nul_control_rune_in_value",
+			csv:  "pkg: example.com/\x00pkgA\n" + validPrefix,
+		},
+		{
+			name: "metadata_esc_control_rune_in_value",
+			csv:  "pkg: example.com/pkgA\x1b[31m\n" + validPrefix,
+		},
+		{
+			name: "metadata_del_control_rune_in_value",
+			csv:  "pkg: example.com/pkgA\x7f\n" + validPrefix,
+		},
+		{
+			name: "metadata_c1_control_rune_in_value",
+			csv:  "pkg: example.com/pkgA\u0085\n" + validPrefix,
+		},
+		{
+			name: "metadata_vtab_control_rune_in_value",
+			csv:  "pkg: example.com/pkgA\v\n" + validPrefix,
+		},
+		{
+			name: "metadata_formfeed_control_rune_in_value",
+			csv:  "pkg: example.com/pkgA\f\n" + validPrefix,
+		},
 	}
 
 	for _, tc := range badCases {
@@ -2046,6 +2281,15 @@ SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
 ,B/op,CI,B/op,CI,vs base,P
 geomean,,,0,,?,
 `,
+		},
+		{
+			name: "empty_table_before_whitespace_only_separator",
+			csv: "goos: linux\n" +
+				"pkg: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter\n" +
+				",direct,,routing_disabled,,,\n" +
+				",B/op,CI,B/op,CI,vs base,P\n" +
+				"   \n" +
+				validPrefix,
 		},
 	}
 
@@ -2530,5 +2774,508 @@ SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.5
 		require.NoError(t, err)
 		require.Len(t, rows, 1)
 		assert.Empty(t, rows[0].pkg)
+	})
+}
+
+func TestBenchgateRejectsEmbeddedNewlinesInCSVFields(t *testing.T) {
+	t.Parallel()
+
+	const validBody = `,direct,,routing_disabled,,,
+,sec/op,CI,sec/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6
+
+,direct,,routing_disabled,,,
+,allocs/op,CI,allocs/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
+`
+
+	badCases := []struct {
+		name string
+		csv  string
+	}{
+		{
+			name: "quoted_metadata_embedded_lf",
+			csv:  "\"pkg: example.com/pkgA\nfake: line\"\n" + validBody,
+		},
+		{
+			name: "quoted_metadata_embedded_cr",
+			csv:  "\"pkg: example.com/pkgA\rfake: line\"\n" + validBody,
+		},
+		{
+			name: "quoted_metadata_embedded_crlf",
+			csv:  "\"pkg: example.com/pkgA\r\nfake: line\"\n" + validBody,
+		},
+		{
+			name: "quoted_whitespace_only_embedded_lf",
+			csv:  "goos: linux\n\" \n \"\n" + validBody,
+		},
+		{
+			name: "quoted_benchmark_name_embedded_lf",
+			csv: "goos: linux\n" +
+				"pkg: example.com/pkgA\n" +
+				",direct,,routing_disabled,,,\n" +
+				",sec/op,CI,sec/op,CI,vs base,P\n" +
+				"\"SingleDestinationRoutingDisabled/signal=traces-24\nInjected\",1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n",
+		},
+		{
+			name: "quoted_benchmark_name_embedded_cr",
+			csv: "goos: linux\n" +
+				"pkg: example.com/pkgA\n" +
+				",direct,,routing_disabled,,,\n" +
+				",sec/op,CI,sec/op,CI,vs base,P\n" +
+				"\"SingleDestinationRoutingDisabled/signal=traces-24\rInjected\",1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n",
+		},
+		{
+			name: "quoted_column_header_embedded_lf",
+			csv: "goos: linux\n" +
+				",\"direct\n\",,routing_disabled,,,\n" +
+				",sec/op,CI,sec/op,CI,vs base,P\n" +
+				"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n",
+		},
+		{
+			name: "quoted_unit_header_embedded_lf",
+			csv: "goos: linux\n" +
+				",direct,,routing_disabled,,,\n" +
+				",\"sec/op\n\",CI,sec/op,CI,vs base,P\n" +
+				"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n",
+		},
+		{
+			name: "quoted_ci_cell_embedded_cr",
+			csv: "goos: linux\n" +
+				",direct,,routing_disabled,,,\n" +
+				",sec/op,CI,sec/op,CI,vs base,P\n" +
+				"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,\"0%\r\",1.005e-05,0%,+0.50%,p=0.004 n=6\n",
+		},
+		{
+			name: "quoted_p_cell_embedded_lf",
+			csv: "goos: linux\n" +
+				",direct,,routing_disabled,,,\n" +
+				",sec/op,CI,sec/op,CI,vs base,P\n" +
+				"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,\"p=0.004\nn=6\"\n",
+		},
+		{
+			name: "quoted_geomean_cell_embedded_lf",
+			csv: "goos: linux\n" +
+				",direct,,routing_disabled,,,\n" +
+				",sec/op,CI,sec/op,CI,vs base,P\n" +
+				"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n" +
+				"geomean,1.000e-05,,\"1.005e-05\n\",,+0.50%,\n",
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rows, err := parseBenchstatCSV(strings.NewReader(tc.csv))
+			require.Error(t, err, "expected parse error for %s, got rows=%+v", tc.name, rows)
+			assert.Contains(t, err.Error(), "embedded newline")
+
+			for _, warnOnly := range []bool{false, true} {
+				args := []string{"-min-samples=6", "-min-benchmarks=1"}
+				if warnOnly {
+					args = append(args, "-timing-warn-only=true")
+				}
+				code, _, stderr := runGate(t, tc.csv, args...)
+				assert.Equal(t, exitErr, code, "warnOnly=%v stderr=%s", warnOnly, stderr)
+				assert.Contains(t, stderr, "embedded newline")
+			}
+		})
+	}
+
+	t.Run("crlf_line_endings_still_pass", func(t *testing.T) {
+		t.Parallel()
+
+		crlfCSV := strings.ReplaceAll("goos: linux\npkg: example.com/pkgA\n"+validBody, "\n", "\r\n")
+		rows, err := parseBenchstatCSV(strings.NewReader(crlfCSV))
+		require.NoError(t, err)
+		require.Len(t, rows, 2)
+		assert.Equal(t, "example.com/pkgA", rows[0].pkg)
+		assert.Equal(t, "example.com/pkgA", rows[1].pkg)
+
+		code, stdout, stderr := runGate(t, crlfCSV, "-min-samples=6", "-min-benchmarks=1")
+		assert.Equal(t, exitOK, code, "stdout=%s stderr=%s", stdout, stderr)
+		assert.Contains(t, stdout, "benchgate: PASS:")
+		assert.Empty(t, stderr)
+	})
+}
+
+func TestParseMetadataLinePreservesTrailingWhitespaceAndRejectsControls(t *testing.T) {
+	t.Parallel()
+
+	t.Run("direct_parseMetadataLine_cases", func(t *testing.T) {
+		t.Parallel()
+
+		validCases := []struct {
+			raw     string
+			wantKey string
+			wantVal string
+		}{
+			{raw: "pkg:", wantKey: "pkg", wantVal: ""},
+			{raw: "pkg: ", wantKey: "pkg", wantVal: ""},
+			{raw: "pkg:\t\t ", wantKey: "pkg", wantVal: ""},
+			{raw: "pkg: example.com/pkgA", wantKey: "pkg", wantVal: "example.com/pkgA"},
+			{raw: "pkg: example.com/pkgA ", wantKey: "pkg", wantVal: "example.com/pkgA "},
+			{raw: "pkg: \t example.com/pkgA  ", wantKey: "pkg", wantVal: "example.com/pkgA  "},
+			{raw: "cpu: Xeon1\t", wantKey: "cpu", wantVal: "Xeon1\t"},
+			{raw: "cpu:\tIntel\tXeon ", wantKey: "cpu", wantVal: "Intel\tXeon "},
+		}
+		for _, tc := range validCases {
+			key, val, ok := parseMetadataLine(tc.raw)
+			require.True(t, ok, "raw=%q should parse as metadata", tc.raw)
+			assert.Equal(t, tc.wantKey, key, "raw=%q", tc.raw)
+			assert.Equal(t, tc.wantVal, val, "raw=%q", tc.raw)
+		}
+
+		invalidCases := []string{
+			"go\x00os: linux",
+			"go\x1bos: linux",
+			"go\x7fos: linux",
+			"pkg: example.com/\x00pkgA",
+			"pkg: example.com/pkgA\x07",
+			"pkg: example.com/pkgA\v",
+			"pkg: example.com/pkgA\f",
+			"pkg: example.com/pkgA\r",
+			"pkg: example.com/pkgA\n",
+			"pkg: example.com/pkgA\x1b",
+			"pkg: example.com/pkgA\x7f",
+			"pkg: example.com/pkgA\u0085",
+		}
+		for _, raw := range invalidCases {
+			_, _, ok := parseMetadataLine(raw)
+			assert.False(t, ok, "raw=%q must be rejected", raw)
+		}
+	})
+
+	t.Run("trailing_space_delta_preserves_pkg_without_false_repeat_reset", func(t *testing.T) {
+		t.Parallel()
+
+		// In benchfmt, trailing spaces are significant: "Xeon1 " differs from
+		// "Xeon1", so a subsequent `cpu: Xeon1 ` line is a real delta rather
+		// than a repeated preamble key and must preserve curPkg.
+		const csvContent = "goos: linux\n" +
+			"goarch: amd64\n" +
+			"pkg: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter\n" +
+			"cpu: Xeon1\n" +
+			",direct,,routing_disabled,,,\n" +
+			",sec/op,CI,sec/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n" +
+			"\n" +
+			",direct,,routing_disabled,,,\n" +
+			",allocs/op,CI,allocs/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6\n" +
+			"\n" +
+			"cpu: Xeon1 \n" +
+			",direct,,routing_disabled,,,\n" +
+			",sec/op,CI,sec/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n" +
+			"\n" +
+			",direct,,routing_disabled,,,\n" +
+			",allocs/op,CI,allocs/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6\n"
+
+		rows, err := parseBenchstatCSV(strings.NewReader(csvContent))
+		require.NoError(t, err)
+		require.Len(t, rows, 4)
+		for i, r := range rows {
+			assert.Equal(t, "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter", r.pkg, "row[%d] lost pkg", i)
+		}
+
+		code, _, stderr := runGate(t, csvContent, "-min-samples=6", "-min-benchmarks=2")
+		assert.Equal(t, exitFail, code, "stderr=%s", stderr)
+		assert.Contains(t, stderr, "duplicate sec/op row")
+		assert.Contains(t, stderr, "duplicate allocs/op row")
+	})
+
+	t.Run("distinct_trailing_space_pkg_values_do_not_collide", func(t *testing.T) {
+		t.Parallel()
+
+		const csvContent = "goos: linux\n" +
+			"pkg: example.com/pkgA\n" +
+			",direct,,routing_disabled,,,\n" +
+			",sec/op,CI,sec/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n" +
+			"\n" +
+			"pkg: example.com/pkgA \n" +
+			",direct,,routing_disabled,,,\n" +
+			",allocs/op,CI,allocs/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6\n"
+
+		rows, err := parseBenchstatCSV(strings.NewReader(csvContent))
+		require.NoError(t, err)
+		require.Len(t, rows, 2)
+		assert.Equal(t, "example.com/pkgA", rows[0].pkg)
+		assert.Equal(t, "example.com/pkgA ", rows[1].pkg)
+	})
+}
+
+func TestBenchgateMetadataBoundariesAndOrphanedPreambles(t *testing.T) {
+	t.Parallel()
+
+	t.Run("blank_line_orphaned_preamble_does_not_leak_keys_into_pkg_block_with_unknown_key", func(t *testing.T) {
+		t.Parallel()
+
+		const csvContent = `goos: linux
+pkg: example.com/pkgA
+
+goarch: arm64
+pkg: example.com/pkgB
+,direct,,routing_disabled,,,
+,sec/op,CI,sec/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6
+
+goos: darwin
+,direct,,routing_disabled,,,
+,allocs/op,CI,allocs/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
+`
+		rows, err := parseBenchstatCSV(strings.NewReader(csvContent))
+		require.Error(t, err, "orphaned goos must not leak into pkgB activeConfig; got rows=%+v", rows)
+		assert.Contains(t, err.Error(), `ambiguous metadata block introduces unknown key "goos"`)
+	})
+
+	t.Run("blank_line_orphaned_preamble_does_not_leak_keys_into_pkg_only_block", func(t *testing.T) {
+		t.Parallel()
+
+		const csvContent = `goos: linux
+pkg: example.com/pkgA
+
+pkg: example.com/pkgB
+,direct,,routing_disabled,,,
+,sec/op,CI,sec/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6
+
+goos: darwin
+,direct,,routing_disabled,,,
+,allocs/op,CI,allocs/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
+`
+		rows, err := parseBenchstatCSV(strings.NewReader(csvContent))
+		require.Error(t, err, "orphaned goos must not leak into pkgB-only block; got rows=%+v", rows)
+		assert.Contains(t, err.Error(), `ambiguous metadata block introduces unknown key "goos"`)
+	})
+
+	t.Run("whitespace_separator_orphaned_preamble_does_not_leak_keys_into_pkg_block", func(t *testing.T) {
+		t.Parallel()
+
+		const csvContent = "goos: linux\n" +
+			"pkg: example.com/pkgA\n" +
+			"   \n" +
+			"goarch: arm64\n" +
+			"pkg: example.com/pkgB\n" +
+			",direct,,routing_disabled,,,\n" +
+			",sec/op,CI,sec/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n" +
+			"\n" +
+			"goos: darwin\n" +
+			",direct,,routing_disabled,,,\n" +
+			",allocs/op,CI,allocs/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6\n"
+
+		rows, err := parseBenchstatCSV(strings.NewReader(csvContent))
+		require.Error(t, err, "whitespace-separated orphaned goos must not leak; got rows=%+v", rows)
+		assert.Contains(t, err.Error(), `ambiguous metadata block introduces unknown key "goos"`)
+	})
+
+	t.Run("blank_line_orphaned_empty_pkg_preamble_does_not_leak_into_no_pkg_block", func(t *testing.T) {
+		t.Parallel()
+
+		const csvContent = "goos: linux\n" +
+			"pkg: \n" +
+			"\n" +
+			"cpu: Xeon1\n" +
+			",direct,,routing_disabled,,,\n" +
+			",sec/op,CI,sec/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n" +
+			"\n" +
+			"pkg: example.com/pkgB\n" +
+			",direct,,routing_disabled,,,\n" +
+			",sec/op,CI,sec/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=logs-24,2.000e-05,0%,2.010e-05,0%,~,p=0.310 n=6\n" +
+			"\n" +
+			"goos: darwin\n" +
+			",direct,,routing_disabled,,,\n" +
+			",allocs/op,CI,allocs/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=logs-24,88,0%,88,0%,~,p=1.000 n=6\n"
+
+		rows, err := parseBenchstatCSV(strings.NewReader(csvContent))
+		require.Error(t, err, "orphaned empty-pkg preamble must not leak goos/pkg; got rows=%+v", rows)
+		assert.Contains(t, err.Error(), `ambiguous metadata block introduces unknown key "goos"`)
+	})
+
+	t.Run("orphaned_preamble_before_contiguous_pkg_overwrite_preserves_only_second_block_keys", func(t *testing.T) {
+		t.Parallel()
+
+		const validSecondBlockDelta = "goos: linux\n" +
+			"pkg: example.com/pkgA\n" +
+			"\n" +
+			"goarch: amd64\n" +
+			"pkg:\n" +
+			"pkg: example.com/pkgB\n" +
+			"cpu: Xeon1\n" +
+			",direct,,routing_disabled,,,\n" +
+			",sec/op,CI,sec/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n" +
+			"\n" +
+			"goarch: arm64\n" +
+			",direct,,routing_disabled,,,\n" +
+			",allocs/op,CI,allocs/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6\n"
+
+		rows, err := parseBenchstatCSV(strings.NewReader(validSecondBlockDelta))
+		require.NoError(t, err)
+		require.Len(t, rows, 2)
+		assert.Equal(t, "example.com/pkgB", rows[0].pkg)
+		assert.Equal(t, "example.com/pkgB", rows[1].pkg)
+
+		leakedOrphanDelta := validSecondBlockDelta + "\n" +
+			"goos: darwin\n" +
+			",direct,,routing_disabled,,,\n" +
+			",B/op,CI,B/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,128,0%,128,0%,~,p=1.000 n=6\n"
+		rows, err = parseBenchstatCSV(strings.NewReader(leakedOrphanDelta))
+		require.Error(t, err, "orphaned goos from block 1 must not leak; got rows=%+v", rows)
+		assert.Contains(t, err.Error(), `ambiguous metadata block introduces unknown key "goos"`)
+	})
+
+	t.Run("contiguous_preamble_pkg_overwrite_allows_post_preamble_os_arch_delta", func(t *testing.T) {
+		t.Parallel()
+
+		const csvContent = "goos: linux\n" +
+			"goarch: amd64\n" +
+			"pkg:\n" +
+			"pkg:\tgithub.com/GoogleCloudPlatform/BQ-OTEL-Exporter\n" +
+			"cpu: Xeon1\n" +
+			",direct,,routing_disabled,,,\n" +
+			",sec/op,CI,sec/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n" +
+			"\n" +
+			"goos: darwin\n" +
+			"goarch: arm64\n" +
+			",direct,,routing_disabled,,,\n" +
+			",allocs/op,CI,allocs/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6\n"
+
+		rows, err := parseBenchstatCSV(strings.NewReader(csvContent))
+		require.NoError(t, err)
+		require.Len(t, rows, 2)
+		assert.Equal(t, "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter", rows[0].pkg)
+		assert.Equal(t, "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter", rows[1].pkg)
+
+		code, stdout, stderr := runGate(t, csvContent, "-min-samples=6", "-min-benchmarks=1")
+		assert.Equal(t, exitOK, code, "stdout=%s stderr=%s", stdout, stderr)
+		assert.Contains(t, stdout, "benchgate: PASS:")
+		assert.Empty(t, stderr)
+	})
+
+	t.Run("post_table_consecutive_delta_blocks_without_intervening_table_fail_closed", func(t *testing.T) {
+		t.Parallel()
+
+		const csvContent = `goos: linux
+goarch: amd64
+pkg: example.com/pkgA
+cpu: Xeon1
+,direct,,routing_disabled,,,
+,sec/op,CI,sec/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6
+
+cpu: Xeon2
+
+goarch: arm64
+,direct,,routing_disabled,,,
+,allocs/op,CI,allocs/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
+`
+		rows, err := parseBenchstatCSV(strings.NewReader(csvContent))
+		require.Error(t, err, "consecutive post-table metadata blocks without table must fail; got rows=%+v", rows)
+		assert.Contains(t, err.Error(), `ambiguous metadata block without intervening table while package "example.com/pkgA" is active`)
+	})
+
+	t.Run("no_pkg_disjoint_unknown_key_after_table_resets_prior_keys", func(t *testing.T) {
+		t.Parallel()
+
+		const csvContent = "goos: linux\n" +
+			"pkg: \n" +
+			",direct,,routing_disabled,,,\n" +
+			",sec/op,CI,sec/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n" +
+			"\n" +
+			"goarch: arm64\n" +
+			",direct,,routing_disabled,,,\n" +
+			",allocs/op,CI,allocs/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6\n" +
+			"\n" +
+			"pkg: example.com/pkgB\n" +
+			",direct,,routing_disabled,,,\n" +
+			",sec/op,CI,sec/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=logs-24,2.000e-05,0%,2.010e-05,0%,~,p=0.310 n=6\n" +
+			"\n" +
+			"goos: darwin\n" +
+			",direct,,routing_disabled,,,\n" +
+			",allocs/op,CI,allocs/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=logs-24,88,0%,88,0%,~,p=1.000 n=6\n"
+
+		rows, err := parseBenchstatCSV(strings.NewReader(csvContent))
+		require.Error(t, err, "disjoint no-pkg block must clear prior goos/pkg keys; got rows=%+v", rows)
+		assert.Contains(t, err.Error(), `ambiguous metadata block introduces unknown key "goos"`)
+	})
+}
+
+func TestBenchgateValidBackToBackTablesAndWhitespaceSeparators(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid_back_to_back_tables_without_blank_line_pass", func(t *testing.T) {
+		t.Parallel()
+
+		const csvContent = `goos: linux
+goarch: amd64
+pkg: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter
+,direct,,routing_disabled,,,
+,sec/op,CI,sec/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6
+,direct,,routing_disabled,,,
+,allocs/op,CI,allocs/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
+`
+		rows, err := parseBenchstatCSV(strings.NewReader(csvContent))
+		require.NoError(t, err)
+		require.Len(t, rows, 2)
+		assert.Equal(t, "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter", rows[0].pkg)
+		assert.Equal(t, "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter", rows[1].pkg)
+		assert.Equal(t, "sec/op", rows[0].unit)
+		assert.Equal(t, "allocs/op", rows[1].unit)
+
+		code, stdout, stderr := runGate(t, csvContent, "-min-samples=6", "-min-benchmarks=1")
+		assert.Equal(t, exitOK, code, "stdout=%s stderr=%s", stdout, stderr)
+		assert.Contains(t, stdout, "benchgate: PASS:")
+		assert.Empty(t, stderr)
+	})
+
+	t.Run("whitespace_only_one_column_separators_pass", func(t *testing.T) {
+		t.Parallel()
+
+		const csvContent = "   \n" +
+			"goos: linux\n" +
+			"goarch: amd64\n" +
+			"pkg: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter\n" +
+			",direct,,routing_disabled,,,\n" +
+			",sec/op,CI,sec/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6\n" +
+			"   \n" +
+			",direct,,routing_disabled,,,\n" +
+			",allocs/op,CI,allocs/op,CI,vs base,P\n" +
+			"SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6\n" +
+			"\t\n"
+
+		rows, err := parseBenchstatCSV(strings.NewReader(csvContent))
+		require.NoError(t, err)
+		require.Len(t, rows, 2)
+		assert.Equal(t, "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter", rows[0].pkg)
+		assert.Equal(t, "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter", rows[1].pkg)
+
+		code, stdout, stderr := runGate(t, csvContent, "-min-samples=6", "-min-benchmarks=1")
+		assert.Equal(t, exitOK, code, "stdout=%s stderr=%s", stdout, stderr)
+		assert.Contains(t, stdout, "benchgate: PASS:")
+		assert.Empty(t, stderr)
 	})
 }
