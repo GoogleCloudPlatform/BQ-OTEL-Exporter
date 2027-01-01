@@ -62,6 +62,7 @@ var (
 	errObjectSizeMismatch        = errors.New("existing object size does not match upload")
 	errInvalidObjectMD5          = errors.New("GCS object metadata contains invalid md5Hash")
 	errInvalidOffloadBucket      = errors.New("invalid offload bucket name")
+	errGCSBlobStoreClosed        = errors.New("GCS blob store is closed")
 )
 
 type invalidArgumentError struct {
@@ -372,6 +373,9 @@ type GCSBlobStore struct {
 
 	mu         sync.RWMutex
 	kmsKeyName string
+	closed     bool
+	inFlight   int
+	cleanedUp  bool
 }
 
 // SetKMSKeyName configures the Cloud KMS CryptoKey resource name sent as the
@@ -626,10 +630,11 @@ func ValidateBucket(bucket string) error {
 // ValidatePrefix verifies an optional object-key prefix for offload paths. An
 // empty prefix is valid and selects the default prefix; a single "/" selects
 // the bucket root. Non-empty prefixes allow ordinary interior ASCII spaces
-// (for example, "Team A/logs") and must not contain control characters,
-// non-ASCII-space whitespace, URI schemes, backslashes, percent signs,
-// query/fragment delimiters, consecutive slashes, whitespace-only segments, or
-// dot traversal segments ("." or "..").
+// (for example, "Team A/logs"), trim leading and trailing slashes, and must
+// not contain control characters, non-ASCII-space whitespace, URI schemes,
+// backslashes, percent signs, query/fragment delimiters, slash-only
+// multi-slash values ("//"), empty interior segments ("a//b"),
+// whitespace-only segments, or dot traversal segments ("." or "..").
 func ValidatePrefix(prefix string) error {
 	if prefix == "" || prefix == "/" {
 		return nil
@@ -642,9 +647,6 @@ func ValidatePrefix(prefix string) error {
 			return errors.New("offload prefix must not contain control characters or non-space whitespace")
 		}
 	}
-	if strings.Contains(prefix, "//") {
-		return errors.New("offload prefix must not contain empty path segments")
-	}
 	trimmed := strings.Trim(prefix, "/")
 	if trimmed == "" {
 		return errors.New("offload prefix must contain at least one path segment")
@@ -653,6 +655,16 @@ func ValidatePrefix(prefix string) error {
 		if seg == "" || strings.TrimSpace(seg) == "" || seg == "." || seg == ".." {
 			return errors.New("offload prefix must not contain empty, whitespace-only, or dot path segments")
 		}
+	}
+	return nil
+}
+
+// ValidateAuthorizer verifies an optional BigQuery connection resource name
+// recorded in ObjectRef.authorizer. Empty values are valid; non-empty values
+// must not contain ASCII control characters.
+func ValidateAuthorizer(authorizer string) error {
+	if hasASCIIControlChar(authorizer) {
+		return errors.New("offload authorizer must not contain control characters")
 	}
 	return nil
 }
@@ -1021,6 +1033,10 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 	if s == nil || s.client == nil {
 		return ObjectMetadata{}, errors.New("GCS blob store is not initialized")
 	}
+	if err := s.beginOp(); err != nil {
+		return ObjectMetadata{}, err
+	}
+	defer s.endOp()
 	uploadURL, err := buildGCSUploadURL(s.baseURL, bucket, object, s.KMSKeyName())
 	if err != nil {
 		return ObjectMetadata{}, fmt.Errorf("building GCS upload URL: %w", redactURLError(err))
@@ -1063,6 +1079,9 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 				if attempt == 0 {
 					if ctxErr := ctx.Err(); ctxErr != nil {
 						return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", ctxErr)
+					}
+					if s.isClosed() {
+						return ObjectMetadata{}, errGCSBlobStoreClosed
 					}
 					continue
 				}
@@ -1186,6 +1205,10 @@ func validateGCSObjectMetadata(
 func (s *GCSBlobStore) fetchExistingMetadata(
 	ctx context.Context, bucket, object, wantContentType string, wantSize int64, wantMD5Hex string,
 ) (ObjectMetadata, error) {
+	if err := s.beginOp(); err != nil {
+		return ObjectMetadata{}, err
+	}
+	defer s.endOp()
 	metaURL, err := buildGCSMetadataURL(s.baseURL, bucket, object)
 	if err != nil {
 		return ObjectMetadata{}, fmt.Errorf("building GCS metadata URL: %w", redactURLError(err))
@@ -1242,10 +1265,73 @@ func parseGCSObjectMetadata(generation, updated, md5HashB64 string) (ObjectMetad
 	return out, nil
 }
 
-// Close releases idle HTTP connections held by the underlying HTTP client.
+func (s *GCSBlobStore) beginOp() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errGCSBlobStoreClosed
+	}
+	s.inFlight++
+	return nil
+}
+
+func (s *GCSBlobStore) isClosed() bool {
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	return closed
+}
+
+func (s *GCSBlobStore) endOp() {
+	var runCleanup func()
+	var closeIdle bool
+	s.mu.Lock()
+	if s.inFlight > 0 {
+		s.inFlight--
+	}
+	if s.closed && s.inFlight == 0 && !s.cleanedUp {
+		s.cleanedUp = true
+		if s.cleanup != nil {
+			runCleanup = s.cleanup
+		} else if s.client != nil {
+			closeIdle = true
+		}
+	}
+	s.mu.Unlock()
+	if runCleanup != nil {
+		runCleanup()
+	} else if closeIdle {
+		s.client.CloseIdleConnections()
+	}
+}
+
+// Close marks the store closed so new operations fail immediately, and releases
+// idle HTTP connections and transport resources. If operations are currently in
+// flight, Close closes currently idle connections without blocking and defers
+// final cleanup until the last in-flight operation returns.
 func (s *GCSBlobStore) Close() error {
-	if s != nil && s.cleanup != nil {
-		s.cleanup()
+	if s == nil {
+		return nil
+	}
+	var runCleanup func()
+	var closeIdle bool
+	s.mu.Lock()
+	s.closed = true
+	if s.inFlight == 0 && !s.cleanedUp {
+		s.cleanedUp = true
+		if s.cleanup != nil {
+			runCleanup = s.cleanup
+		} else if s.client != nil {
+			closeIdle = true
+		}
+	} else if s.inFlight > 0 && s.client != nil {
+		closeIdle = true
+	}
+	s.mu.Unlock()
+	if runCleanup != nil {
+		runCleanup()
+	} else if closeIdle {
+		s.client.CloseIdleConnections()
 	}
 	return nil
 }
@@ -1439,6 +1525,7 @@ type Options struct {
 type Offloader struct {
 	mu             sync.RWMutex
 	store          BlobStore
+	storeEpoch     uint64
 	bucket         string
 	prefix         string
 	authorizer     string
@@ -1462,8 +1549,8 @@ func New(store BlobStore, opts Options) (*Offloader, error) {
 	if err := ValidatePrefix(opts.Prefix); err != nil {
 		return nil, err
 	}
-	if hasASCIIControlChar(opts.Authorizer) {
-		return nil, errors.New("offload authorizer must not contain control characters")
+	if err := ValidateAuthorizer(opts.Authorizer); err != nil {
+		return nil, err
 	}
 	if opts.MinBytes <= 0 {
 		return nil, fmt.Errorf("offload min_bytes must be positive, got %d", opts.MinBytes)
@@ -1541,8 +1628,9 @@ func (o *Offloader) SetStore(store BlobStore) {
 	store = normalizeBlobStore(store)
 	o.mu.Lock()
 	o.store = store
-	o.mu.Unlock()
+	o.storeEpoch++
 	o.cache.clear()
+	o.mu.Unlock()
 }
 
 // Store returns the currently configured BlobStore.
@@ -1555,6 +1643,16 @@ func (o *Offloader) Store() BlobStore {
 	return o.store
 }
 
+func (o *Offloader) storeAndEpoch() (BlobStore, uint64) {
+	if o == nil {
+		return nil, 0
+	}
+	o.mu.RLock()
+	store, epoch := o.store, o.storeEpoch
+	o.mu.RUnlock()
+	return store, epoch
+}
+
 // Close detaches and closes the currently active BlobStore if it implements
 // io.Closer, clearing cached object generations so subsequent Close calls do
 // not close the same store twice or reuse stale cache entries.
@@ -1565,8 +1663,9 @@ func (o *Offloader) Close() error {
 	o.mu.Lock()
 	store := o.store
 	o.store = nil
-	o.mu.Unlock()
+	o.storeEpoch++
 	o.cache.clear()
+	o.mu.Unlock()
 	if closer, ok := store.(io.Closer); ok {
 		return closer.Close()
 	}
@@ -2035,7 +2134,7 @@ func (o *Offloader) uploadCandidates(
 func (o *Offloader) upload(
 	ctx context.Context, signal, contentType string, data []byte, attrPath, ext string,
 ) (transform.PayloadRef, error) {
-	store := o.Store()
+	store, epoch := o.storeAndEpoch()
 	if store == nil {
 		return transform.PayloadRef{}, errors.New("offload blob store is not initialized")
 	}
@@ -2146,7 +2245,11 @@ func (o *Offloader) upload(
 				}
 				return transform.BatchUploadResult{}, err
 			}
-			o.cache.put(cacheKey, meta.Version, meta.UpdatedMicros)
+			o.mu.RLock()
+			if o.store != nil && o.storeEpoch == epoch {
+				o.cache.put(cacheKey, meta.Version, meta.UpdatedMicros)
+			}
+			o.mu.RUnlock()
 			if o.onOffload != nil {
 				o.onOffload(1, int64(len(data)), "")
 			}

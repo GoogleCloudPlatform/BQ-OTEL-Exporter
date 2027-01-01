@@ -3246,6 +3246,12 @@ func TestConfigValidate_OffloadBucketAndPrefixEndToEnd(t *testing.T) {
 			prefix:        "",
 			wantURIPrefix: "gs://my-bucket/otel-offload/spans/2026-10-11/",
 		},
+		{
+			name:          "trailing_double_slash_trimmed",
+			bucket:        "my-bucket",
+			prefix:        "a//",
+			wantURIPrefix: "gs://my-bucket/a/spans/2026-10-11/",
+		},
 	} {
 		t.Run("valid/"+tc.name, func(t *testing.T) {
 			cfg := validConfig()
@@ -3346,4 +3352,40 @@ func TestConfigValidate_OffloadBucketAndPrefixEndToEnd(t *testing.T) {
 			require.Error(t, newErr)
 		})
 	}
+
+	for _, tc := range []struct {
+		name       string
+		authorizer string
+	}{
+		{name: "newline", authorizer: "projects/p/locations/us/connections/c\ninjected"},
+		{name: "nul", authorizer: "projects/p/locations/us/connections/c\x00injected"},
+		{name: "tab", authorizer: "projects/p/locations/us/connections/c\tinjected"},
+		{name: "del", authorizer: "projects/p/locations/us/connections/c\x7finjected"},
+	} {
+		t.Run("invalid_authorizer/"+tc.name, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.Offload.Enabled = true
+			cfg.Offload.Bucket = "my-bucket"
+			cfg.Offload.Authorizer = tc.authorizer
+			err := cfg.Validate()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "offload.authorizer")
+
+			_, newErr := offload.New(offload.NewMemoryBlobStore(), offload.Options{
+				Bucket:         cfg.Offload.Bucket,
+				Authorizer:     cfg.Offload.Authorizer,
+				MinBytes:       16,
+				MaxObjectBytes: 64,
+			})
+			require.Error(t, newErr)
+		})
+	}
+
+	t.Run("disabled_offload_skips_legacy_prefix_and_authorizer_validation", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Offload.Enabled = false
+		cfg.Offload.Prefix = "team-100%/logs"
+		cfg.Offload.Authorizer = "projects/p/locations/us/connections/c\ninjected"
+		require.NoError(t, cfg.Validate())
+	})
 }

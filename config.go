@@ -1444,9 +1444,6 @@ func (cfg *Config) validateOffload() []error {
 			"offload.kms_key_name %q uses location %q, which Cloud Storage CMEK does not support; use a Cloud KMS key in the bucket's location",
 			o.KMSKeyName, loc))
 	}
-	if err := offload.ValidatePrefix(o.Prefix); err != nil {
-		errs = append(errs, fmt.Errorf("offload.prefix: %w", err))
-	}
 	if o.MinBytes < 0 {
 		errs = append(errs, errors.New("offload.min_bytes must not be negative"))
 	}
@@ -1469,6 +1466,12 @@ func (cfg *Config) validateOffload() []error {
 		errs = append(errs, fmt.Errorf("offload.bucket %q must be a bare bucket name without gs:// or slashes", o.Bucket))
 	} else if err := offload.ValidateBucket(bucket); err != nil {
 		errs = append(errs, fmt.Errorf("offload.bucket: %w", err))
+	}
+	if err := offload.ValidatePrefix(o.Prefix); err != nil {
+		errs = append(errs, fmt.Errorf("offload.prefix: %w", err))
+	}
+	if err := offload.ValidateAuthorizer(o.Authorizer); err != nil {
+		errs = append(errs, fmt.Errorf("offload.authorizer: %w", err))
 	}
 	if o.MinBytes <= 0 {
 		errs = append(errs, errors.New("offload.min_bytes must be positive when offload.enabled is set"))

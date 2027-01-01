@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,6 +23,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"google.golang.org/api/option"
+
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
 func TestGCSUploadResponseIntegrityValidation(t *testing.T) {
@@ -620,6 +623,9 @@ func TestValidateBucketAndPrefixAndAuthorizer(t *testing.T) {
 		"custom-prefix",
 		"a/b/c",
 		"/trimmed/prefix/",
+		"a//",
+		"//a/b",
+		"a/b//",
 		"Team A/logs",
 		"/Team A/logs/",
 		"prefix space",
@@ -647,8 +653,6 @@ func TestValidateBucketAndPrefixAndAuthorizer(t *testing.T) {
 		"a//b",
 		"//",
 		"///",
-		"//a/b",
-		"a/b//",
 		"   ",
 		" / ",
 		"a/   /b",
@@ -662,6 +666,7 @@ func TestValidateBucketAndPrefixAndAuthorizer(t *testing.T) {
 		"prefix\nline",
 		"prefix\x00null",
 		"prefix\x7fdel",
+		"prefix\u0080ctrl",
 		"prefix\u0085nel",
 		"prefix\u00a0nbsp",
 	}
@@ -679,13 +684,29 @@ func TestValidateBucketAndPrefixAndAuthorizer(t *testing.T) {
 		}
 	}
 
-	if _, err := New(memStore, Options{
-		Bucket:         "valid-bucket",
-		Authorizer:     "projects/p/locations/us/connections/c\ninjected",
-		MinBytes:       16,
-		MaxObjectBytes: 64,
-	}); err == nil {
-		t.Error("New(Authorizer with newline) succeeded, want error")
+	for _, badAuth := range []string{
+		"projects/p/locations/us/connections/c\ninjected",
+		"projects/p/locations/us/connections/c\x00injected",
+		"projects/p/locations/us/connections/c\tinjected",
+		"projects/p/locations/us/connections/c\x7finjected",
+	} {
+		if err := ValidateAuthorizer(badAuth); err == nil {
+			t.Errorf("ValidateAuthorizer(%q) = nil, want error", badAuth)
+		}
+		if _, err := New(memStore, Options{
+			Bucket:         "valid-bucket",
+			Authorizer:     badAuth,
+			MinBytes:       16,
+			MaxObjectBytes: 64,
+		}); err == nil {
+			t.Errorf("New(Authorizer=%q) succeeded, want error", badAuth)
+		}
+	}
+	if err := ValidateAuthorizer(""); err != nil {
+		t.Errorf("ValidateAuthorizer(%q) = %v, want nil", "", err)
+	}
+	if err := ValidateAuthorizer("projects/p/locations/us/connections/c"); err != nil {
+		t.Errorf("ValidateAuthorizer(valid) = %v, want nil", err)
 	}
 
 	var nilOff *Offloader
@@ -1104,6 +1125,274 @@ func TestOffloaderSetStoreAndCloseLifecycle(t *testing.T) {
 			t.Fatalf("final Close() error = %v", err)
 		}
 	})
+
+	t.Run("SetStore_during_inflight_upload_prevents_old_store_cache_poisoning", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		oldStore := &blockingVersionBlobStore{
+			version: "old-gen-1",
+			started: started,
+			release: release,
+		}
+		newStore := &blockingVersionBlobStore{
+			version: "new-gen-1",
+		}
+		off, err := New(oldStore, Options{
+			Bucket:         "lifecycle-bucket",
+			MinBytes:       16,
+			MaxObjectBytes: 512,
+			CacheSize:      8,
+			Now:            func() time.Time { return fixedOffloadTime },
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		payload := strings.Repeat("Z", 48)
+		done := make(chan error, 1)
+		var firstRefs []transform.PayloadRef
+		go func() {
+			sp := ptrace.NewSpan()
+			sp.Attributes().PutStr("prompt", payload)
+			var uerr error
+			firstRefs, uerr = off.OffloadSpan(context.Background(), sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+			done <- uerr
+		}()
+
+		<-started
+		off.SetStore(newStore)
+		close(release)
+
+		if err := <-done; err != nil {
+			t.Fatalf("in-flight OffloadSpan() error = %v", err)
+		}
+		if len(firstRefs) != 1 || firstRefs[0].ObjectRef.Version != "old-gen-1" {
+			t.Fatalf("firstRefs = %+v, want version old-gen-1", firstRefs)
+		}
+
+		sp2 := ptrace.NewSpan()
+		sp2.Attributes().PutStr("prompt", payload)
+		secondRefs, err := off.OffloadSpan(context.Background(), sp2, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		if err != nil {
+			t.Fatalf("second OffloadSpan() error = %v", err)
+		}
+		if len(secondRefs) != 1 || secondRefs[0].ObjectRef.Version != "new-gen-1" {
+			t.Fatalf("secondRefs = %+v, want version new-gen-1 (must not reuse stale cache from oldStore)", secondRefs)
+		}
+		if got := newStore.calls.Load(); got != 1 {
+			t.Fatalf("newStore.calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("Close_during_inflight_upload_prevents_cache_poisoning", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		oldStore := &blockingVersionBlobStore{
+			version: "old-gen-1",
+			started: started,
+			release: release,
+		}
+		off, err := New(oldStore, Options{
+			Bucket:         "lifecycle-bucket",
+			MinBytes:       16,
+			MaxObjectBytes: 512,
+			CacheSize:      8,
+			Now:            func() time.Time { return fixedOffloadTime },
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		payload := strings.Repeat("Q", 48)
+		done := make(chan error, 1)
+		var firstRefs []transform.PayloadRef
+		go func() {
+			sp := ptrace.NewSpan()
+			sp.Attributes().PutStr("prompt", payload)
+			var uerr error
+			firstRefs, uerr = off.OffloadSpan(context.Background(), sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+			done <- uerr
+		}()
+
+		<-started
+		if err := off.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		close(release)
+
+		if err := <-done; err != nil {
+			t.Fatalf("in-flight OffloadSpan() error = %v", err)
+		}
+		if len(firstRefs) != 1 {
+			t.Fatalf("firstRefs = %+v, want 1 ref", firstRefs)
+		}
+		cacheKey := strings.TrimPrefix(firstRefs[0].ObjectRef.URI, "gs://")
+		if gen, _, ok := off.cache.get(cacheKey); ok {
+			t.Fatalf("off.cache.get(%q) = (%q, true) after Close(), want cache miss", cacheKey, gen)
+		}
+	})
+}
+
+type blockingVersionBlobStore struct {
+	version string
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	calls   atomic.Int32
+}
+
+func (b *blockingVersionBlobStore) WriteObject(
+	_ context.Context, _, _, _ string, _ []byte,
+) (string, error) {
+	b.calls.Add(1)
+	if b.started != nil {
+		b.once.Do(func() { close(b.started) })
+	}
+	if b.release != nil {
+		<-b.release
+	}
+	return b.version, nil
+}
+
+func TestGCSBlobStoreCloseLifecycle(t *testing.T) {
+	t.Run("post_close_writes_fail_closed", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"generation":"1","size":"4","contentType":"text/plain"}`))
+		}))
+		defer srv.Close()
+
+		store, err := NewGCSBlobStore(
+			context.Background(),
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("first Close() error = %v", err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("second Close() error = %v", err)
+		}
+		if _, err := store.WriteObject(context.Background(), "valid-bucket", "spans/obj", "text/plain", []byte("data")); !errors.Is(err, errGCSBlobStoreClosed) {
+			t.Fatalf("WriteObject after Close() error = %v, want errGCSBlobStoreClosed", err)
+		}
+		if _, err := store.WriteObjectWithMetadata(context.Background(), "valid-bucket", "spans/obj", "text/plain", []byte("data")); !errors.Is(err, errGCSBlobStoreClosed) {
+			t.Fatalf("WriteObjectWithMetadata after Close() error = %v, want errGCSBlobStoreClosed", err)
+		}
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("server hits after Close() = %d, want 0", got)
+		}
+	})
+
+	t.Run("concurrent_Close_during_inflight_write_closes_keepalive_connections", func(t *testing.T) {
+		inHandler := make(chan struct{})
+		releaseHandler := make(chan struct{})
+		var hits atomic.Int32
+
+		var connMu sync.Mutex
+		activeConns := make(map[net.Conn]struct{})
+		allClosed := make(chan struct{}, 1)
+
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := hits.Add(1)
+			if n == 1 {
+				close(inHandler)
+				<-releaseHandler
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"generation":"777","size":"4","contentType":"text/plain"}`))
+		}))
+		srv.Config.ConnState = func(c net.Conn, st http.ConnState) {
+			connMu.Lock()
+			defer connMu.Unlock()
+			switch st {
+			case http.StateNew:
+				activeConns[c] = struct{}{}
+			case http.StateClosed, http.StateHijacked:
+				delete(activeConns, c)
+				if len(activeConns) == 0 {
+					select {
+					case allClosed <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
+		srv.Start()
+		defer srv.Close()
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseHandler) }) }
+		defer release()
+
+		store, err := NewGCSBlobStore(
+			context.Background(),
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+
+		writeDone := make(chan error, 1)
+		var gotGen string
+		go func() {
+			var werr error
+			gotGen, werr = store.WriteObject(context.Background(), "valid-bucket", "spans/inflight", "text/plain", []byte("data"))
+			writeDone <- werr
+		}()
+
+		<-inHandler
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- store.Close()
+		}()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close() during in-flight write error = %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close() blocked waiting on in-flight write")
+		}
+
+		if _, err := store.WriteObject(context.Background(), "valid-bucket", "spans/after-close", "text/plain", []byte("data")); !errors.Is(err, errGCSBlobStoreClosed) {
+			t.Fatalf("WriteObject while closing error = %v, want errGCSBlobStoreClosed", err)
+		}
+
+		release()
+		if err := <-writeDone; err != nil {
+			t.Fatalf("in-flight WriteObject error = %v", err)
+		}
+		if gotGen != "777" {
+			t.Fatalf("in-flight WriteObject generation = %q, want 777", gotGen)
+		}
+
+		deadline := time.NewTimer(2 * time.Second)
+		defer deadline.Stop()
+		for {
+			connMu.Lock()
+			remaining := len(activeConns)
+			connMu.Unlock()
+			if remaining == 0 {
+				break
+			}
+			select {
+			case <-allClosed:
+			case <-deadline.C:
+				t.Fatalf("timed out waiting for keep-alive connections to close after in-flight write finished; open=%d", remaining)
+			}
+		}
+
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("server hits = %d, want 1", got)
+		}
+	})
 }
 
 func TestValidateGCSObjectMetadataRejectsSignedAndNegativeSizes(t *testing.T) {
@@ -1207,6 +1496,13 @@ func TestPrefixObjectKeysAndGCSURLEscaping(t *testing.T) {
 			prefix:         "Team A/logs",
 			wantKeyPrefix:  "Team A/logs/spans/2026-10-11/",
 			wantURIEscaped: "Team%20A%2Flogs%2Fspans%2F2026-10-11%2F",
+		},
+		{
+			name:          "trailing_double_slash_trimmed",
+			bucket:        "my-bucket",
+			wantBucket:    "my-bucket",
+			prefix:        "a//",
+			wantKeyPrefix: "a/spans/2026-10-11/",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
