@@ -884,3 +884,366 @@ func TestExtractChangelogEntryHeadingBoundaryAndCommonMarkFences(t *testing.T) {
 		assert.Equal(t, "# comment inside yaml fence\nissues: [321]\n", got)
 	})
 }
+
+func TestRunStageRefusesSameFileOverlap(t *testing.T) {
+	repoRoot := repoRootForTest(t)
+
+	copyStagedDocs := func(t *testing.T, dstRepo string) {
+		t.Helper()
+		for _, doc := range stagedDocs {
+			src, err := os.ReadFile(filepath.Join(repoRoot, doc.relPath))
+			require.NoError(t, err)
+			dst := filepath.Join(dstRepo, doc.relPath)
+			require.NoError(t, os.MkdirAll(filepath.Dir(dst), 0o755))
+			require.NoError(t, os.WriteFile(dst, src, 0o600))
+		}
+	}
+
+	resolvedTempDir := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		resolved, err := filepath.EvalSymlinks(dir)
+		require.NoError(t, err)
+		return resolved
+	}
+
+	withAliasedStat := func(t *testing.T, aliases map[string]string) {
+		t.Helper()
+		origStat := statFn
+		t.Cleanup(func() { statFn = origStat })
+		cleanAliases := make(map[string]string, len(aliases))
+		for from, to := range aliases {
+			cleanAliases[filepath.Clean(from)] = filepath.Clean(to)
+		}
+		statFn = func(path string) (os.FileInfo, error) {
+			if target, ok := cleanAliases[filepath.Clean(path)]; ok {
+				return origStat(target)
+			}
+			return origStat(path)
+		}
+	}
+
+	t.Run("repo same as component dir via case alias", func(t *testing.T) {
+		out := resolvedTempDir(t)
+		compDir := filepath.Join(out, filepath.FromSlash(contribcheck.ComponentDir))
+		marker := filepath.Join(compDir, "keep.txt")
+		require.NoError(t, os.MkdirAll(compDir, 0o755))
+		require.NoError(t, os.WriteFile(marker, []byte("keep"), 0o600))
+
+		caseAliasRepo := filepath.Join(out, "exporter", "BigQueryExporter")
+		copyStagedDocs(t, caseAliasRepo)
+
+		withAliasedStat(t, map[string]string{compDir: caseAliasRepo})
+
+		err := runStage(stageOptions{
+			repoDir:        caseAliasRepo,
+			pr:             1,
+			outDir:         out,
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "inside")
+
+		got, readErr := os.ReadFile(marker)
+		require.NoError(t, readErr, "component dir must not be deleted on SameFile overlap")
+		assert.Equal(t, "keep", string(got))
+		_, docErr := os.Stat(filepath.Join(caseAliasRepo, stagedDocs[0].relPath))
+		require.NoError(t, docErr, "source repo docs must remain intact")
+	})
+
+	t.Run("local-repo same as component dir via case alias", func(t *testing.T) {
+		out := resolvedTempDir(t)
+		compDir := filepath.Join(out, filepath.FromSlash(contribcheck.ComponentDir))
+		marker := filepath.Join(compDir, "keep.txt")
+		require.NoError(t, os.MkdirAll(compDir, 0o755))
+		require.NoError(t, os.WriteFile(marker, []byte("keep"), 0o600))
+
+		caseAliasLocal := filepath.Join(out, "exporter", "BigQueryExporter")
+		require.NoError(t, os.MkdirAll(caseAliasLocal, 0o755))
+		goMod := filepath.Join(caseAliasLocal, "go.mod")
+		require.NoError(t, os.WriteFile(goMod, []byte("module "+contribcheck.LibraryPath+"\n\ngo 1.24.0\n"), 0o600))
+
+		withAliasedStat(t, map[string]string{compDir: caseAliasLocal})
+
+		err := runStage(stageOptions{
+			repoDir:        repoRoot,
+			pr:             1,
+			outDir:         out,
+			libraryVersion: contribcheck.LibraryVersion,
+			localRepoDir:   caseAliasLocal,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "local-repo")
+		assert.Contains(t, err.Error(), "inside")
+
+		got, readErr := os.ReadFile(marker)
+		require.NoError(t, readErr, "component dir must not be deleted on local-repo SameFile overlap")
+		assert.Equal(t, "keep", string(got))
+		_, modErr := os.Stat(goMod)
+		require.NoError(t, modErr, "local-repo go.mod must remain intact")
+	})
+
+	t.Run("repo nested inside component dir via case alias", func(t *testing.T) {
+		out := resolvedTempDir(t)
+		compDir := filepath.Join(out, filepath.FromSlash(contribcheck.ComponentDir))
+		marker := filepath.Join(compDir, "keep.txt")
+		require.NoError(t, os.MkdirAll(compDir, 0o755))
+		require.NoError(t, os.WriteFile(marker, []byte("keep"), 0o600))
+
+		caseAliasParent := filepath.Join(out, "exporter", "BigQueryExporter")
+		nestedRepo := filepath.Join(caseAliasParent, "sub", "repo")
+		copyStagedDocs(t, nestedRepo)
+
+		withAliasedStat(t, map[string]string{compDir: caseAliasParent})
+
+		err := runStage(stageOptions{
+			repoDir:        nestedRepo,
+			pr:             1,
+			outDir:         out,
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "inside")
+
+		got, readErr := os.ReadFile(marker)
+		require.NoError(t, readErr, "component dir must not be deleted when repo is nested inside case alias")
+		assert.Equal(t, "keep", string(got))
+		_, docErr := os.Stat(filepath.Join(nestedRepo, stagedDocs[0].relPath))
+		require.NoError(t, docErr, "nested repo docs must remain intact")
+	})
+
+	t.Run("out equal to or inside repo via case alias before compDir exists", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			outSuffix string
+		}{
+			{name: "same_dir", outSuffix: ""},
+			{name: "nested_nonexistent_out", outSuffix: filepath.Join("nested", "out")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := resolvedTempDir(t)
+				fakeRepo := filepath.Join(base, "MyRepo")
+				copyStagedDocs(t, fakeRepo)
+
+				aliasRoot := filepath.Join(base, "myrepo")
+				outDir := aliasRoot
+				if tc.outSuffix != "" {
+					outDir = filepath.Join(aliasRoot, tc.outSuffix)
+				}
+				withAliasedStat(t, map[string]string{aliasRoot: fakeRepo})
+
+				err := runStage(stageOptions{
+					repoDir:        fakeRepo,
+					pr:             1,
+					outDir:         outDir,
+					libraryVersion: contribcheck.LibraryVersion,
+				})
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "inside")
+
+				_, statErr := os.Stat(filepath.Join(outDir, filepath.FromSlash(contribcheck.ComponentDir)))
+				assert.ErrorIs(t, statErr, os.ErrNotExist, "component dir must not be created inside case-aliased repo")
+			})
+		}
+	})
+
+	t.Run("out inside local-repo via case alias before compDir exists", func(t *testing.T) {
+		base := resolvedTempDir(t)
+		localRepo := filepath.Join(base, "LocalRepo")
+		require.NoError(t, os.MkdirAll(localRepo, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(localRepo, "go.mod"), []byte("module "+contribcheck.LibraryPath+"\n\ngo 1.24.0\n"), 0o600))
+
+		aliasLocal := filepath.Join(base, "localrepo")
+		outDir := filepath.Join(aliasLocal, "staged")
+		withAliasedStat(t, map[string]string{aliasLocal: localRepo})
+
+		err := runStage(stageOptions{
+			repoDir:        repoRoot,
+			pr:             1,
+			outDir:         outDir,
+			libraryVersion: contribcheck.LibraryVersion,
+			localRepoDir:   localRepo,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "local-repo")
+		assert.Contains(t, err.Error(), "inside")
+
+		_, statErr := os.Stat(filepath.Join(outDir, filepath.FromSlash(contribcheck.ComponentDir)))
+		assert.ErrorIs(t, statErr, os.ErrNotExist, "component dir must not be created inside case-aliased local-repo")
+	})
+
+	t.Run("symlinked out pointing into case-aliased repo subdir", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privileges on Windows")
+		}
+		base := resolvedTempDir(t)
+		fakeRepo := filepath.Join(base, "MyRepo")
+		copyStagedDocs(t, fakeRepo)
+
+		aliasRoot := filepath.Join(base, "myrepo")
+		aliasSubdir := filepath.Join(aliasRoot, "subdir")
+		require.NoError(t, os.MkdirAll(aliasSubdir, 0o755))
+
+		linkDir := resolvedTempDir(t)
+		outLink := filepath.Join(linkDir, "out-link")
+		require.NoError(t, os.Symlink(aliasSubdir, outLink))
+
+		withAliasedStat(t, map[string]string{aliasRoot: fakeRepo})
+
+		err := runStage(stageOptions{
+			repoDir:        fakeRepo,
+			pr:             1,
+			outDir:         filepath.Join(outLink, "new-out"),
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "inside")
+
+		_, statErr := os.Stat(filepath.Join(aliasSubdir, "new-out"))
+		assert.ErrorIs(t, statErr, os.ErrNotExist, "symlinked out must not create directory inside case-aliased repo")
+	})
+
+	t.Run("unexpected stat error fails closed without deleting component dir", func(t *testing.T) {
+		out := resolvedTempDir(t)
+		compDir := filepath.Join(out, filepath.FromSlash(contribcheck.ComponentDir))
+		marker := filepath.Join(compDir, "keep.txt")
+		require.NoError(t, os.MkdirAll(compDir, 0o755))
+		require.NoError(t, os.WriteFile(marker, []byte("keep"), 0o600))
+
+		origStat := statFn
+		t.Cleanup(func() { statFn = origStat })
+		statFn = func(path string) (os.FileInfo, error) {
+			if filepath.Clean(path) == filepath.Clean(compDir) {
+				return nil, errors.New("simulated stat failure")
+			}
+			return origStat(path)
+		}
+
+		err := cleanComponentDir(out, compDir, repoRoot, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "simulated stat failure")
+
+		got, readErr := os.ReadFile(marker)
+		require.NoError(t, readErr, "component dir must not be deleted when Stat fails")
+		assert.Equal(t, "keep", string(got))
+	})
+
+	t.Run("disjoint sibling directory still stages cleanly", func(t *testing.T) {
+		out := resolvedTempDir(t)
+		sibling := filepath.Join(out, "exporter", "otherexporter")
+		copyStagedDocs(t, sibling)
+		marker := filepath.Join(sibling, "keep.txt")
+		require.NoError(t, os.WriteFile(marker, []byte("keep-sibling"), 0o600))
+
+		err := runStage(stageOptions{
+			repoDir:        sibling,
+			pr:             1,
+			outDir:         out,
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.NoError(t, err)
+
+		got, readErr := os.ReadFile(marker)
+		require.NoError(t, readErr)
+		assert.Equal(t, "keep-sibling", string(got))
+		_, factoryErr := os.Stat(filepath.Join(out, filepath.FromSlash(contribcheck.ComponentDir), "factory.go"))
+		require.NoError(t, factoryErr)
+	})
+}
+
+func TestRunStageRefusesRealCaseInsensitiveOverlap(t *testing.T) {
+	probeRoot := t.TempDir()
+	mixedDir := filepath.Join(probeRoot, "BigQueryExporter")
+	lowerDir := filepath.Join(probeRoot, "bigqueryexporter")
+	require.NoError(t, os.MkdirAll(mixedDir, 0o755))
+
+	mixedInfo, err := os.Stat(mixedDir)
+	require.NoError(t, err)
+	lowerInfo, lowerErr := os.Stat(lowerDir)
+	if lowerErr != nil || !os.SameFile(mixedInfo, lowerInfo) {
+		t.Skip("case-sensitive filesystem")
+	}
+
+	repoRoot := repoRootForTest(t)
+	copyStagedDocs := func(t *testing.T, dstRepo string) {
+		t.Helper()
+		for _, doc := range stagedDocs {
+			src, readErr := os.ReadFile(filepath.Join(repoRoot, doc.relPath))
+			require.NoError(t, readErr)
+			dst := filepath.Join(dstRepo, doc.relPath)
+			require.NoError(t, os.MkdirAll(filepath.Dir(dst), 0o755))
+			require.NoError(t, os.WriteFile(dst, src, 0o600))
+		}
+	}
+
+	t.Run("repo at case-variant component dir", func(t *testing.T) {
+		out := t.TempDir()
+		mixedRepo := filepath.Join(out, "exporter", "BigQueryExporter")
+		copyStagedDocs(t, mixedRepo)
+
+		runErr := runStage(stageOptions{
+			repoDir:        mixedRepo,
+			pr:             1,
+			outDir:         out,
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.Error(t, runErr)
+		assert.Contains(t, runErr.Error(), "inside")
+		_, statErr := os.Stat(filepath.Join(mixedRepo, stagedDocs[0].relPath))
+		require.NoError(t, statErr, "case-variant repo must not be deleted")
+	})
+
+	t.Run("repo nested inside case-variant component dir", func(t *testing.T) {
+		out := t.TempDir()
+		nestedRepo := filepath.Join(out, "exporter", "BigQueryExporter", "sub")
+		copyStagedDocs(t, nestedRepo)
+
+		runErr := runStage(stageOptions{
+			repoDir:        nestedRepo,
+			pr:             1,
+			outDir:         out,
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.Error(t, runErr)
+		assert.Contains(t, runErr.Error(), "inside")
+		_, statErr := os.Stat(filepath.Join(nestedRepo, stagedDocs[0].relPath))
+		require.NoError(t, statErr, "nested case-variant repo must not be deleted")
+	})
+
+	t.Run("local-repo at case-variant component dir", func(t *testing.T) {
+		out := t.TempDir()
+		mixedLocal := filepath.Join(out, "exporter", "BigQueryExporter")
+		require.NoError(t, os.MkdirAll(mixedLocal, 0o755))
+		goMod := filepath.Join(mixedLocal, "go.mod")
+		require.NoError(t, os.WriteFile(goMod, []byte("module "+contribcheck.LibraryPath+"\n\ngo 1.24.0\n"), 0o600))
+
+		runErr := runStage(stageOptions{
+			repoDir:        repoRoot,
+			pr:             1,
+			outDir:         out,
+			libraryVersion: contribcheck.LibraryVersion,
+			localRepoDir:   mixedLocal,
+		})
+		require.Error(t, runErr)
+		assert.Contains(t, runErr.Error(), "inside")
+		_, statErr := os.Stat(goMod)
+		require.NoError(t, statErr, "case-variant local-repo must not be deleted")
+	})
+
+	t.Run("out at case-variant repo root", func(t *testing.T) {
+		base := t.TempDir()
+		repoDir := filepath.Join(base, "MyRepo")
+		copyStagedDocs(t, repoDir)
+
+		runErr := runStage(stageOptions{
+			repoDir:        repoDir,
+			pr:             1,
+			outDir:         filepath.Join(base, "myrepo"),
+			libraryVersion: contribcheck.LibraryVersion,
+		})
+		require.Error(t, runErr)
+		assert.Contains(t, runErr.Error(), "inside")
+		_, statErr := os.Stat(filepath.Join(repoDir, filepath.FromSlash(contribcheck.ComponentDir)))
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+}
