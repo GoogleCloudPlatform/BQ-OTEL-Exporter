@@ -6,10 +6,13 @@ v3.4.1 evaluates every argument of `and`/`or`, so a guard such as
 `and (hasKey .Values.autoscaling "behavior") (hasKey .Values.autoscaling.behavior "scaleDown")`
 cannot protect the second lookup there.
 */ -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "autoscaling" "value" .Values.autoscaling) -}}
 {{- $autoscaling := .Values.autoscaling | default dict -}}
 {{- $autoscalingEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "autoscaling.enabled" "block" $autoscaling "key" "enabled" "default" false)) "true" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "persistence" "value" .Values.persistence) -}}
 {{- $persistence := .Values.persistence | default dict -}}
 {{- $persistenceEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistence.enabled" "block" $persistence "key" "enabled" "default" false)) "true" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "persistentQueue" "value" .Values.persistentQueue) -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
 {{- $persistentQueueEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistentQueue.enabled" "block" $persistentQueue "key" "enabled" "default" false)) "true" -}}
 {{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
@@ -21,15 +24,20 @@ cannot protect the second lookup there.
 {{- if or (not (hasKey $autoscaling "minReplicas")) (eq (printf "%T" $autoscaling.minReplicas) "<nil>") (eq (printf "%v" $autoscaling.minReplicas) "") -}}
 {{- fail "autoscaling.minReplicas must be set when autoscaling.enabled is true (for example 2)" -}}
 {{- end -}}
-{{- $minReplicas := include "bigquery-otel-collector.intValue" (dict "name" "autoscaling.minReplicas" "value" $autoscaling.minReplicas) -}}
+{{- $minReplicas := include "bigquery-otel-collector.intValue" (dict "name" "autoscaling.minReplicas" "value" $autoscaling.minReplicas "min" 1) -}}
 {{- if or (not (hasKey $autoscaling "maxReplicas")) (eq (printf "%T" $autoscaling.maxReplicas) "<nil>") (eq (printf "%v" $autoscaling.maxReplicas) "") -}}
 {{- fail "autoscaling.maxReplicas must be set when autoscaling.enabled is true (for example 10)" -}}
 {{- end -}}
-{{- $maxReplicas := include "bigquery-otel-collector.intValue" (dict "name" "autoscaling.maxReplicas" "value" $autoscaling.maxReplicas) -}}
+{{- $maxReplicas := include "bigquery-otel-collector.intValue" (dict "name" "autoscaling.maxReplicas" "value" $autoscaling.maxReplicas "min" 1) -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "autoscaling.admittedRateMetric" "value" $autoscaling.admittedRateMetric) -}}
 {{- $admittedRateMetric := $autoscaling.admittedRateMetric | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "autoscaling.queueDepthMetric" "value" $autoscaling.queueDepthMetric) -}}
 {{- $queueDepthMetric := $autoscaling.queueDepthMetric | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "autoscaling.queueAgeMetric" "value" $autoscaling.queueAgeMetric) -}}
 {{- $queueAgeMetric := $autoscaling.queueAgeMetric | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "autoscaling.behavior" "value" $autoscaling.behavior) -}}
 {{- $behavior := $autoscaling.behavior | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "autoscaling.behavior.scaleDown" "value" $behavior.scaleDown) -}}
 {{- $scaleDown := $behavior.scaleDown | default dict -}}
 {{- if hasKey $autoscaling "admittedRateMetric" -}}
 {{- $admittedName := printf "%v" $admittedRateMetric.name -}}
@@ -52,7 +60,7 @@ cannot protect the second lookup there.
 {{- fail "autoscaling.queueAgeMetric is not supported on exporterhelper v0.165.0 (which does not emit a queue-age metric); scale on targetCPUUtilizationPercentage, admittedRateMetric, or queueDepthMetric (otelcol_exporter_queue_size) instead" -}}
 {{- end -}}
 {{- end -}}
-{{- $targetCPU := include "bigquery-otel-collector.optionalIntValue" (dict "name" "autoscaling.targetCPUUtilizationPercentage" "block" $autoscaling "key" "targetCPUUtilizationPercentage" "omitZero" true) -}}
+{{- $targetCPU := include "bigquery-otel-collector.optionalIntValue" (dict "name" "autoscaling.targetCPUUtilizationPercentage" "block" $autoscaling "key" "targetCPUUtilizationPercentage" "omitZero" true "min" 0) -}}
 {{- $hasCPU := false -}}
 {{- if ne $targetCPU "" -}}
 {{- $hasCPU = gt (int $targetCPU) 0 -}}
@@ -80,11 +88,11 @@ cannot protect the second lookup there.
 {{- fail (printf "autoscaling.behavior.scaleDown.selectPolicy must be empty, Disabled, Min, or Max when persistentQueue.enabled is false (got %q)" $scaleDownSelectPolicy) -}}
 {{- end -}}
 {{- $stabilizationWindow := 0 -}}
-{{- $scaleDownWindow := include "bigquery-otel-collector.optionalIntValue" (dict "name" "autoscaling.behavior.scaleDown.stabilizationWindowSeconds" "block" $scaleDown "key" "stabilizationWindowSeconds" "omitZero" false) -}}
+{{- $scaleDownWindow := include "bigquery-otel-collector.optionalIntValue" (dict "name" "autoscaling.behavior.scaleDown.stabilizationWindowSeconds" "block" $scaleDown "key" "stabilizationWindowSeconds" "omitZero" false "min" 0) -}}
 {{- if ne $scaleDownWindow "" -}}
 {{- $stabilizationWindow = int $scaleDownWindow -}}
 {{- else -}}
-{{- $legacyWindow := include "bigquery-otel-collector.optionalIntValue" (dict "name" "autoscaling.behavior.scaleDownStabilizationWindowSeconds" "block" $behavior "key" "scaleDownStabilizationWindowSeconds" "omitZero" false) -}}
+{{- $legacyWindow := include "bigquery-otel-collector.optionalIntValue" (dict "name" "autoscaling.behavior.scaleDownStabilizationWindowSeconds" "block" $behavior "key" "scaleDownStabilizationWindowSeconds" "omitZero" false "min" 0) -}}
 {{- if ne $legacyWindow "" -}}
 {{- $stabilizationWindow = int $legacyWindow -}}
 {{- end -}}

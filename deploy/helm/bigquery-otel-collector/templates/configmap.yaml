@@ -1,30 +1,44 @@
 {{- /*
-Bind each optional values block this template reads once with `default dict`:
-bigquery and its traces, logs, and metrics blocks, offload, quarantine,
-redaction, write and write.backpressure, sendingQueue and sendingQueue.batch,
-healthCheck, persistence, and persistentQueue. A block that is missing (a
-release installed before it existed, upgraded with `helm upgrade
---reuse-values`) or set to null then renders as empty instead of failing on a
-nil pointer. Helm v3.4.1 evaluates every argument of `and`/`or`, so a `hasKey`
-guard in front of a lookup in the same `and` does not protect it. receivers
-ports are resolved via _helpers.tpl (missing/null defaults, non-map blocks fail closed), and
-persistentQueue.mountPath is validated and bound via _helpers.tpl behind the guard below.
+Validate required top-level `bigquery` mapping, and bind each optional values
+block this template reads once with `default dict`: bigquery's traces, logs, and
+metrics blocks, offload, quarantine, redaction, write and write.backpressure,
+sendingQueue and sendingQueue.batch, healthCheck, persistence, and
+persistentQueue. An optional block that is missing (a release installed before
+it existed, upgraded with `helm upgrade --reuse-values`) or set to null then
+renders as empty instead of failing on a nil pointer. Helm v3.4.1 evaluates
+every argument of `and`/`or`, so a `hasKey` guard in front of a lookup in the
+same `and` does not protect it. receivers ports are resolved via _helpers.tpl
+(missing/null defaults, non-map blocks fail closed), and persistentQueue.mountPath
+is validated and bound via _helpers.tpl behind the guard below.
 */ -}}
-{{- $bigquery := .Values.bigquery | default dict -}}
+{{- if not (kindIs "map" .Values.bigquery) -}}
+{{- fail (printf "bigquery must be a non-null mapping (got %T)" .Values.bigquery) -}}
+{{- end -}}
+{{- $bigquery := .Values.bigquery -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "bigquery.traces" "value" $bigquery.traces) -}}
 {{- $traces := $bigquery.traces | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "bigquery.logs" "value" $bigquery.logs) -}}
 {{- $logs := $bigquery.logs | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "bigquery.metrics" "value" $bigquery.metrics) -}}
 {{- $metrics := $bigquery.metrics | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "credentials" "value" .Values.credentials) -}}
 {{- $credentials := .Values.credentials | default dict -}}
 {{- $credentialsFile := include "bigquery-otel-collector.credentialsFile" . -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "endpoint" "value" .Values.endpoint) -}}
 {{- $endpoint := .Values.endpoint | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "endpoint.tls" "value" $endpoint.tls) -}}
 {{- $endpointTLS := $endpoint.tls | default dict -}}
 {{- $tlsCAFile := include "bigquery-otel-collector.tlsCAFile" . -}}
 {{- $tlsClientCertFile := include "bigquery-otel-collector.tlsClientCertFile" . -}}
 {{- $tlsClientKeyFile := include "bigquery-otel-collector.tlsClientKeyFile" . -}}
 {{- $tlsIncludeSystemCA := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "endpoint.tls.includeSystemCACertsPool" "block" $endpointTLS "key" "includeSystemCACertsPool" "default" false)) "true" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "limits" "value" .Values.limits) -}}
 {{- $limits := .Values.limits | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "offload" "value" .Values.offload) -}}
 {{- $offload := .Values.offload | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "quarantine" "value" .Values.quarantine) -}}
 {{- $quarantine := .Values.quarantine | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "redaction" "value" .Values.redaction) -}}
 {{- $redaction := .Values.redaction | default dict -}}
 {{- $healthEnabled := eq (include "bigquery-otel-collector.healthCheckEnabled" .) "true" -}}
 {{- $healthPort := include "bigquery-otel-collector.healthCheckPort" . -}}
@@ -36,8 +50,11 @@ persistentQueue.mountPath is validated and bound via _helpers.tpl behind the gua
 {{- $logsPipelineEnabled := eq (include "bigquery-otel-collector.pipelineEnabled" (dict "root" . "signal" "logs")) "true" -}}
 {{- $metricsPipelineEnabled := eq (include "bigquery-otel-collector.pipelineEnabled" (dict "root" . "signal" "metrics")) "true" -}}
 {{- $trimAccessLogsEnabled := eq (include "bigquery-otel-collector.trimAccessLogsEnabled" .) "true" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "write" "value" .Values.write) -}}
 {{- $write := .Values.write | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "write.keepalive" "value" $write.keepalive) -}}
 {{- $keepalive := $write.keepalive | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "write.backpressure" "value" $write.backpressure) -}}
 {{- $backpressure := $write.backpressure | default dict -}}
 {{- $enableMultiplexing := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "write.enableMultiplexing" "block" $write "key" "enableMultiplexing" "default" true)) "true" -}}
 {{- $permitWithoutStream := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "write.keepalive.permitWithoutStream" "block" $keepalive "key" "permitWithoutStream" "default" false)) "true" -}}
@@ -118,11 +135,15 @@ persistentQueue.mountPath is validated and bound via _helpers.tpl behind the gua
 {{- $impersonateSA = trim (printf "%v" $credentials.impersonateServiceAccount) -}}
 {{- end -}}
 {{- end -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "sendingQueue" "value" .Values.sendingQueue) -}}
 {{- $sendingQueue := .Values.sendingQueue | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "sendingQueue.batch" "value" $sendingQueue.batch) -}}
 {{- $batch := $sendingQueue.batch | default dict -}}
 {{- $batchEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "sendingQueue.batch.enabled" "block" $batch "key" "enabled" "default" false)) "true" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "persistence" "value" .Values.persistence) -}}
 {{- $persistence := .Values.persistence | default dict -}}
 {{- $persistenceEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistence.enabled" "block" $persistence "key" "enabled" "default" false)) "true" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "persistentQueue" "value" .Values.persistentQueue) -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
 {{- $persistentQueueEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistentQueue.enabled" "block" $persistentQueue "key" "enabled" "default" false)) "true" -}}
 {{- if not (or $tracesPipelineEnabled $logsPipelineEnabled $metricsPipelineEnabled) -}}
@@ -141,12 +162,12 @@ persistentQueue.mountPath is validated and bound via _helpers.tpl behind the gua
 {{- $batchMaxSizeStr := "" -}}
 {{- if $batchEnabled -}}
 {{- $batchMinSize := 0 -}}
-{{- $batchMinSizeStr = include "bigquery-otel-collector.optionalIntValue" (dict "name" "sendingQueue.batch.minSize" "block" $batch "key" "minSize" "omitZero" false) -}}
+{{- $batchMinSizeStr = include "bigquery-otel-collector.optionalIntValue" (dict "name" "sendingQueue.batch.minSize" "block" $batch "key" "minSize" "omitZero" false "min" 0) -}}
 {{- if ne $batchMinSizeStr "" -}}
 {{- $batchMinSize = int $batchMinSizeStr -}}
 {{- end -}}
 {{- $batchMaxSize := 0 -}}
-{{- $batchMaxSizeStr = include "bigquery-otel-collector.optionalIntValue" (dict "name" "sendingQueue.batch.maxSize" "block" $batch "key" "maxSize" "omitZero" true) -}}
+{{- $batchMaxSizeStr = include "bigquery-otel-collector.optionalIntValue" (dict "name" "sendingQueue.batch.maxSize" "block" $batch "key" "maxSize" "omitZero" true "min" 0) -}}
 {{- if ne $batchMaxSizeStr "" -}}
 {{- $batchMaxSize = int $batchMaxSizeStr -}}
 {{- end -}}
@@ -256,7 +277,7 @@ data:
             - {{ . | quote }}
             {{- end }}
           {{- end }}
-          {{- $tracesPartExp := include "bigquery-otel-collector.optionalIntValue" (dict "name" "bigquery.traces.partitionExpirationDays" "block" $traces "key" "partitionExpirationDays" "omitZero" true) }}
+          {{- $tracesPartExp := include "bigquery-otel-collector.optionalIntValue" (dict "name" "bigquery.traces.partitionExpirationDays" "block" $traces "key" "partitionExpirationDays" "omitZero" true "min" 0) }}
           {{- if $tracesPartExp }}
           partition_expiration_days: {{ $tracesPartExp }}
           {{- end }}
@@ -275,6 +296,7 @@ data:
           {{- if $traces.maxStaleness }}
           max_staleness: {{ $traces.maxStaleness | quote }}
           {{- end }}
+          {{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "bigquery.traces.searchIndex" "value" $traces.searchIndex) }}
           {{- with $traces.searchIndex }}
           {{- if or .columns .analyzer }}
           search_index:
@@ -300,7 +322,7 @@ data:
             - {{ . | quote }}
             {{- end }}
           {{- end }}
-          {{- $logsPartExp := include "bigquery-otel-collector.optionalIntValue" (dict "name" "bigquery.logs.partitionExpirationDays" "block" $logs "key" "partitionExpirationDays" "omitZero" true) }}
+          {{- $logsPartExp := include "bigquery-otel-collector.optionalIntValue" (dict "name" "bigquery.logs.partitionExpirationDays" "block" $logs "key" "partitionExpirationDays" "omitZero" true "min" 0) }}
           {{- if $logsPartExp }}
           partition_expiration_days: {{ $logsPartExp }}
           {{- end }}
@@ -322,6 +344,7 @@ data:
           {{- if not $synthLogID }}
           synthesize_insert_id: false
           {{- end }}
+          {{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "bigquery.logs.searchIndex" "value" $logs.searchIndex) }}
           {{- with $logs.searchIndex }}
           {{- if or .columns .analyzer }}
           search_index:
@@ -347,7 +370,7 @@ data:
             - {{ . | quote }}
             {{- end }}
           {{- end }}
-          {{- $metricsPartExp := include "bigquery-otel-collector.optionalIntValue" (dict "name" "bigquery.metrics.partitionExpirationDays" "block" $metrics "key" "partitionExpirationDays" "omitZero" true) }}
+          {{- $metricsPartExp := include "bigquery-otel-collector.optionalIntValue" (dict "name" "bigquery.metrics.partitionExpirationDays" "block" $metrics "key" "partitionExpirationDays" "omitZero" true "min" 0) }}
           {{- if $metricsPartExp }}
           partition_expiration_days: {{ $metricsPartExp }}
           {{- end }}
@@ -366,6 +389,7 @@ data:
           {{- if $metrics.maxStaleness }}
           max_staleness: {{ $metrics.maxStaleness | quote }}
           {{- end }}
+          {{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "bigquery.metrics.searchIndex" "value" $metrics.searchIndex) }}
           {{- with $metrics.searchIndex }}
           {{- if or .columns .analyzer }}
           search_index:
@@ -466,13 +490,13 @@ data:
             {{- end }}
           {{- end }}
         {{- end }}
-        {{- $limitsMaxAttributeCount := include "bigquery-otel-collector.optionalIntValue" (dict "name" "limits.maxAttributeCount" "block" $limits "key" "maxAttributeCount" "omitZero" true) }}
-        {{- $limitsMaxEventCount := include "bigquery-otel-collector.optionalIntValue" (dict "name" "limits.maxEventCount" "block" $limits "key" "maxEventCount" "omitZero" true) }}
-        {{- $limitsMaxLinkCount := include "bigquery-otel-collector.optionalIntValue" (dict "name" "limits.maxLinkCount" "block" $limits "key" "maxLinkCount" "omitZero" true) }}
-        {{- $limitsMaxNestingDepth := include "bigquery-otel-collector.optionalIntValue" (dict "name" "limits.maxNestingDepth" "block" $limits "key" "maxNestingDepth" "omitZero" true) }}
-        {{- $limitsMaxCollectionSize := include "bigquery-otel-collector.optionalIntValue" (dict "name" "limits.maxCollectionSize" "block" $limits "key" "maxCollectionSize" "omitZero" true) }}
-        {{- $limitsMaxAttributeKeyBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "limits.maxAttributeKeyBytes" "block" $limits "key" "maxAttributeKeyBytes" "omitZero" true) }}
-        {{- $limitsMaxValueBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "limits.maxValueBytes" "block" $limits "key" "maxValueBytes" "omitZero" true) }}
+        {{- $limitsMaxAttributeCount := include "bigquery-otel-collector.optionalIntValue" (dict "name" "limits.maxAttributeCount" "block" $limits "key" "maxAttributeCount" "omitZero" true "min" 0) }}
+        {{- $limitsMaxEventCount := include "bigquery-otel-collector.optionalIntValue" (dict "name" "limits.maxEventCount" "block" $limits "key" "maxEventCount" "omitZero" true "min" 0) }}
+        {{- $limitsMaxLinkCount := include "bigquery-otel-collector.optionalIntValue" (dict "name" "limits.maxLinkCount" "block" $limits "key" "maxLinkCount" "omitZero" true "min" 0) }}
+        {{- $limitsMaxNestingDepth := include "bigquery-otel-collector.optionalIntValue" (dict "name" "limits.maxNestingDepth" "block" $limits "key" "maxNestingDepth" "omitZero" true "min" 0) }}
+        {{- $limitsMaxCollectionSize := include "bigquery-otel-collector.optionalIntValue" (dict "name" "limits.maxCollectionSize" "block" $limits "key" "maxCollectionSize" "omitZero" true "min" 0) }}
+        {{- $limitsMaxAttributeKeyBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "limits.maxAttributeKeyBytes" "block" $limits "key" "maxAttributeKeyBytes" "omitZero" true "min" 0) }}
+        {{- $limitsMaxValueBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "limits.maxValueBytes" "block" $limits "key" "maxValueBytes" "omitZero" true "min" 0) }}
         {{- if or $limitsMaxAttributeCount $limitsMaxEventCount $limitsMaxLinkCount $limitsMaxNestingDepth $limitsMaxCollectionSize $limitsMaxAttributeKeyBytes $limitsMaxValueBytes }}
         limits:
           {{- if $limitsMaxAttributeCount }}
@@ -498,10 +522,10 @@ data:
           {{- end }}
         {{- end }}
         {{- if $offloadEnabled }}
-        {{- $offloadMinBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "offload.minBytes" "block" $offload "key" "minBytes" "omitZero" true) }}
-        {{- $offloadMaxObjectBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "offload.maxObjectBytes" "block" $offload "key" "maxObjectBytes" "omitZero" true) }}
-        {{- $offloadMaxConcurrency := include "bigquery-otel-collector.optionalIntValue" (dict "name" "offload.maxConcurrency" "block" $offload "key" "maxConcurrency" "omitZero" true) }}
-        {{- $offloadCacheSize := include "bigquery-otel-collector.optionalIntValue" (dict "name" "offload.cacheSize" "block" $offload "key" "cacheSize" "omitZero" false) }}
+        {{- $offloadMinBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "offload.minBytes" "block" $offload "key" "minBytes" "omitZero" true "min" 0) }}
+        {{- $offloadMaxObjectBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "offload.maxObjectBytes" "block" $offload "key" "maxObjectBytes" "omitZero" true "min" 0) }}
+        {{- $offloadMaxConcurrency := include "bigquery-otel-collector.optionalIntValue" (dict "name" "offload.maxConcurrency" "block" $offload "key" "maxConcurrency" "omitZero" true "min" 0) }}
+        {{- $offloadCacheSize := include "bigquery-otel-collector.optionalIntValue" (dict "name" "offload.cacheSize" "block" $offload "key" "cacheSize" "omitZero" false "min" 0) }}
         offload:
           enabled: true
           bucket: {{ $offload.bucket | quote }}
@@ -532,8 +556,8 @@ data:
           {{- end }}
         {{- end }}
         {{- if $quarantineEnabled }}
-        {{- $quarantineMaxRawPayloadBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "quarantine.maxRawPayloadBytes" "block" $quarantine "key" "maxRawPayloadBytes" "omitZero" true) }}
-        {{- $quarantinePartExp := include "bigquery-otel-collector.optionalIntValue" (dict "name" "quarantine.partitionExpirationDays" "block" $quarantine "key" "partitionExpirationDays" "omitZero" false) }}
+        {{- $quarantineMaxRawPayloadBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "quarantine.maxRawPayloadBytes" "block" $quarantine "key" "maxRawPayloadBytes" "omitZero" true "min" 0) }}
+        {{- $quarantinePartExp := include "bigquery-otel-collector.optionalIntValue" (dict "name" "quarantine.partitionExpirationDays" "block" $quarantine "key" "partitionExpirationDays" "omitZero" false "min" 0) }}
         quarantine:
           enabled: true
           table: {{ $quarantine.table | quote }}
@@ -602,15 +626,16 @@ data:
         {{- end }}
         {{- end }}
         {{- end }}
-        {{- $writeMaxRequestBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "write.maxRequestBytes" "block" $write "key" "maxRequestBytes" "omitZero" true) }}
-        {{- $writeMaxRowBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "write.maxRowBytes" "block" $write "key" "maxRowBytes" "omitZero" true) }}
-        {{- $writeMaxInflightRequests := include "bigquery-otel-collector.optionalIntValue" (dict "name" "write.maxInflightRequests" "block" $write "key" "maxInflightRequests" "omitZero" true) }}
-        {{- $writeMaxInflightBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "write.maxInflightBytes" "block" $write "key" "maxInflightBytes" "omitZero" true) }}
-        {{- $writeStreamPoolSize := include "bigquery-otel-collector.optionalIntValue" (dict "name" "write.streamPoolSize" "block" $write "key" "streamPoolSize" "omitZero" true) }}
-        {{- $writeConnectionPoolSize := include "bigquery-otel-collector.optionalIntValue" (dict "name" "write.connectionPoolSize" "block" $write "key" "connectionPoolSize" "omitZero" true) }}
-        {{- $bpMinRequestBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "write.backpressure.minRequestBytes" "block" $backpressure "key" "minRequestBytes" "omitZero" true) }}
-        {{- $bpMinInflightRequests := include "bigquery-otel-collector.optionalIntValue" (dict "name" "write.backpressure.minInflightRequests" "block" $backpressure "key" "minInflightRequests" "omitZero" true) }}
-        {{- $hasBackpressure := or $hasBackpressureEnabled $bpMinRequestBytes $bpMinInflightRequests $backpressure.decreaseFactor $backpressure.recoveryInterval $backpressure.latencyThreshold }}
+        {{- $writeMaxRequestBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "write.maxRequestBytes" "block" $write "key" "maxRequestBytes" "omitZero" true "min" 0) }}
+        {{- $writeMaxRowBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "write.maxRowBytes" "block" $write "key" "maxRowBytes" "omitZero" true "min" 0) }}
+        {{- $writeMaxInflightRequests := include "bigquery-otel-collector.optionalIntValue" (dict "name" "write.maxInflightRequests" "block" $write "key" "maxInflightRequests" "omitZero" true "min" 0) }}
+        {{- $writeMaxInflightBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "write.maxInflightBytes" "block" $write "key" "maxInflightBytes" "omitZero" true "min" 0) }}
+        {{- $writeStreamPoolSize := include "bigquery-otel-collector.optionalIntValue" (dict "name" "write.streamPoolSize" "block" $write "key" "streamPoolSize" "omitZero" true "min" 0) }}
+        {{- $writeConnectionPoolSize := include "bigquery-otel-collector.optionalIntValue" (dict "name" "write.connectionPoolSize" "block" $write "key" "connectionPoolSize" "omitZero" true "min" 0) }}
+        {{- $bpMinRequestBytes := include "bigquery-otel-collector.optionalIntValue" (dict "name" "write.backpressure.minRequestBytes" "block" $backpressure "key" "minRequestBytes" "omitZero" true "min" 0) }}
+        {{- $bpMinInflightRequests := include "bigquery-otel-collector.optionalIntValue" (dict "name" "write.backpressure.minInflightRequests" "block" $backpressure "key" "minInflightRequests" "omitZero" true "min" 0) }}
+        {{- $bpDecreaseFactor := include "bigquery-otel-collector.optionalFloatValue" (dict "name" "write.backpressure.decreaseFactor" "block" $backpressure "key" "decreaseFactor" "omitZero" true "openUnitInterval" true) }}
+        {{- $hasBackpressure := or $hasBackpressureEnabled $bpMinRequestBytes $bpMinInflightRequests $bpDecreaseFactor $backpressure.recoveryInterval $backpressure.latencyThreshold }}
         {{- if or $writeMaxRequestBytes $writeMaxRowBytes $writeMaxInflightRequests $writeMaxInflightBytes $writeStreamPoolSize (not $enableMultiplexing) $writeConnectionPoolSize $write.compression $hasKeepalive $hasBackpressure }}
         write:
           {{- if $writeMaxRequestBytes }}
@@ -660,8 +685,8 @@ data:
             {{- if $bpMinInflightRequests }}
             min_inflight_requests: {{ $bpMinInflightRequests }}
             {{- end }}
-            {{- if $backpressure.decreaseFactor }}
-            decrease_factor: {{ $backpressure.decreaseFactor }}
+            {{- if $bpDecreaseFactor }}
+            decrease_factor: {{ $bpDecreaseFactor }}
             {{- end }}
             {{- if $backpressure.recoveryInterval }}
             recovery_interval: {{ $backpressure.recoveryInterval | quote }}
@@ -674,8 +699,8 @@ data:
         retry_on_failure:
           enabled: true
           max_elapsed_time: 900s
-        {{- $sqNumConsumers := include "bigquery-otel-collector.optionalIntValue" (dict "name" "sendingQueue.numConsumers" "block" $sendingQueue "key" "numConsumers" "omitZero" true) }}
-        {{- $sqQueueSize := include "bigquery-otel-collector.optionalIntValue" (dict "name" "sendingQueue.queueSize" "block" $sendingQueue "key" "queueSize" "omitZero" true) }}
+        {{- $sqNumConsumers := include "bigquery-otel-collector.optionalIntValue" (dict "name" "sendingQueue.numConsumers" "block" $sendingQueue "key" "numConsumers" "omitZero" true "min" 0) }}
+        {{- $sqQueueSize := include "bigquery-otel-collector.optionalIntValue" (dict "name" "sendingQueue.queueSize" "block" $sendingQueue "key" "queueSize" "omitZero" true "min" 0) }}
         sending_queue:
           enabled: true
           {{- if $sendingQueue.sizer }}

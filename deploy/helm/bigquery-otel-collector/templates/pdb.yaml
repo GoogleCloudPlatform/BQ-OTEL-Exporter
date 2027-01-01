@@ -1,3 +1,4 @@
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "podDisruptionBudget" "value" .Values.podDisruptionBudget) -}}
 {{- $pdb := .Values.podDisruptionBudget | default dict -}}
 {{- $pdbEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "podDisruptionBudget.enabled" "block" $pdb "key" "enabled" "default" false)) "true" -}}
 {{- if $pdbEnabled }}

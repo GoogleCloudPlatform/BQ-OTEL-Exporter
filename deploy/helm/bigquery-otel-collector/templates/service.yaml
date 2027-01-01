@@ -3,6 +3,7 @@
 {{- $healthPort := include "bigquery-otel-collector.healthCheckPort" . -}}
 {{- $grpcPort := include "bigquery-otel-collector.grpcPort" . -}}
 {{- $httpPort := include "bigquery-otel-collector.httpPort" . -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "persistentQueue" "value" .Values.persistentQueue) -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
 {{- $persistentQueueEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistentQueue.enabled" "block" $persistentQueue "key" "enabled" "default" false)) "true" -}}
 {{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}

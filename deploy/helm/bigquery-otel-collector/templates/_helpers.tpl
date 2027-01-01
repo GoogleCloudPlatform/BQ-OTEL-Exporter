@@ -7,13 +7,32 @@ installs, `--set <block>=null`, and `helm upgrade --reuse-values`.
 */ -}}
 
 {{- /*
+Fail closed if `.value` is neither missing/nil nor a map. Call before binding
+any optional mapping block with `| default dict` so non-map overrides (such as
+`--set telemetry=false`, `--set offload=true`, or `--set-string write=false`)
+never crash `hasKey` with a reflection error or silently fall back to `{}` and
+leave default-true features enabled.
+*/ -}}
+{{- define "bigquery-otel-collector.assertMapOrNil" -}}
+{{- $name := .name -}}
+{{- $val := .value -}}
+{{- if ne (printf "%T" $val) "<nil>" -}}
+{{- if not (kindIs "map" $val) -}}
+{{- fail (printf "%s must be a mapping when set (got %T)" $name $val) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
 Resolve whether Collector self-telemetry metrics are enabled.
 Defaults to "true" when telemetry / telemetry.metrics / enabled is unset or
 null (preserving `--reuse-values` compatibility); accepts boolean true/false
 and case-insensitive "true"/"false" strings; fails closed on invalid values.
 */ -}}
 {{- define "bigquery-otel-collector.metricsEnabled" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "telemetry" "value" .Values.telemetry) -}}
 {{- $telemetry := .Values.telemetry | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "telemetry.metrics" "value" $telemetry.metrics) -}}
 {{- $telemetryMetrics := $telemetry.metrics | default dict -}}
 {{- if hasKey $telemetryMetrics "enabled" -}}
 {{- if eq (printf "%T" $telemetryMetrics.enabled) "<nil>" -}}
@@ -40,6 +59,7 @@ empty; accepts boolean true/false and case-insensitive "true"/"false" strings;
 fails closed on invalid values (including literal "<nil>" strings).
 */ -}}
 {{- define "bigquery-otel-collector.healthCheckEnabled" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "healthCheck" "value" .Values.healthCheck) -}}
 {{- $healthCheck := .Values.healthCheck | default dict -}}
 {{- if hasKey $healthCheck "enabled" -}}
 {{- if eq (printf "%T" $healthCheck.enabled) "<nil>" -}}
@@ -67,6 +87,7 @@ and fails closed on malformed values including literal "<nil>" strings.
 */ -}}
 {{- define "bigquery-otel-collector.parseTCPPort" -}}
 {{- $name := .name -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" (printf "%s parent block" $name) "value" .block) -}}
 {{- $block := .block | default dict -}}
 {{- $port := int .default -}}
 {{- $enabled := .enabled -}}
@@ -145,6 +166,7 @@ Resolve and validate the OTLP HTTP receiver TCP port (default 4318).
 Resolve and validate the health_check extension TCP port (default 13133).
 */ -}}
 {{- define "bigquery-otel-collector.healthCheckPort" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "healthCheck" "value" .Values.healthCheck) -}}
 {{- $healthCheck := .Values.healthCheck | default dict -}}
 {{- $healthEnabled := eq (include "bigquery-otel-collector.healthCheckEnabled" .) "true" -}}
 {{- include "bigquery-otel-collector.parseTCPPort" (dict "name" "healthCheck.port" "block" $healthCheck "default" 13133 "enabled" $healthEnabled) -}}
@@ -157,7 +179,9 @@ collisions with OTLP gRPC, OTLP HTTP, and effective healthCheck ports.
 */ -}}
 {{- define "bigquery-otel-collector.metricsPort" -}}
 {{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "telemetry" "value" .Values.telemetry) -}}
 {{- $telemetry := .Values.telemetry | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "telemetry.metrics" "value" $telemetry.metrics) -}}
 {{- $telemetryMetrics := $telemetry.metrics | default dict -}}
 {{- $metricsPort := int (include "bigquery-otel-collector.parseTCPPort" (dict "name" "telemetry.metrics.port" "block" $telemetryMetrics "default" 8888 "enabled" $metricsEnabled)) -}}
 {{- if $metricsEnabled -}}
@@ -203,6 +227,7 @@ Resolve the StatefulSet spec.serviceName when persistentQueue.enabled is true:
      characters and a label value holds at most 63 characters.
 */ -}}
 {{- define "bigquery-otel-collector.statefulSetServiceName" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "persistentQueue" "value" .Values.persistentQueue) -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
 {{- $explicit := "" -}}
 {{- if hasKey $persistentQueue "serviceName" -}}
@@ -247,6 +272,7 @@ when the key is missing, null, or empty. Accepts booleans and case-insensitive
 */ -}}
 {{- define "bigquery-otel-collector.boolFlag" -}}
 {{- $name := .name -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" (printf "%s parent block" $name) "value" .block) -}}
 {{- $block := .block | default dict -}}
 {{- $key := .key -}}
 {{- $def := "false" -}}
@@ -387,6 +413,7 @@ not collide with, nest under, or mask /etc/otel.
 */ -}}
 {{- define "bigquery-otel-collector.validatePersistentQueueMountPath" -}}
 {{- $pqMountPath := "" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "persistentQueue" "value" .Values.persistentQueue) -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
 {{- if hasKey $persistentQueue "mountPath" -}}
 {{- if ne (printf "%T" $persistentQueue.mountPath) "<nil>" -}}
@@ -488,7 +515,9 @@ Resolve and validate `endpoint.tls.ca_file` (from `caSecretName` or `caFile`).
 Returns the resolved CA file path or "".
 */ -}}
 {{- define "bigquery-otel-collector.tlsCAFile" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "endpoint" "value" .Values.endpoint) -}}
 {{- $endpoint := .Values.endpoint | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "endpoint.tls" "value" $endpoint.tls) -}}
 {{- $tls := $endpoint.tls | default dict -}}
 {{- $secretName := "" -}}
 {{- if hasKey $tls "caSecretName" -}}
@@ -530,7 +559,9 @@ Resolve and validate `endpoint.tls.cert_file` (from `clientSecretName` or
 `certFile`) and enforce paired `certFile`/`keyFile` rules. Returns path or "".
 */ -}}
 {{- define "bigquery-otel-collector.tlsClientCertFile" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "endpoint" "value" .Values.endpoint) -}}
 {{- $endpoint := .Values.endpoint | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "endpoint.tls" "value" $endpoint.tls) -}}
 {{- $tls := $endpoint.tls | default dict -}}
 {{- $secretName := "" -}}
 {{- if hasKey $tls "clientSecretName" -}}
@@ -591,7 +622,9 @@ Resolve and validate `endpoint.tls.key_file` (from `clientSecretName` or `keyFil
 Returns path or "".
 */ -}}
 {{- define "bigquery-otel-collector.tlsClientKeyFile" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "endpoint" "value" .Values.endpoint) -}}
 {{- $endpoint := .Values.endpoint | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "endpoint.tls" "value" $endpoint.tls) -}}
 {{- $tls := $endpoint.tls | default dict -}}
 {{- $secretName := "" -}}
 {{- if hasKey $tls "clientSecretName" -}}
@@ -637,10 +670,11 @@ zero integer mantissas (such as "09" or "030"), non-finite or fractional values
 {{- define "bigquery-otel-collector.intValue" -}}
 {{- $name := .name -}}
 {{- $val := .value -}}
+{{- $res := "" -}}
 {{- if eq (printf "%T" $val) "<nil>" -}}
 {{- fail (printf "%s must be an integer (got <nil>)" $name) -}}
 {{- else if or (kindIs "int" $val) (kindIs "int8" $val) (kindIs "int16" $val) (kindIs "int32" $val) (kindIs "int64" $val) -}}
-{{- printf "%d" $val -}}
+{{- $res = printf "%d" $val -}}
 {{- else if or (kindIs "uint" $val) (kindIs "uint8" $val) (kindIs "uint16" $val) (kindIs "uint32" $val) (kindIs "uint64" $val) -}}
 {{- $digits := printf "%d" $val -}}
 {{- if gt (len $digits) 19 -}}
@@ -650,7 +684,7 @@ zero integer mantissas (such as "09" or "030"), non-finite or fractional values
 {{- fail (printf "%s (%s) is out of 64-bit integer range" $name $digits) -}}
 {{- end -}}
 {{- end -}}
-{{- $digits -}}
+{{- $res = $digits -}}
 {{- else if or (kindIs "float32" $val) (kindIs "float64" $val) -}}
 {{- $rawF := printf "%v" $val -}}
 {{- if regexMatch "(?i)nan|inf" $rawF -}}
@@ -697,7 +731,7 @@ zero integer mantissas (such as "09" or "030"), non-finite or fractional values
 {{- fail (printf "%s (%s) is out of 64-bit integer range" $name $rawF) -}}
 {{- end -}}
 {{- end -}}
-{{- $exact -}}
+{{- $res = $exact -}}
 {{- else if kindIs "string" $val -}}
 {{- $raw := trim $val -}}
 {{- if eq $raw "" -}}
@@ -725,7 +759,7 @@ zero integer mantissas (such as "09" or "030"), non-finite or fractional values
 {{- $fracPart = regexReplaceAll "0+$" $fracPart "" -}}
 {{- $intPart = regexReplaceAll "^0+" $intPart "" -}}
 {{- if and (eq $intPart "") (eq $fracPart "") -}}
-0
+{{- $res = "0" -}}
 {{- else -}}
 {{- $expNeg := regexMatch "^-" $expStr -}}
 {{- $expMag := regexReplaceAll "^[+-]?0*" $expStr "" -}}
@@ -767,7 +801,7 @@ zero integer mantissas (such as "09" or "030"), non-finite or fractional values
 {{- fail (printf "%s (%q) is out of 64-bit integer range" $name $val) -}}
 {{- end -}}
 {{- $zeros := printf "%0*d" $exp 0 -}}
-{{- $digits = regexReplaceAll "^0+" (printf "%s%s%s" $intPart $fracPart (slice $zeros (len $fracPart))) "" -}}
+{{- $digits = regexReplaceAll "^0+" (printf "%s%s%s" $intPart $fracPart (substr (len $fracPart) (len $zeros) $zeros)) "" -}}
 {{- end -}}
 {{- end -}}
 {{- if gt (len $digits) 19 -}}
@@ -782,19 +816,31 @@ zero integer mantissas (such as "09" or "030"), non-finite or fractional values
 {{- end -}}
 {{- end -}}
 {{- if $neg -}}
-{{- printf "-%s" $digits -}}
+{{- $res = printf "-%s" $digits -}}
 {{- else -}}
-{{- $digits -}}
+{{- $res = $digits -}}
 {{- end -}}
 {{- end -}}
 {{- else -}}
 {{- fail (printf "%s (%v) must be an integer (got %T)" $name $val $val) -}}
 {{- end -}}
+{{- if hasKey . "min" -}}
+{{- if ne (printf "%T" .min) "<nil>" -}}
+{{- $minVal := int .min -}}
+{{- if and (ge $minVal 0) (regexMatch "^-" $res) -}}
+{{- fail (printf "%s (%s) must be >= %d" $name $res $minVal) -}}
+{{- else if lt (int $res) $minVal -}}
+{{- fail (printf "%s (%s) must be >= %d" $name $res $minVal) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $res -}}
 {{- end -}}
 
 {{- /*
 Resolves an optional integer key from a map block (`.block` / `.key`), failing
-closed with `.name` on invalid types or malformed numeric strings.
+closed with `.name` on non-map parent blocks, invalid types, malformed numeric
+strings, or values below optional `.min`.
 - Missing key, nil value, or exact empty string "" returns "" (omitted).
 - Any other value (including booleans such as false, maps, slices, whitespace-
   only strings, or fractional/leading-zero strings) is validated via
@@ -804,14 +850,14 @@ closed with `.name` on invalid types or malformed numeric strings.
   `--set-string` "0"/"0.0" produce identical manifests.
 */ -}}
 {{- define "bigquery-otel-collector.optionalIntValue" -}}
-{{- $block := .block -}}
-{{- $key := .key -}}
 {{- $name := .name -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" (printf "%s parent block" $name) "value" .block) -}}
+{{- $block := .block | default dict -}}
+{{- $key := .key -}}
 {{- $omitZero := false -}}
 {{- if hasKey . "omitZero" -}}
 {{- $omitZero = .omitZero -}}
 {{- end -}}
-{{- if kindIs "map" $block -}}
 {{- if hasKey $block $key -}}
 {{- $val := index $block $key -}}
 {{- if ne (printf "%T" $val) "<nil>" -}}
@@ -822,10 +868,149 @@ closed with `.name` on invalid types or malformed numeric strings.
 {{- end -}}
 {{- end -}}
 {{- if not $isEmptyStr -}}
-{{- $parsed := include "bigquery-otel-collector.intValue" (dict "name" $name "value" $val) -}}
+{{- $parsed := "" -}}
+{{- if hasKey . "min" -}}
+{{- $parsed = include "bigquery-otel-collector.intValue" (dict "name" $name "value" $val "min" .min) -}}
+{{- else -}}
+{{- $parsed = include "bigquery-otel-collector.intValue" (dict "name" $name "value" $val) -}}
+{{- end -}}
 {{- if not (and $omitZero (eq $parsed "0")) -}}
 {{- $parsed -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Resolves an optional finite floating-point key from a map block (`.block` /
+`.key`), failing closed with `.name` on non-map parent blocks, invalid types
+(booleans, maps, slices), NaN/Inf, whitespace-only, octal-like leading-zero, or
+multiline/malformed numeric strings.
+- Missing key, nil value, or exact empty string "" returns "" (omitted).
+- When `.omitZero` is true and the value equals zero (0, 0.0, -0.0, "0", "0.0",
+  "-0", "0e0"), returns "" so numeric 0 and `--set-string` "0" render alike.
+- When `.openUnitInterval` is true, enforces strictly 0 < float64(v) < 1
+  (rejecting <= 0, >= 1, float64 underflow to 0, and values rounding to 1).
+*/ -}}
+{{- define "bigquery-otel-collector.optionalFloatValue" -}}
+{{- $name := .name -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" (printf "%s parent block" $name) "value" .block) -}}
+{{- $block := .block | default dict -}}
+{{- $key := .key -}}
+{{- $omitZero := false -}}
+{{- if hasKey . "omitZero" -}}
+{{- $omitZero = .omitZero -}}
+{{- end -}}
+{{- $openUnit := false -}}
+{{- if hasKey . "openUnitInterval" -}}
+{{- $openUnit = .openUnitInterval -}}
+{{- end -}}
+{{- if hasKey $block $key -}}
+{{- $val := index $block $key -}}
+{{- if ne (printf "%T" $val) "<nil>" -}}
+{{- $isEmptyStr := false -}}
+{{- if kindIs "string" $val -}}
+{{- if eq $val "" -}}
+{{- $isEmptyStr = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $isEmptyStr -}}
+{{- $raw := "" -}}
+{{- if or (kindIs "int" $val) (kindIs "int8" $val) (kindIs "int16" $val) (kindIs "int32" $val) (kindIs "int64" $val) (kindIs "uint" $val) (kindIs "uint8" $val) (kindIs "uint16" $val) (kindIs "uint32" $val) (kindIs "uint64" $val) -}}
+{{- $raw = printf "%d" $val -}}
+{{- else if or (kindIs "float32" $val) (kindIs "float64" $val) -}}
+{{- $raw = printf "%v" $val -}}
+{{- if regexMatch "(?i)nan|inf" $raw -}}
+{{- fail (printf "%s (%s) must be a finite number" $name $raw) -}}
+{{- end -}}
+{{- else if kindIs "string" $val -}}
+{{- $raw = trim $val -}}
+{{- if eq $raw "" -}}
+{{- fail (printf "%s (%q) must be a finite number" $name $val) -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "%s (%v) must be a finite number (got %T)" $name $val $val) -}}
+{{- end -}}
+{{- if not (regexMatch "\\A[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?\\z" $raw) -}}
+{{- fail (printf "%s (%q) must be a finite number" $name $raw) -}}
+{{- end -}}
+{{- $neg := regexMatch "^-" $raw -}}
+{{- $u := regexReplaceAll "^[+-]" $raw "" -}}
+{{- $mant := regexReplaceAll "[eE].*$" $u "" -}}
+{{- $expStr := "" -}}
+{{- if regexMatch "[eE]" $u -}}
+{{- $expStr = regexReplaceAll "^.*[eE]" $u "" -}}
+{{- end -}}
+{{- $intPart := $mant -}}
+{{- $fracPart := "" -}}
+{{- if contains "." $mant -}}
+{{- $intPart = regexReplaceAll "\\..*$" $mant "" -}}
+{{- $fracPart = regexReplaceAll "^[^.]*\\." $mant "" -}}
+{{- end -}}
+{{- if regexMatch "^0[0-9]+$" $intPart -}}
+{{- fail (printf "%s (%q) must be a base-10 number without leading zeros" $name $raw) -}}
+{{- end -}}
+{{- $fracSig := regexReplaceAll "0+$" $fracPart "" -}}
+{{- $intSig := regexReplaceAll "^0+" $intPart "" -}}
+{{- if and (eq $intSig "") (eq $fracSig "") -}}
+{{- if not $omitZero -}}
+{{- if $openUnit -}}
+{{- fail (printf "%s (%q) must be strictly between 0 and 1" $name $raw) -}}
+{{- end -}}
+0
+{{- end -}}
+{{- else -}}
+{{- $expNeg := regexMatch "^-" $expStr -}}
+{{- $expMag := regexReplaceAll "^[+-]?0*" $expStr "" -}}
+{{- $exp := 0 -}}
+{{- if ne $expMag "" -}}
+{{- if gt (len $expMag) 4 -}}
+{{- if $expNeg -}}
+{{- fail (printf "%s (%q) underflows float64 range" $name $raw) -}}
+{{- else -}}
+{{- fail (printf "%s (%q) overflows float64 range" $name $raw) -}}
+{{- end -}}
+{{- end -}}
+{{- $exp = int $expMag -}}
+{{- if $expNeg -}}
+{{- $exp = sub 0 $exp -}}
+{{- end -}}
+{{- end -}}
+{{- $mag := 0 -}}
+{{- if ne $intSig "" -}}
+{{- $mag = add (sub (len $intSig) 1) $exp -}}
+{{- else -}}
+{{- $leadZeros := sub (len $fracSig) (len (regexReplaceAll "^0+" $fracSig "")) -}}
+{{- $mag = sub $exp (add $leadZeros 1) -}}
+{{- end -}}
+{{- if lt $mag -300 -}}
+{{- fail (printf "%s (%q) underflows float64 range" $name $raw) -}}
+{{- end -}}
+{{- if gt $mag 300 -}}
+{{- fail (printf "%s (%q) overflows float64 range" $name $raw) -}}
+{{- end -}}
+{{- if $openUnit -}}
+{{- if or $neg (ge $mag 0) -}}
+{{- fail (printf "%s (%q) must be strictly between 0 and 1" $name $raw) -}}
+{{- end -}}
+{{- if eq $mag -1 -}}
+{{- $sigDigits := regexReplaceAll "^0+" (printf "%s%s" $intSig $fracSig) "" -}}
+{{- if ge (len $sigDigits) 17 -}}
+{{- if ge (substr 0 17 $sigDigits) "99999999999999995" -}}
+{{- fail (printf "%s (%q) rounds to 1 and must be strictly between 0 and 1" $name $raw) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $out := regexReplaceAll "^\\+" $raw "" -}}
+{{- if regexMatch "^-?\\." $out -}}
+{{- $out = regexReplaceAll "^(-?)\\." $out "${1}0." -}}
+{{- end -}}
+{{- if regexMatch "\\.([eE]|$)" $out -}}
+{{- $out = regexReplaceAll "\\.([eE]|$)" $out "$1" -}}
+{{- end -}}
+{{- $out -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

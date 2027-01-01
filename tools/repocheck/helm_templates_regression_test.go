@@ -330,33 +330,60 @@ func TestHelmAutoCreateDatasetNilAndDeploymentNilBlocks(t *testing.T) {
 		}
 	})
 
-	t.Run("deployment_image_nil_and_bigquery_nil_render_cleanly", func(t *testing.T) {
-		for _, block := range []string{"image", "bigquery"} {
-			t.Run(block+"_nil", func(t *testing.T) {
+	t.Run("deployment_image_and_bigquery_null_omitted_or_non_map_fail_closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			block   string
+			tmpls   []string
+			wantErr string
+		}{
+			{block: "image", tmpls: []string{"deployment.yaml"}, wantErr: "image must be a non-null mapping"},
+			{block: "bigquery", tmpls: []string{"deployment.yaml", "configmap.yaml"}, wantErr: "bigquery must be a non-null mapping"},
+		} {
+			for _, mode := range []struct {
+				name string
+				edit func(map[string]any)
+			}{
+				{name: "null", edit: func(v map[string]any) { v[tc.block] = nil }},
+				{name: "omitted", edit: func(v map[string]any) { delete(v, tc.block) }},
+				{name: "string", edit: func(v map[string]any) { v[tc.block] = "bad" }},
+				{name: "bool", edit: func(v map[string]any) { v[tc.block] = false }},
+			} {
+				t.Run(tc.block+"_"+mode.name, func(t *testing.T) {
+					vals := helmValues(t, nil)
+					mode.edit(vals)
+					for _, tmpl := range tc.tmpls {
+						if _, err := renderHelmTemplateRealSA(t, "bq-otel", tmpl, vals); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+							t.Fatalf("%s (%s=%s) err = %v, want error containing %q", tmpl, tc.block, mode.name, err, tc.wantErr)
+						}
+						if _, err := renderHelmTemplateWithValuesErr(t, tmpl, vals); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+							t.Fatalf("%s standalone (%s=%s) err = %v, want error containing %q", tmpl, tc.block, mode.name, err, tc.wantErr)
+						}
+					}
+				})
+			}
+		}
+
+		for _, tc := range []struct {
+			name string
+			edit func(map[string]any)
+		}{
+			{name: "empty", edit: func(v map[string]any) { v["image"].(map[string]any)["repository"] = "" }},
+			{name: "whitespace", edit: func(v map[string]any) { v["image"].(map[string]any)["repository"] = "   " }},
+			{name: "null", edit: func(v map[string]any) { v["image"].(map[string]any)["repository"] = nil }},
+			{name: "omitted", edit: func(v map[string]any) { delete(v["image"].(map[string]any), "repository") }},
+			{name: "non_string", edit: func(v map[string]any) { v["image"].(map[string]any)["repository"] = 123 }},
+		} {
+			t.Run("image_repository_"+tc.name, func(t *testing.T) {
 				vals := helmValues(t, nil)
-				vals[block] = nil
-				depRaw, err := renderHelmTemplateRealSA(t, "bq-otel", "deployment.yaml", vals)
-				if err != nil {
-					t.Fatalf("render deployment.yaml (%s=nil): %v", block, err)
-				}
-				if strings.Contains(depRaw, "<no value>") {
-					t.Fatalf("deployment.yaml (%s=nil) contains <no value>:\n%s", block, depRaw)
-				}
-				depDoc := testsupport.ParseYAMLMap(t, "deployment.yaml", depRaw)
-				if got := testsupport.YAMLPath(depDoc, "kind"); got != "Deployment" {
-					t.Fatalf("deployment.yaml kind = %v, want Deployment", got)
-				}
-				if block == "bigquery" {
-					cmRaw, err := renderHelmTemplateRealSA(t, "bq-otel", "configmap.yaml", vals)
-					if err != nil {
-						t.Fatalf("render configmap.yaml (bigquery=nil): %v", err)
-					}
-					if strings.Contains(cmRaw, "<no value>") {
-						t.Fatalf("configmap.yaml (bigquery=nil) contains <no value>:\n%s", cmRaw)
-					}
-					cfg, _ := decodeHelmBigQueryExporterConfigUnvalidated(t, cmRaw)
-					if cfg.AutoCreate.Dataset {
-						t.Fatalf("expected AutoCreate.Dataset=false when bigquery=nil")
+				tc.edit(vals)
+				for _, fn := range []func(*testing.T, string, map[string]any) (string, error){
+					func(t *testing.T, tmpl string, v map[string]any) (string, error) {
+						return renderHelmTemplateRealSA(t, "bq-otel", tmpl, v)
+					},
+					renderHelmTemplateWithValuesErr,
+				} {
+					if _, err := fn(t, "deployment.yaml", vals); err == nil || !strings.Contains(err.Error(), "image.repository must be a non-empty string") {
+						t.Fatalf("deployment.yaml (image.repository=%s) err = %v, want image.repository error", tc.name, err)
 					}
 				}
 			})
@@ -852,6 +879,8 @@ func TestHelmIntValueHelperAndStrictFormatting(t *testing.T) {
 			{name: "str_1e7", val: "1e7", want: "10000000"},
 			{name: "str_1E_plus_7", val: "1E+7", want: "10000000"},
 			{name: "str_1e_plus_07", val: "1e+07", want: "10000000"},
+			{name: "str_1_5e3", val: "1.5e3", want: "1500"},
+			{name: "str_dot5e3", val: ".5e3", want: "500"},
 			{name: "str_3_5e1", val: "3.5e1", want: "35"},
 			{name: "str_dot5e1", val: ".5e1", want: "5"},
 			{name: "str_100e_neg2", val: "100e-2", want: "1"},
@@ -1339,6 +1368,47 @@ func TestHelmConfigMapRemainingBoolFlagsAndServiceAccountMapGuard(t *testing.T) 
 				}
 			})
 		}
+
+		t.Run("bigquery.autoCreateTables", func(t *testing.T) {
+			cmFalse, err := renderHelmTemplateRealSA(t, "bq-otel", "configmap.yaml", helmValues(t, map[string]any{
+				"bigquery": map[string]any{"autoCreateTables": " FALSE "},
+			}))
+			if err != nil {
+				t.Fatalf("render false bigquery.autoCreateTables: %v", err)
+			}
+			cfgFalse, rawFalse := decodeHelmBigQueryExporterConfig(t, cmFalse)
+			if cfgFalse.AutoCreate.Tables || strings.Contains(rawFalse, "FALSE") {
+				t.Fatalf("bigquery.autoCreateTables=\" FALSE \" rendered Tables=%v:\n%s", cfgFalse.AutoCreate.Tables, rawFalse)
+			}
+
+			cmTrue, err := renderHelmTemplateRealSA(t, "bq-otel", "configmap.yaml", helmValues(t, map[string]any{
+				"bigquery": map[string]any{"autoCreateTables": " TRUE "},
+			}))
+			if err != nil {
+				t.Fatalf("render true bigquery.autoCreateTables: %v", err)
+			}
+			cfgTrue, rawTrue := decodeHelmBigQueryExporterConfig(t, cmTrue)
+			if !cfgTrue.AutoCreate.Tables || strings.Contains(rawTrue, "TRUE") {
+				t.Fatalf("bigquery.autoCreateTables=\" TRUE \" rendered Tables=%v:\n%s", cfgTrue.AutoCreate.Tables, rawTrue)
+			}
+
+			if _, err := renderHelmTemplateRealSA(t, "bq-otel", "configmap.yaml", helmValues(t, map[string]any{
+				"bigquery": map[string]any{"autoCreateTables": "not-a-bool"},
+			})); err == nil || !strings.Contains(err.Error(), "bigquery.autoCreateTables") || !strings.Contains(err.Error(), "must be a boolean") {
+				t.Fatalf("bigquery.autoCreateTables=\"not-a-bool\" err = %v, want boolean error", err)
+			}
+
+			cmNil, err := renderHelmTemplateRealSA(t, "bq-otel", "configmap.yaml", helmValues(t, map[string]any{
+				"bigquery": map[string]any{"autoCreateTables": nil},
+			}))
+			if err != nil {
+				t.Fatalf("render nil bigquery.autoCreateTables: %v", err)
+			}
+			cfgNil, _ := decodeHelmBigQueryExporterConfig(t, cmNil)
+			if cfgNil.AutoCreate.Tables {
+				t.Fatal("bigquery.autoCreateTables=nil rendered Tables=true, want false default")
+			}
+		})
 	})
 
 	t.Run("serviceAccount_non_map_fails_closed_across_templates", func(t *testing.T) {
@@ -1400,11 +1470,49 @@ func TestHelmDeploymentAndHPAStrictIntegerFormatting(t *testing.T) {
 			}
 		}
 
+		// When autoscaling.enabled=true, empty/whitespace/nil replicaCount placeholders
+		// are treated as unset in both deployment.yaml and pvc.yaml, while non-empty
+		// malformed replicaCount (and empty replicaCount when autoscaling is disabled)
+		// still fail closed.
+		for _, placeholder := range []any{"", "   ", nil} {
+			valsAS := helmValues(t, map[string]any{
+				"autoscaling":  map[string]any{"enabled": true},
+				"replicaCount": placeholder,
+			})
+			depASRaw, err := renderHelmTemplateRealSA(t, "bq-otel", "deployment.yaml", valsAS)
+			if err != nil {
+				t.Fatalf("deployment.yaml autoscaling.enabled=true replicaCount=%#v failed: %v", placeholder, err)
+			}
+			depASDoc := testsupport.ParseYAMLMap(t, "deployment.yaml", depASRaw)
+			if got := testsupport.YAMLPath(depASDoc, "spec", "replicas"); got != nil {
+				t.Fatalf("deployment.yaml autoscaling.enabled=true spec.replicas = %#v, want nil", got)
+			}
+			pvcASRaw, err := renderHelmTemplateRealSA(t, "bq-otel", "pvc.yaml", valsAS)
+			if err != nil {
+				t.Fatalf("pvc.yaml autoscaling.enabled=true replicaCount=%#v failed: %v", placeholder, err)
+			}
+			if strings.TrimSpace(pvcASRaw) != "" {
+				t.Fatalf("pvc.yaml autoscaling.enabled=true unexpectedly rendered PVC:\n%s", pvcASRaw)
+			}
+		}
+		for _, badAS := range []any{"2.5", "02", false} {
+			valsBadAS := helmValues(t, map[string]any{
+				"autoscaling":  map[string]any{"enabled": true},
+				"replicaCount": badAS,
+			})
+			for _, tmpl := range []string{"deployment.yaml", "pvc.yaml"} {
+				if _, err := renderHelmTemplateRealSA(t, "bq-otel", tmpl, valsBadAS); err == nil || !strings.Contains(err.Error(), "replicaCount") {
+					t.Fatalf("%s autoscaling.enabled=true replicaCount=%#v err = %v, want error naming replicaCount", tmpl, badAS, err)
+				}
+			}
+		}
+
 		for _, tc := range []struct {
 			field     string
 			tmpls     []string
 			overrides map[string]any
 		}{
+			{field: "replicaCount", tmpls: []string{"deployment.yaml", "pvc.yaml"}, overrides: map[string]any{"replicaCount": ""}},
 			{field: "replicaCount", tmpls: []string{"deployment.yaml", "pvc.yaml"}, overrides: map[string]any{"replicaCount": "2.5"}},
 			{field: "replicaCount", tmpls: []string{"deployment.yaml", "pvc.yaml"}, overrides: map[string]any{"replicaCount": "02"}},
 			{field: "replicaCount", tmpls: []string{"deployment.yaml", "pvc.yaml"}, overrides: map[string]any{"replicaCount": "09"}},
@@ -1532,6 +1640,282 @@ func TestHelmDeploymentAndHPAStrictIntegerFormatting(t *testing.T) {
 		} {
 			if _, err := renderHelmTemplateRealSA(t, "bq-otel", "hpa.yaml", helmValues(t, tc.overrides)); err == nil || !strings.Contains(err.Error(), tc.field) {
 				t.Fatalf("hpa.yaml (%s) err = %v, want error naming %s", tc.field, err, tc.field)
+			}
+		}
+	})
+}
+
+func TestHelmDecreaseFactorNonMapBlocksSATypeGuardsAndMinBounds(t *testing.T) {
+	t.Run("decreaseFactor_omits_zeros_validates_open_unit_interval_and_blocks_yaml_injection", func(t *testing.T) {
+		for _, zeroVal := range []any{0, 0.0, math.Copysign(0, -1), "0", "0.0", "-0", "0e0", "+0.00", "", nil} {
+			cmRaw, err := renderHelmTemplateRealSA(t, "bq-otel", "configmap.yaml", helmValues(t, map[string]any{
+				"write": map[string]any{"backpressure": map[string]any{"enabled": nil, "decreaseFactor": zeroVal}},
+			}))
+			if err != nil {
+				t.Fatalf("decreaseFactor=%#v unexpectedly errored: %v", zeroVal, err)
+			}
+			cfg, rawCfg := decodeHelmBigQueryExporterConfig(t, cmRaw)
+			if strings.Contains(rawCfg, "decrease_factor:") || strings.Contains(rawCfg, "backpressure:") {
+				t.Fatalf("decreaseFactor=%#v leaked backpressure/decrease_factor:\n%s", zeroVal, rawCfg)
+			}
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("decoded config with decreaseFactor=%#v failed Validate: %v", zeroVal, err)
+			}
+		}
+
+		for _, tc := range []struct {
+			in   any
+			want float64
+		}{
+			{0.5, 0.5},
+			{0.6, 0.6},
+			{"0.5", 0.5},
+			{" 5e-1 ", 0.5},
+			{".25", 0.25},
+			{"+0.75", 0.75},
+			{"5.0e-1", 0.5},
+			{"0.9999999999999999", 0.9999999999999999},
+			{"1e-300", 1e-300},
+		} {
+			cmRaw, err := renderHelmTemplateRealSA(t, "bq-otel", "configmap.yaml", helmValues(t, map[string]any{
+				"write": map[string]any{
+					"backpressure": map[string]any{
+						"enabled":             true,
+						"minRequestBytes":     65536,
+						"minInflightRequests": 2,
+						"decreaseFactor":      tc.in,
+						"recoveryInterval":    "30s",
+					},
+				},
+			}))
+			if err != nil {
+				t.Fatalf("decreaseFactor=%#v failed render: %v", tc.in, err)
+			}
+			cfg, _ := decodeHelmBigQueryExporterConfig(t, cmRaw)
+			if cfg.Write.Backpressure.DecreaseFactor != tc.want {
+				t.Fatalf("decreaseFactor=%#v decoded = %g, want %g", tc.in, cfg.Write.Backpressure.DecreaseFactor, tc.want)
+			}
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("decreaseFactor=%#v failed cfg.Validate(): %v", tc.in, err)
+			}
+		}
+
+		badValues := []any{
+			"0.5\n            min_inflight_requests: 999",
+			1,
+			1.0,
+			"1",
+			"1.0",
+			"10e-1",
+			"0.1e1",
+			-0.5,
+			"-0.5",
+			"1.5",
+			"0.99999999999999999",
+			"99999999999999999e-17",
+			"1e-301",
+			"1e-400",
+			"00.5",
+			"   ",
+			"NaN",
+			"Inf",
+			"-Inf",
+			math.NaN(),
+			math.Inf(1),
+			math.Inf(-1),
+			false,
+			true,
+			[]any{0.5},
+			map[string]any{"v": 0.5},
+		}
+		for _, bad := range badValues {
+			if _, err := renderHelmTemplateRealSA(t, "bq-otel", "configmap.yaml", helmValues(t, map[string]any{
+				"write": map[string]any{"backpressure": map[string]any{"decreaseFactor": bad}},
+			})); err == nil || !strings.Contains(err.Error(), "write.backpressure.decreaseFactor") {
+				t.Fatalf("decreaseFactor=%#v err = %v, want fail-closed error naming write.backpressure.decreaseFactor", bad, err)
+			}
+		}
+	})
+
+	t.Run("non_map_parent_blocks_fail_closed_in_helpers_and_all_templates", func(t *testing.T) {
+		for _, helper := range []struct {
+			name string
+			arg  func(bad any) map[string]any
+		}{
+			{
+				name: "bigquery-otel-collector.boolFlag",
+				arg: func(bad any) map[string]any {
+					return map[string]any{"name": "test.enabled", "block": bad, "key": "enabled", "default": true}
+				},
+			},
+			{
+				name: "bigquery-otel-collector.optionalIntValue",
+				arg: func(bad any) map[string]any {
+					return map[string]any{"name": "test.count", "block": bad, "key": "count", "omitZero": true}
+				},
+			},
+			{
+				name: "bigquery-otel-collector.optionalFloatValue",
+				arg: func(bad any) map[string]any {
+					return map[string]any{"name": "test.factor", "block": bad, "key": "factor", "omitZero": true}
+				},
+			},
+			{
+				name: "bigquery-otel-collector.parseTCPPort",
+				arg: func(bad any) map[string]any {
+					return map[string]any{"name": "test.port", "block": bad, "default": 8888, "enabled": true}
+				},
+			},
+		} {
+			for _, bad := range []any{false, true, "false", 123, []any{}} {
+				if _, err := renderHelmHelperCall(t, helper.name, helper.arg(bad)); err == nil || !strings.Contains(err.Error(), "must be a mapping") {
+					t.Fatalf("%s with non-map block=%#v err = %v, want mapping error", helper.name, bad, err)
+				}
+			}
+		}
+
+		cases := []struct {
+			tmpl string
+			ov   map[string]any
+			want string
+		}{
+			{"configmap.yaml", map[string]any{"telemetry": false}, "telemetry must be a mapping"},
+			{"configmap.yaml", map[string]any{"telemetry": map[string]any{"metrics": false}}, "telemetry.metrics must be a mapping"},
+			{"configmap.yaml", map[string]any{"healthCheck": false}, "healthCheck must be a mapping"},
+			{"configmap.yaml", map[string]any{"persistentQueue": "false"}, "persistentQueue must be a mapping"},
+			{"configmap.yaml", map[string]any{"persistence": "false"}, "persistence must be a mapping"},
+			{"configmap.yaml", map[string]any{"offload": true}, "offload must be a mapping"},
+			{"configmap.yaml", map[string]any{"quarantine": "false"}, "quarantine must be a mapping"},
+			{"configmap.yaml", map[string]any{"redaction": false}, "redaction must be a mapping"},
+			{"configmap.yaml", map[string]any{"limits": "false"}, "limits must be a mapping"},
+			{"configmap.yaml", map[string]any{"write": "false"}, "write must be a mapping"},
+			{"configmap.yaml", map[string]any{"write": map[string]any{"keepalive": false}}, "write.keepalive must be a mapping"},
+			{"configmap.yaml", map[string]any{"write": map[string]any{"backpressure": "false"}}, "write.backpressure must be a mapping"},
+			{"configmap.yaml", map[string]any{"sendingQueue": "false"}, "sendingQueue must be a mapping"},
+			{"configmap.yaml", map[string]any{"sendingQueue": map[string]any{"batch": false}}, "sendingQueue.batch must be a mapping"},
+			{"configmap.yaml", map[string]any{"bigquery": map[string]any{"traces": false}}, "bigquery.traces must be a mapping"},
+			{"configmap.yaml", map[string]any{"bigquery": map[string]any{"logs": "false"}}, "bigquery.logs must be a mapping"},
+			{"configmap.yaml", map[string]any{"bigquery": map[string]any{"metrics": true}}, "bigquery.metrics must be a mapping"},
+			{"configmap.yaml", map[string]any{"bigquery": map[string]any{"traces": map[string]any{"searchIndex": "bad"}}}, "bigquery.traces.searchIndex must be a mapping"},
+			{"configmap.yaml", map[string]any{"bigquery": map[string]any{"logs": map[string]any{"searchIndex": false}}}, "bigquery.logs.searchIndex must be a mapping"},
+			{"configmap.yaml", map[string]any{"bigquery": map[string]any{"metrics": map[string]any{"searchIndex": 123}}}, "bigquery.metrics.searchIndex must be a mapping"},
+			{"configmap.yaml", map[string]any{"endpoint": false}, "endpoint must be a mapping"},
+			{"configmap.yaml", map[string]any{"endpoint": map[string]any{"tls": "false"}}, "endpoint.tls must be a mapping"},
+			{"configmap.yaml", map[string]any{"credentials": false}, "credentials must be a mapping"},
+			{"deployment.yaml", map[string]any{"persistence": "false"}, "persistence must be a mapping"},
+			{"deployment.yaml", map[string]any{"persistentQueue": "false"}, "persistentQueue must be a mapping"},
+			{"deployment.yaml", map[string]any{"autoscaling": "false"}, "autoscaling must be a mapping"},
+			{"deployment.yaml", map[string]any{"credentials": false}, "credentials must be a mapping"},
+			{"deployment.yaml", map[string]any{"endpoint": false}, "endpoint must be a mapping"},
+			{"deployment.yaml", map[string]any{"endpoint": map[string]any{"tls": "false"}}, "endpoint.tls must be a mapping"},
+			{"hpa.yaml", map[string]any{"autoscaling": "false"}, "autoscaling must be a mapping"},
+			{"hpa.yaml", map[string]any{"persistence": "false"}, "persistence must be a mapping"},
+			{"hpa.yaml", map[string]any{"persistentQueue": "false"}, "persistentQueue must be a mapping"},
+			{"hpa.yaml", map[string]any{"autoscaling": map[string]any{"enabled": true, "admittedRateMetric": "false"}}, "autoscaling.admittedRateMetric must be a mapping"},
+			{"hpa.yaml", map[string]any{"autoscaling": map[string]any{"enabled": true, "queueDepthMetric": false}}, "autoscaling.queueDepthMetric must be a mapping"},
+			{"hpa.yaml", map[string]any{"autoscaling": map[string]any{"enabled": true, "queueAgeMetric": "false"}}, "autoscaling.queueAgeMetric must be a mapping"},
+			{"hpa.yaml", map[string]any{"autoscaling": map[string]any{"enabled": true, "behavior": "false"}}, "autoscaling.behavior must be a mapping"},
+			{"hpa.yaml", map[string]any{"autoscaling": map[string]any{"enabled": true, "behavior": map[string]any{"scaleDown": false}}}, "autoscaling.behavior.scaleDown must be a mapping"},
+			{"pvc.yaml", map[string]any{"persistence": "false"}, "persistence must be a mapping"},
+			{"pvc.yaml", map[string]any{"persistentQueue": "false"}, "persistentQueue must be a mapping"},
+			{"pvc.yaml", map[string]any{"autoscaling": "false"}, "autoscaling must be a mapping"},
+			{"pvc.yaml", map[string]any{"persistence": map[string]any{"enabled": true, "annotations": "not-a-map"}}, "persistence.annotations must be a mapping"},
+			{"pdb.yaml", map[string]any{"podDisruptionBudget": "false"}, "podDisruptionBudget must be a mapping"},
+			{"networkpolicy.yaml", map[string]any{"networkPolicy": "false"}, "networkPolicy must be a mapping"},
+			{"service.yaml", map[string]any{"persistentQueue": "false"}, "persistentQueue must be a mapping"},
+			{"service.yaml", map[string]any{"telemetry": false}, "telemetry must be a mapping"},
+			{"service.yaml", map[string]any{"healthCheck": false}, "healthCheck must be a mapping"},
+		}
+		for _, tc := range cases {
+			if _, err := renderHelmTemplateRealSA(t, "bq-otel", tc.tmpl, helmValues(t, tc.ov)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s (%v) err = %v, want %q", tc.tmpl, tc.ov, err, tc.want)
+			}
+		}
+	})
+
+	t.Run("serviceAccount_annotations_and_name_type_guards", func(t *testing.T) {
+		for _, badAnn := range []any{"not-a-map", []any{"a", "b"}, false, 123} {
+			for _, create := range []bool{true, false} {
+				vals := helmValues(t, map[string]any{
+					"serviceAccount": map[string]any{"create": create, "annotations": badAnn},
+				})
+				if _, err := renderHelmTemplateRealSA(t, "bq-otel", "serviceaccount.yaml", vals); err == nil || !strings.Contains(err.Error(), "serviceAccount.annotations must be a mapping") {
+					t.Fatalf("serviceaccount.yaml (create=%v, annotations=%#v) err = %v, want annotations mapping error", create, badAnn, err)
+				}
+			}
+		}
+
+		saGood, err := renderHelmTemplateRealSA(t, "bq-otel", "serviceaccount.yaml", helmValues(t, map[string]any{
+			"serviceAccount": map[string]any{
+				"create":      true,
+				"annotations": map[string]any{"iam.gke.io/gcp-service-account": "otel@proj.iam.gserviceaccount.com"},
+			},
+		}))
+		if err != nil {
+			t.Fatalf("valid serviceAccount.annotations failed: %v", err)
+		}
+		if !strings.Contains(saGood, "iam.gke.io/gcp-service-account: otel@proj.iam.gserviceaccount.com") {
+			t.Fatalf("serviceaccount.yaml missing expected annotation:\n%s", saGood)
+		}
+
+		for _, badName := range []any{false, true, 123, map[string]any{"a": 1}, []any{"a"}, "<nil>"} {
+			for _, create := range []bool{true, false} {
+				vals := helmValues(t, map[string]any{
+					"serviceAccount": map[string]any{"create": create, "name": badName},
+				})
+				for _, tmpl := range []string{"serviceaccount.yaml", "deployment.yaml"} {
+					if _, err := renderHelmTemplateRealSA(t, "bq-otel", tmpl, vals); err == nil || !strings.Contains(err.Error(), "serviceAccount.name") {
+						t.Fatalf("%s (create=%v, name=%#v) err = %v, want serviceAccount.name error", tmpl, create, badName, err)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("non_negative_and_positive_min_bounds_fail_closed", func(t *testing.T) {
+		// replicaCount: 0 remains valid on Deployment/PVC (scales to zero).
+		depZero, err := renderHelmTemplateRealSA(t, "bq-otel", "deployment.yaml", helmValues(t, map[string]any{"replicaCount": 0}))
+		if err != nil {
+			t.Fatalf("deployment.yaml replicaCount=0 failed: %v", err)
+		}
+		depZeroDoc := testsupport.ParseYAMLMap(t, "deployment.yaml", depZero)
+		if got := testsupport.YAMLPath(depZeroDoc, "spec", "replicas"); got != 0 {
+			t.Fatalf("deployment.yaml replicaCount=0 rendered spec.replicas=%#v, want 0", got)
+		}
+
+		negCases := []struct {
+			tmpl  string
+			ov    map[string]any
+			field string
+		}{
+			{"deployment.yaml", map[string]any{"replicaCount": -1}, "replicaCount"},
+			{"deployment.yaml", map[string]any{"replicaCount": "-1e1"}, "replicaCount"},
+			{"pvc.yaml", map[string]any{"replicaCount": -1}, "replicaCount"},
+			{"deployment.yaml", map[string]any{"terminationGracePeriodSeconds": -5}, "terminationGracePeriodSeconds"},
+			{"hpa.yaml", map[string]any{"autoscaling": map[string]any{"enabled": true, "minReplicas": 0}}, "autoscaling.minReplicas"},
+			{"hpa.yaml", map[string]any{"autoscaling": map[string]any{"enabled": true, "minReplicas": -1}}, "autoscaling.minReplicas"},
+			{"hpa.yaml", map[string]any{"autoscaling": map[string]any{"enabled": true, "maxReplicas": 0}}, "autoscaling.maxReplicas"},
+			{"hpa.yaml", map[string]any{"autoscaling": map[string]any{"enabled": true, "maxReplicas": -2}}, "autoscaling.maxReplicas"},
+			{"hpa.yaml", map[string]any{"autoscaling": map[string]any{"enabled": true, "targetCPUUtilizationPercentage": -10}}, "autoscaling.targetCPUUtilizationPercentage"},
+			{"hpa.yaml", map[string]any{"autoscaling": map[string]any{"enabled": true, "behavior": map[string]any{"scaleDownStabilizationWindowSeconds": 600, "scaleDown": map[string]any{"stabilizationWindowSeconds": -10}}}}, "autoscaling.behavior.scaleDown.stabilizationWindowSeconds"},
+			{"hpa.yaml", map[string]any{"autoscaling": map[string]any{"enabled": true, "behavior": map[string]any{"scaleDownStabilizationWindowSeconds": -10}}}, "autoscaling.behavior.scaleDownStabilizationWindowSeconds"},
+			{"configmap.yaml", map[string]any{"bigquery": map[string]any{"traces": map[string]any{"partitionExpirationDays": -5}}}, "bigquery.traces.partitionExpirationDays"},
+			{"configmap.yaml", map[string]any{"bigquery": map[string]any{"logs": map[string]any{"partitionExpirationDays": -5}}}, "bigquery.logs.partitionExpirationDays"},
+			{"configmap.yaml", map[string]any{"bigquery": map[string]any{"metrics": map[string]any{"partitionExpirationDays": -5}}}, "bigquery.metrics.partitionExpirationDays"},
+			{"configmap.yaml", map[string]any{"limits": map[string]any{"maxAttributeCount": -1}}, "limits.maxAttributeCount"},
+			{"configmap.yaml", map[string]any{"offload": map[string]any{"enabled": true, "bucket": "b", "minBytes": -1}}, "offload.minBytes"},
+			{"configmap.yaml", map[string]any{"offload": map[string]any{"enabled": true, "bucket": "b", "cacheSize": -1}}, "offload.cacheSize"},
+			{"configmap.yaml", map[string]any{"quarantine": map[string]any{"enabled": true, "maxRawPayloadBytes": -1}}, "quarantine.maxRawPayloadBytes"},
+			{"configmap.yaml", map[string]any{"quarantine": map[string]any{"enabled": true, "partitionExpirationDays": -1}}, "quarantine.partitionExpirationDays"},
+			{"configmap.yaml", map[string]any{"write": map[string]any{"maxRequestBytes": -1}}, "write.maxRequestBytes"},
+			{"configmap.yaml", map[string]any{"write": map[string]any{"backpressure": map[string]any{"minRequestBytes": -1}}}, "write.backpressure.minRequestBytes"},
+			{"configmap.yaml", map[string]any{"sendingQueue": map[string]any{"queueSize": -1}}, "sendingQueue.queueSize"},
+			{"configmap.yaml", map[string]any{"sendingQueue": map[string]any{"batch": map[string]any{"enabled": true, "minSize": -1}}}, "sendingQueue.batch.minSize"},
+			{"configmap.yaml", map[string]any{"sendingQueue": map[string]any{"batch": map[string]any{"enabled": true, "maxSize": -1}}}, "sendingQueue.batch.maxSize"},
+		}
+		for _, tc := range negCases {
+			if _, err := renderHelmTemplateRealSA(t, "bq-otel", tc.tmpl, helmValues(t, tc.ov)); err == nil || !strings.Contains(err.Error(), tc.field) || !strings.Contains(err.Error(), "must be >=") {
+				t.Fatalf("%s (%s) err = %v, want min-bound error naming %s", tc.tmpl, tc.field, err, tc.field)
 			}
 		}
 	})

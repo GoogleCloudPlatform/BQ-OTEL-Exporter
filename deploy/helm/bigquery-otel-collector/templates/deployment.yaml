@@ -1,14 +1,37 @@
 {{- /* Bind each values block once; see templates/hpa.yaml. */ -}}
-{{- $image := .Values.image | default dict -}}
-{{- $bigquery := .Values.bigquery | default dict -}}
+{{- if not (kindIs "map" .Values.image) -}}
+{{- fail (printf "image must be a non-null mapping (got %T)" .Values.image) -}}
+{{- end -}}
+{{- $image := .Values.image -}}
+{{- $imageRepository := "" -}}
+{{- if hasKey $image "repository" -}}
+{{- if kindIs "string" $image.repository -}}
+{{- $imageRepository = trim $image.repository -}}
+{{- else if ne (printf "%T" $image.repository) "<nil>" -}}
+{{- fail (printf "image.repository must be a non-empty string (got %T)" $image.repository) -}}
+{{- end -}}
+{{- end -}}
+{{- if eq $imageRepository "" -}}
+{{- fail "image.repository must be a non-empty string" -}}
+{{- end -}}
+{{- if not (kindIs "map" .Values.bigquery) -}}
+{{- fail (printf "bigquery must be a non-null mapping (got %T)" .Values.bigquery) -}}
+{{- end -}}
+{{- $bigquery := .Values.bigquery -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "persistence" "value" .Values.persistence) -}}
 {{- $persistence := .Values.persistence | default dict -}}
 {{- $persistenceEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistence.enabled" "block" $persistence "key" "enabled" "default" false)) "true" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "persistentQueue" "value" .Values.persistentQueue) -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
 {{- $persistentQueueEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistentQueue.enabled" "block" $persistentQueue "key" "enabled" "default" false)) "true" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "autoscaling" "value" .Values.autoscaling) -}}
 {{- $autoscaling := .Values.autoscaling | default dict -}}
 {{- $autoscalingEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "autoscaling.enabled" "block" $autoscaling "key" "enabled" "default" false)) "true" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "credentials" "value" .Values.credentials) -}}
 {{- $credentials := .Values.credentials | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "endpoint" "value" .Values.endpoint) -}}
 {{- $endpoint := .Values.endpoint | default dict -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "endpoint.tls" "value" $endpoint.tls) -}}
 {{- $endpointTLS := $endpoint.tls | default dict -}}
 {{- $_credCheck := include "bigquery-otel-collector.credentialsFile" . -}}
 {{- $_tlsCACheck := include "bigquery-otel-collector.tlsCAFile" . -}}
@@ -110,7 +133,15 @@
 {{- end -}}
 {{- $replicaCount := "" -}}
 {{- if and (hasKey .Values "replicaCount") (ne (printf "%T" .Values.replicaCount) "<nil>") -}}
-{{- $replicaCount = include "bigquery-otel-collector.intValue" (dict "name" "replicaCount" "value" .Values.replicaCount) -}}
+{{- $skipEmptyReplicaCount := false -}}
+{{- if and $autoscalingEnabled (kindIs "string" .Values.replicaCount) -}}
+{{- if eq (trim .Values.replicaCount) "" -}}
+{{- $skipEmptyReplicaCount = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $skipEmptyReplicaCount -}}
+{{- $replicaCount = include "bigquery-otel-collector.intValue" (dict "name" "replicaCount" "value" .Values.replicaCount "min" 0) -}}
+{{- end -}}
 {{- end -}}
 {{- if and $persistenceEnabled (ne $replicaCount "") -}}
 {{- if gt (int $replicaCount) 1 -}}
@@ -169,7 +200,7 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name | quote }}
     spec:
       serviceAccountName: {{ include "bigquery-otel-collector.serviceAccountName" . | quote }}
-      {{- $terminationGracePeriodSeconds := include "bigquery-otel-collector.optionalIntValue" (dict "name" "terminationGracePeriodSeconds" "block" .Values "key" "terminationGracePeriodSeconds" "omitZero" true) }}
+      {{- $terminationGracePeriodSeconds := include "bigquery-otel-collector.optionalIntValue" (dict "name" "terminationGracePeriodSeconds" "block" .Values "key" "terminationGracePeriodSeconds" "omitZero" true "min" 0) }}
       {{- if $terminationGracePeriodSeconds }}
       terminationGracePeriodSeconds: {{ $terminationGracePeriodSeconds }}
       {{- end }}
@@ -179,7 +210,7 @@ spec:
       {{- end }}
       containers:
         - name: otelcol-bq
-          image: "{{ $image.repository | default "" }}:{{ $image.tag | default .Chart.AppVersion }}"
+          image: "{{ $imageRepository }}:{{ $image.tag | default .Chart.AppVersion }}"
           {{- if $image.pullPolicy }}
           imagePullPolicy: {{ $image.pullPolicy }}
           {{- end }}

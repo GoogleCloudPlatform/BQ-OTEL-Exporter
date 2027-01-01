@@ -1,8 +1,11 @@
 {{- /* Bind each values block once; see templates/hpa.yaml. */ -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "persistence" "value" .Values.persistence) -}}
 {{- $persistence := .Values.persistence | default dict -}}
 {{- $persistenceEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistence.enabled" "block" $persistence "key" "enabled" "default" false)) "true" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "persistentQueue" "value" .Values.persistentQueue) -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
 {{- $persistentQueueEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistentQueue.enabled" "block" $persistentQueue "key" "enabled" "default" false)) "true" -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "autoscaling" "value" .Values.autoscaling) -}}
 {{- $autoscaling := .Values.autoscaling | default dict -}}
 {{- $autoscalingEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "autoscaling.enabled" "block" $autoscaling "key" "enabled" "default" false)) "true" -}}
 {{- if and $persistenceEnabled $persistentQueueEnabled -}}
@@ -13,7 +16,15 @@
 {{- end -}}
 {{- $replicaCount := "" -}}
 {{- if and (hasKey .Values "replicaCount") (ne (printf "%T" .Values.replicaCount) "<nil>") -}}
-{{- $replicaCount = include "bigquery-otel-collector.intValue" (dict "name" "replicaCount" "value" .Values.replicaCount) -}}
+{{- $skipEmptyReplicaCount := false -}}
+{{- if and $autoscalingEnabled (kindIs "string" .Values.replicaCount) -}}
+{{- if eq (trim .Values.replicaCount) "" -}}
+{{- $skipEmptyReplicaCount = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $skipEmptyReplicaCount -}}
+{{- $replicaCount = include "bigquery-otel-collector.intValue" (dict "name" "replicaCount" "value" .Values.replicaCount "min" 0) -}}
+{{- end -}}
 {{- end -}}
 {{- if and $persistenceEnabled (ne $replicaCount "") -}}
 {{- if gt (int $replicaCount) 1 -}}
@@ -51,6 +62,7 @@ metadata:
   labels:
     app.kubernetes.io/name: bigquery-otel-collector
     app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  {{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "persistence.annotations" "value" $persistence.annotations) }}
   {{- with $persistence.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
