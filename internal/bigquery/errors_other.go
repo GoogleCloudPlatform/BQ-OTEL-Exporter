@@ -10,3 +10,7 @@ import "syscall"
 func isTransientSocketErrno(syscall.Errno) bool {
 	return false
 }
+
+func isTransientPathErrno(syscall.Errno) bool {
+	return false
+}

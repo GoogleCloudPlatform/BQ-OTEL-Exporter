@@ -12,6 +12,9 @@ import (
 )
 
 func isTransientSocketErrno(errno syscall.Errno) bool {
+	if errno == syscall.EWOULDBLOCK {
+		return true
+	}
 	switch errno {
 	case windows.WSAECONNREFUSED,
 		windows.WSAECONNRESET,
@@ -23,8 +26,58 @@ func isTransientSocketErrno(errno syscall.Errno) bool {
 		windows.WSAEADDRNOTAVAIL,
 		windows.WSAETIMEDOUT,
 		windows.WSAEWOULDBLOCK,
+		syscall.ECONNREFUSED,
+		syscall.ECONNRESET,
+		syscall.ECONNABORTED,
 		syscall.EPIPE,
+		syscall.ENETUNREACH,
+		syscall.EHOSTUNREACH,
+		syscall.ENETDOWN,
+		syscall.ENETRESET,
+		syscall.EADDRNOTAVAIL,
+		syscall.ETIMEDOUT,
 		syscall.EAGAIN:
+		return true
+	default:
+		return false
+	}
+}
+
+func isTransientPathErrno(errno syscall.Errno) bool {
+	if errno == syscall.EWOULDBLOCK {
+		return true
+	}
+	switch errno {
+	case windows.ERROR_TOO_MANY_OPEN_FILES,
+		windows.ERROR_NOT_ENOUGH_MEMORY,
+		windows.ERROR_OUTOFMEMORY,
+		windows.ERROR_SHARING_VIOLATION,
+		windows.ERROR_LOCK_VIOLATION,
+		windows.ERROR_SEM_TIMEOUT,
+		windows.ERROR_BUSY,
+		windows.ERROR_OPERATION_ABORTED,
+		windows.ERROR_IO_DEVICE,
+		windows.ERROR_RETRY,
+		windows.ERROR_NO_SYSTEM_RESOURCES,
+		windows.ERROR_TIMEOUT,
+		windows.ERROR_NETWORK_BUSY,
+		windows.ERROR_DEV_NOT_EXIST,
+		windows.ERROR_UNEXP_NET_ERR,
+		windows.ERROR_NETNAME_DELETED,
+		windows.ERROR_NET_WRITE_FAULT,
+		windows.ERROR_WORKING_SET_QUOTA,
+		windows.ERROR_COMMITMENT_LIMIT,
+		windows.WSAENOBUFS,
+		syscall.EMFILE,
+		syscall.ENFILE,
+		syscall.EINTR,
+		syscall.EAGAIN,
+		syscall.EIO,
+		syscall.ETIMEDOUT,
+		syscall.ENOMEM,
+		syscall.ENOBUFS,
+		syscall.EBUSY,
+		syscall.ESTALE:
 		return true
 	default:
 		return false
