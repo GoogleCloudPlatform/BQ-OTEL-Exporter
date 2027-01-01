@@ -204,6 +204,23 @@ func sanitizeInnerURLError(err error) error {
 	}
 }
 
+// formatTargetForError formats a validated probe URL as scheme://host only so
+// error messages never echo userinfo, paths, query parameters, or fragments.
+func formatTargetForError(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func hasUnparsedAtOutsideUserinfo(u *url.URL) bool {
+	return strings.Contains(u.Path, "@") ||
+		strings.Contains(u.RawPath, "@") ||
+		strings.Contains(u.RawQuery, "@") ||
+		strings.Contains(u.Fragment, "@") ||
+		strings.Contains(u.RawFragment, "@")
+}
+
 func validateTargetURL(raw string) (*url.URL, error) {
 	for i := 0; i < len(raw); i++ {
 		if raw[i] < 0x20 || raw[i] == 0x7f {
@@ -217,10 +234,13 @@ func validateTargetURL(raw string) (*url.URL, error) {
 	switch u.Scheme {
 	case "http", "https":
 	default:
-		return nil, fmt.Errorf("invalid healthcheck URL scheme %q: must be http or https", u.Scheme)
+		return nil, errors.New("invalid healthcheck URL scheme: must be http or https")
 	}
 	if u.Host == "" || u.Hostname() == "" {
 		return nil, errors.New("invalid healthcheck URL: missing host")
+	}
+	if hasUnparsedAtOutsideUserinfo(u) {
+		return nil, errors.New("invalid healthcheck URL: unexpected '@' outside userinfo")
 	}
 	return u, nil
 }
@@ -580,7 +600,7 @@ func probeWithOptions(parent context.Context, opts probeOptions) error {
 	}
 	defer transport.CloseIdleConnections()
 
-	redactedTarget := u.Redacted()
+	displayTarget := formatTargetForError(u)
 
 	ctx, cancel := context.WithTimeout(parent, opts.timeout)
 	defer cancel()
@@ -605,13 +625,13 @@ func probeWithOptions(parent context.Context, opts probeOptions) error {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("probing %s: %w", redactedTarget, sanitizeURLError(err))
+		return fmt.Errorf("probing %s: %w", displayTarget, sanitizeURLError(err))
 	}
 	defer func() {
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("unhealthy status %d from %s", resp.StatusCode, redactedTarget)
+		return fmt.Errorf("unhealthy status %d from %s", resp.StatusCode, displayTarget)
 	}
 	return nil
 }
