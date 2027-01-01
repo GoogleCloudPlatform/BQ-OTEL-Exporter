@@ -205,7 +205,11 @@ func needsGoModQuote(s string) bool {
 	return false
 }
 
-var evalSymlinksFn = filepath.EvalSymlinks
+var (
+	evalSymlinksFn = filepath.EvalSymlinks
+	statFn         = os.Stat
+	sameFileFn     = os.SameFile
+)
 
 func cleanComponentDir(outAbs, compDir, repoAbs, localRepoDir string) error {
 	rel, err := filepath.Rel(outAbs, compDir)
@@ -255,12 +259,14 @@ func cleanComponentDir(outAbs, compDir, repoAbs, localRepoDir string) error {
 		}
 	}
 
+	compExists := true
 	cur := outAbs
 	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
 		cur = filepath.Join(cur, seg)
 		info, lstatErr := os.Lstat(cur)
 		if errors.Is(lstatErr, os.ErrNotExist) {
-			return nil
+			compExists = false
+			break
 		}
 		if lstatErr != nil {
 			return fmt.Errorf("stat %s: %w", cur, lstatErr)
@@ -273,6 +279,18 @@ func cleanComponentDir(outAbs, compDir, repoAbs, localRepoDir string) error {
 		}
 	}
 
+	if err := checkNoSameFileOverlap(compDir, evalCompFromOut, repoAbs, evalRepo, "repo"); err != nil {
+		return err
+	}
+	if absLocal != "" {
+		if err := checkNoSameFileOverlap(compDir, evalCompFromOut, absLocal, evalLocal, "local-repo"); err != nil {
+			return err
+		}
+	}
+	if !compExists {
+		return nil
+	}
+
 	evalComp, evalErr := evalSymlinksFn(compDir)
 	if evalErr != nil {
 		return fmt.Errorf("resolve component directory %s: %w", compDir, evalErr)
@@ -283,6 +301,16 @@ func cleanComponentDir(outAbs, compDir, repoAbs, localRepoDir string) error {
 	if absLocal != "" {
 		if err := checkNoResolvedOverlap(compDir, evalComp, absLocal, evalLocal, "local-repo"); err != nil {
 			return err
+		}
+	}
+	if evalComp != evalCompFromOut {
+		if err := checkNoSameFileOverlap(compDir, evalComp, repoAbs, evalRepo, "repo"); err != nil {
+			return err
+		}
+		if absLocal != "" {
+			if err := checkNoSameFileOverlap(compDir, evalComp, absLocal, evalLocal, "local-repo"); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -310,6 +338,70 @@ func checkNoResolvedOverlap(compDir, evalComp, target, evalTarget, label string)
 		return fmt.Errorf("refusing to stage into %s because it resolves inside %s directory %s", compDir, label, target)
 	}
 	return nil
+}
+
+func checkNoSameFileOverlap(compDir, evalComp, target, evalTarget, label string) error {
+	compInfo, compExists, err := statIfExists(evalComp)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", evalComp, err)
+	}
+	if compExists {
+		// Detect target == compDir or target nested inside compDir on
+		// case-insensitive filesystems or aliased mounts where path strings differ.
+		same, err := matchesPathOrAncestor(evalTarget, compInfo)
+		if err != nil {
+			return err
+		}
+		if same {
+			return fmt.Errorf("refusing to clean %s because %s directory %s is inside it", compDir, label, target)
+		}
+	}
+
+	targetInfo, targetExists, err := statIfExists(evalTarget)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", evalTarget, err)
+	}
+	if targetExists {
+		// Detect compDir == target or an existing ancestor of compDir (such as
+		// outDir or exporter) inside target even before compDir is created.
+		same, err := matchesPathOrAncestor(evalComp, targetInfo)
+		if err != nil {
+			return err
+		}
+		if same {
+			return fmt.Errorf("refusing to stage into %s because it is inside %s directory %s", compDir, label, target)
+		}
+	}
+	return nil
+}
+
+func statIfExists(path string) (os.FileInfo, bool, error) {
+	info, err := statFn(path)
+	if err == nil {
+		return info, true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	return nil, false, err
+}
+
+func matchesPathOrAncestor(path string, ref os.FileInfo) (bool, error) {
+	cur := filepath.Clean(path)
+	for {
+		info, exists, err := statIfExists(cur)
+		if err != nil {
+			return false, fmt.Errorf("stat %s: %w", cur, err)
+		}
+		if exists && sameFileFn(info, ref) {
+			return true, nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false, nil
+		}
+		cur = parent
+	}
 }
 
 func evalPathOrAncestor(path string) (string, error) {
