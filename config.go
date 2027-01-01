@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"math"
 	"net"
@@ -48,10 +49,10 @@ func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, errors.New("path is not a regular file")
+		return nil, &fs.PathError{Op: "open", Path: path, Err: errors.New("path is not a regular file")}
 	}
 	if info.Size() > maxBytes {
-		return nil, fmt.Errorf("file size %d exceeds maximum size of %d bytes", info.Size(), maxBytes)
+		return nil, &fs.PathError{Op: "open", Path: path, Err: fmt.Errorf("file size %d exceeds maximum size of %d bytes", info.Size(), maxBytes)}
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -63,17 +64,17 @@ func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
 		return nil, err
 	}
 	if !fInfo.Mode().IsRegular() {
-		return nil, errors.New("path is not a regular file")
+		return nil, &fs.PathError{Op: "open", Path: path, Err: errors.New("path is not a regular file")}
 	}
 	if fInfo.Size() > maxBytes {
-		return nil, fmt.Errorf("file size %d exceeds maximum size of %d bytes", fInfo.Size(), maxBytes)
+		return nil, &fs.PathError{Op: "open", Path: path, Err: fmt.Errorf("file size %d exceeds maximum size of %d bytes", fInfo.Size(), maxBytes)}
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("content exceeds maximum size of %d bytes", maxBytes)
+		return nil, &fs.PathError{Op: "read", Path: path, Err: fmt.Errorf("content exceeds maximum size of %d bytes", maxBytes)}
 	}
 	return data, nil
 }
