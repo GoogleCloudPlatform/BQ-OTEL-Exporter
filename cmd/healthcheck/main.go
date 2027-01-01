@@ -156,21 +156,52 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (p
 	return opts, nil
 }
 
+const maxURLErrorUnwrapDepth = 16
+
+// sanitizeURLError strips *url.Error wrappers (up to maxURLErrorUnwrapDepth
+// hops) and replaces inner net/url and redirect Location parse diagnostics that
+// echo raw URL slices or credentials with static class messages.
 func sanitizeURLError(err error) error {
 	if err == nil {
 		return nil
 	}
-	for range 16 {
+	for range maxURLErrorUnwrapDepth {
 		var urlErr *url.Error
 		if !errors.As(err, &urlErr) {
-			return err
+			break
 		}
-		if urlErr.Err == nil {
+		if urlErr == nil || urlErr.Err == nil {
 			return errors.New("invalid URL")
 		}
 		err = urlErr.Err
 	}
-	return errors.New("invalid URL")
+	var residual *url.Error
+	if errors.As(err, &residual) {
+		return errors.New("invalid URL")
+	}
+	return sanitizeInnerURLError(err)
+}
+
+func sanitizeInnerURLError(err error) error {
+	var escErr url.EscapeError
+	if errors.As(err, &escErr) {
+		return errors.New("invalid URL escape")
+	}
+	var hostErr url.InvalidHostError
+	if errors.As(err, &hostErr) {
+		return errors.New("invalid character in host name")
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "failed to parse Location header "):
+		return errors.New("failed to parse Location header")
+	case strings.Contains(msg, "invalid port ") && strings.Contains(msg, " after host"):
+		return errors.New("invalid port after host")
+	case strings.Contains(msg, "invalid host:"):
+		return errors.New("invalid host")
+	default:
+		return err
+	}
 }
 
 func validateTargetURL(raw string) (*url.URL, error) {
