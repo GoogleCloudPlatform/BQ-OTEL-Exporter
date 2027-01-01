@@ -49,10 +49,13 @@ type Limits struct {
 	// UTF-8 bytes before encoding (including post-U+FFFD sanitization).
 	MaxAttributeKeyBytes int
 	// MaxValueBytes bounds one string or bytes value (including top-level span
-	// names, span status messages, span event names, and metric names,
-	// descriptions, and units), measured before encoding. When a
+	// names, span status messages, span event names, log event names, inline
+	// derived columns such as service_name, log_name, and insert_id, and metric
+	// names, descriptions, and units), measured before encoding. When a
 	// PayloadOffloader is configured, attribute and log body bounds are
-	// enforced after eligible large values have been offloaded.
+	// enforced after eligible large values have been offloaded, while inline
+	// top-level columns that are never replaced by offload placeholders remain
+	// subject to MaxValueBytes.
 	MaxValueBytes int
 	// OnOversize controls what happens when a string or bytes value exceeds
 	// MaxValueBytes: "" or "reject" rejects the record; "truncate" truncates
@@ -198,15 +201,6 @@ func exceedsStringLimit(s string, maxBytes int) (int, bool) {
 	}
 	n := max(len(s), sanitizedUTF8Len(s))
 	return n, n > maxBytes
-}
-
-// effectiveDepthLimits returns l with MaxNestingDepth defaulted to
-// DefaultLimits().MaxNestingDepth when unset (<= 0).
-func effectiveDepthLimits(l Limits) Limits {
-	if l.MaxNestingDepth <= 0 {
-		l.MaxNestingDepth = DefaultLimits().MaxNestingDepth
-	}
-	return l
 }
 
 // effectiveResolveLimits returns l with any unset (<= 0) numeric limit fields
@@ -360,6 +354,89 @@ func (l Limits) checkValueMode(v pcommon.Value, path string, depth int, checkVal
 				return false
 			}
 			if found = l.checkValueMode(iv, path, depth+1, checkValueBytes); found != nil {
+				return false
+			}
+			return true
+		})
+		if found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+// checkMapPredicted validates an attribute bag assuming each eligible scalar
+// leaf will be replaced by a placeholder of the length predicted by pred for
+// signal. Structural limits (attribute count, key size, collection size,
+// nesting depth) are enforced verbatim, while value-size checks apply
+// MaxValueBytes to the predicted placeholder length for offloaded leaves and
+// to the inline value length for non-offloaded leaves.
+func (l Limits) checkMapPredicted(m pcommon.Map, path, signal string, pred PostOffloadValueSizePredictor) *Violation {
+	if m.Len() > l.MaxAttributeCount {
+		return &Violation{ReasonAttributeCount, path, l.MaxAttributeCount, m.Len()}
+	}
+	var found *Violation
+	m.Range(func(k string, v pcommon.Value) bool {
+		if n, over := exceedsStringLimit(k, l.MaxAttributeKeyBytes); over {
+			found = &Violation{ReasonAttributeKeySize, path, l.MaxAttributeKeyBytes, n}
+			return false
+		}
+		if found = l.checkValuePredicted(v, path, 1, signal, pred); found != nil {
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func (l Limits) checkValuePredicted(v pcommon.Value, path string, depth int, signal string, pred PostOffloadValueSizePredictor) *Violation {
+	if depth > l.MaxNestingDepth {
+		return &Violation{ReasonNestingDepth, path, l.MaxNestingDepth, depth}
+	}
+
+	switch v.Type() {
+	case pcommon.ValueTypeStr:
+		if !l.truncateOversize() {
+			if predLen, offloaded := pred.PredictOffloadedValueLen(signal, v); offloaded {
+				if predLen > l.MaxValueBytes {
+					return &Violation{ReasonValueSize, path, l.MaxValueBytes, predLen}
+				}
+			} else if bad := l.checkStringBytes(v.Str(), path); bad != nil {
+				return bad
+			}
+		}
+	case pcommon.ValueTypeBytes:
+		if !l.truncateOversize() {
+			if predLen, offloaded := pred.PredictOffloadedValueLen(signal, v); offloaded {
+				if predLen > l.MaxValueBytes {
+					return &Violation{ReasonValueSize, path, l.MaxValueBytes, predLen}
+				}
+			} else if n := v.Bytes().Len(); n > l.MaxValueBytes {
+				return &Violation{ReasonValueSize, path, l.MaxValueBytes, n}
+			}
+		}
+	case pcommon.ValueTypeSlice:
+		s := v.Slice()
+		if bad := l.checkCollectionLen(s.Len(), path); bad != nil {
+			return bad
+		}
+		for i := 0; i < s.Len(); i++ {
+			if bad := l.checkValuePredicted(s.At(i), path, depth+1, signal, pred); bad != nil {
+				return bad
+			}
+		}
+	case pcommon.ValueTypeMap:
+		inner := v.Map()
+		if bad := l.checkCollectionLen(inner.Len(), path); bad != nil {
+			return bad
+		}
+		var found *Violation
+		inner.Range(func(k string, iv pcommon.Value) bool {
+			if n, over := exceedsStringLimit(k, l.MaxAttributeKeyBytes); over {
+				found = &Violation{ReasonAttributeKeySize, path, l.MaxAttributeKeyBytes, n}
+				return false
+			}
+			if found = l.checkValuePredicted(iv, path, depth+1, signal, pred); found != nil {
 				return false
 			}
 			return true

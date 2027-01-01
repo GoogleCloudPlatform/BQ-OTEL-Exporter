@@ -159,14 +159,16 @@ func (e *logsExporter) pushLogBatch(ctx context.Context, ld plog.Logs, appender 
 			// and the unredacted retry payload is left alone.
 			ldForPeers = opts.Redactor.CloneLogs(ld)
 		}
-		if transform.AllLogsHaveExplicitInsertIDWithLimits(ldForPeers, decision.retryableIndices, e.opts.InsertIDAttribute, e.opts.Limits) {
+		peerOpts := e.opts
+		peerOpts.Redactor = nil
+		if transform.AllLogsHaveExplicitInsertIDWithLimits(ldForPeers, decision.retryableIndices, peerOpts.InsertIDAttribute, peerOpts.Limits) {
 			retry = decision.retryableIndices
 		} else {
 			candidates := validRecordIndices(recordIndex, decision.rowErrors)
 			if len(retryableOffloadIndices) > 0 {
 				candidates = mergeSortedIndices(candidates, retryableOffloadIndices)
 			}
-			retry = transform.PreserveLogOrdinalPeersForContract(ldForPeers, candidates, decision.retryableIndices, e.opts)
+			retry = transform.PreserveLogOrdinalPeersForContract(ldForPeers, candidates, decision.retryableIndices, peerOpts)
 		}
 	}
 	return consumererror.NewLogs(decision.err, transform.SelectLogsWithMaxDepth(ld, retry, e.opts.Limits.MaxNestingDepth))

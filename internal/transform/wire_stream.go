@@ -307,7 +307,7 @@ func StreamSpanRows(
 		resource := rs.Resource()
 		var resPreBad *Violation
 		if pre == nil {
-			resPreBad = checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", false)
+			resPreBad = checkEnvelopeResourcePreOffload(opts, resource)
 		}
 		var resWire []byte
 		var resTrunc bool
@@ -656,7 +656,7 @@ func StreamLogRows(
 		resource := rl.Resource()
 		var resPreBad *Violation
 		if pre == nil {
-			resPreBad = checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", false)
+			resPreBad = checkEnvelopeResourcePreOffload(opts, resource)
 		}
 		var resWire []byte
 		var resTrunc bool
