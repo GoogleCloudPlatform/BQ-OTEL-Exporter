@@ -1167,7 +1167,7 @@ func (w *Writer) trackResult(
 
 		resp, rerr := res.FullResponse(ctx)
 		release()
-		if rerr == nil {
+		if rerr == nil && len(resp.GetRowErrors()) == 0 {
 			// A late acknowledgement still proves the stream works.
 			w.noteRecreateSuccess()
 			if updated := resp.GetUpdatedSchema(); updated != nil {
@@ -3244,8 +3244,10 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 				w.finishResult(p.slot, p.gen, p.reqBytes, elapsed)
 			}
 			if shouldRetire {
-				if _, ok := doomedVerdict(p.gen); !ok && v.Class == Permanent && !v.StreamRecreate {
-					doomed = append(doomed, doomedStream{gen: p.gen, v: v})
+				if invalidRowErrs == 0 {
+					if _, ok := doomedVerdict(p.gen); !ok && v.Class == Permanent && !v.StreamRecreate {
+						doomed = append(doomed, doomedStream{gen: p.gen, v: v})
+					}
 				}
 				retire(p.slot, p.gen, v)
 			}
@@ -3496,9 +3498,9 @@ func isPostDispatchTeardown(err error) bool {
 
 // rowErrorProtocolError wraps a malformed RowErrors payload from an
 // AppendRowsResponse. It preserves the underlying RPC error via Unwrap while
-// mapping permanent, stream-recreate, or nil causes to codes.Internal so a
-// stream protocol violation is never misclassified as a permanent
-// whole-request rejection that drops valid sibling rows.
+// passing through only Uncertain or Canceled gRPC statuses and mapping all
+// other causes (permanent, stream-recreate, retryable, or nil) to
+// codes.Internal so status.Code aligns with the LabelInternal verdict.
 type rowErrorProtocolError struct {
 	cause   error
 	invalid int
@@ -3519,7 +3521,7 @@ func (e *rowErrorProtocolError) Unwrap() error {
 func (e *rowErrorProtocolError) GRPCStatus() *status.Status {
 	if e.cause != nil {
 		if s, ok := status.FromError(e.cause); ok {
-			if v := Classify(e.cause); v.Class != Permanent && !v.StreamRecreate {
+			if v := Classify(e.cause); v.Class == Uncertain || s.Code() == codes.Canceled {
 				return s
 			}
 		} else if errors.Is(e.cause, context.DeadlineExceeded) {

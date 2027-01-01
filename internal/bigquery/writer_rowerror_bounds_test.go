@@ -8,6 +8,8 @@ import (
 	"errors"
 	"math"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,6 +43,23 @@ func TestExtractRowErrorsFromResponseBounds(t *testing.T) {
 		}
 		if len(errs) != 2 || errs[0].Index != 4 || errs[1].Index != 5 {
 			t.Fatalf("errs = %+v, want indices [4, 5]", errs)
+		}
+	})
+
+	t.Run("duplicate_valid_row_error_indices_preserved", func(t *testing.T) {
+		resp := &storagepb.AppendRowsResponse{
+			RowErrors: []*storagepb.RowError{
+				{Index: 0, Code: storagepb.RowError_FIELDS_ERROR, Message: "field a invalid"},
+				{Index: 0, Code: storagepb.RowError_FIELDS_ERROR, Message: "field b invalid"},
+			},
+		}
+		errs, invalid := extractRowErrorsFromResponse(resp, 3, 2)
+		if invalid != 0 {
+			t.Fatalf("invalid = %d, want 0", invalid)
+		}
+		if len(errs) != 2 || errs[0].Index != 3 || errs[1].Index != 3 ||
+			errs[0].Message != "field a invalid" || errs[1].Message != "field b invalid" {
+			t.Fatalf("errs = %+v, want two translated errors for index 3", errs)
 		}
 	})
 
@@ -277,7 +296,9 @@ func TestAppendRowErrorIndexBounds(t *testing.T) {
 						},
 					},
 				}
-				out := newTestWriter(s).Append(context.Background(), makeFourSplitRows())
+				w := newTestWriter(s)
+				defer closeWriterBounded(t, w)
+				out := w.Append(context.Background(), makeFourSplitRows())
 				if len(out.RowErrors) != 0 {
 					t.Fatalf("got RowErrors=%+v, want none", out.RowErrors)
 				}
@@ -287,37 +308,54 @@ func TestAppendRowErrorIndexBounds(t *testing.T) {
 				if out.AcknowledgedRows != 2 {
 					t.Fatalf("AcknowledgedRows = %d, want 2", out.AcknowledgedRows)
 				}
+				if s.closed != 1 || w.hasCurrentStream() {
+					t.Fatalf("stream retirement: closed=%d hasCurrentStream=%v, want closed=1 hasCurrentStream=false", s.closed, w.hasCurrentStream())
+				}
 			})
 		}
 	})
 
 	t.Run("mixed_valid_and_invalid_row_errors_rejects_entire_subrequest", func(t *testing.T) {
-		for _, badIdx := range []int64{-1, 2} {
-			rpcErr := status.Error(codes.InvalidArgument, "corrupt mixed row errors")
-			s := &fakeStream{
-				results: []appendResult{
-					fakeResult{resp: &storagepb.AppendRowsResponse{}},
-					fakeResult{
-						err: rpcErr,
-						resp: &storagepb.AppendRowsResponse{
-							RowErrors: []*storagepb.RowError{
-								{Index: 0, Code: storagepb.RowError_FIELDS_ERROR, Message: "valid local index"},
-								{Index: badIdx, Code: storagepb.RowError_FIELDS_ERROR, Message: "invalid local index"},
+		for _, tc := range []struct {
+			name   string
+			badIdx int64
+		}{
+			{name: "negative_index", badIdx: -1},
+			{name: "upper_bound_index", badIdx: 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				badIdx := tc.badIdx
+				rpcErr := status.Error(codes.InvalidArgument, "corrupt mixed row errors")
+				s := &fakeStream{
+					results: []appendResult{
+						fakeResult{resp: &storagepb.AppendRowsResponse{}},
+						fakeResult{
+							err: rpcErr,
+							resp: &storagepb.AppendRowsResponse{
+								RowErrors: []*storagepb.RowError{
+									{Index: 0, Code: storagepb.RowError_FIELDS_ERROR, Message: "valid local index"},
+									{Index: badIdx, Code: storagepb.RowError_FIELDS_ERROR, Message: "invalid local index"},
+								},
 							},
 						},
 					},
-				},
-			}
-			out := newTestWriter(s).Append(context.Background(), makeFourSplitRows())
-			if len(out.RowErrors) != 0 {
-				t.Fatalf("badIdx=%d: got RowErrors=%+v, want entire corrupted sub-request rejected", badIdx, out.RowErrors)
-			}
-			if out.Err == nil || !errors.Is(out.Err, rpcErr) {
-				t.Fatalf("badIdx=%d: out.Err = %v, want wrapped rpcErr", badIdx, out.Err)
-			}
-			if out.AcknowledgedRows != 2 || !out.IsAcked(0) || !out.IsAcked(1) || out.IsAcked(2) {
-				t.Fatalf("badIdx=%d: acked=(%d, %v), want [0,2) only", badIdx, out.AcknowledgedRows, out.AckedRanges)
-			}
+				}
+				w := newTestWriter(s)
+				defer closeWriterBounded(t, w)
+				out := w.Append(context.Background(), makeFourSplitRows())
+				if len(out.RowErrors) != 0 {
+					t.Fatalf("badIdx=%d: got RowErrors=%+v, want entire corrupted sub-request rejected", badIdx, out.RowErrors)
+				}
+				if out.Err == nil || !errors.Is(out.Err, rpcErr) {
+					t.Fatalf("badIdx=%d: out.Err = %v, want wrapped rpcErr", badIdx, out.Err)
+				}
+				if out.AcknowledgedRows != 2 || !out.IsAcked(0) || !out.IsAcked(1) || out.IsAcked(2) {
+					t.Fatalf("badIdx=%d: acked=(%d, %v), want [0,2) only", badIdx, out.AcknowledgedRows, out.AckedRanges)
+				}
+				if s.closed != 1 || w.hasCurrentStream() {
+					t.Fatalf("badIdx=%d: stream retirement closed=%d hasCurrentStream=%v, want closed=1 hasCurrentStream=false", badIdx, s.closed, w.hasCurrentStream())
+				}
+			})
 		}
 	})
 
@@ -344,7 +382,9 @@ func TestAppendRowErrorIndexBounds(t *testing.T) {
 			},
 		}
 
-		out := newTestWriter(s).Append(context.Background(), makeFourSplitRows())
+		w := newTestWriter(s)
+		defer closeWriterBounded(t, w)
+		out := w.Append(context.Background(), makeFourSplitRows())
 		if len(out.RowErrors) != 1 || out.RowErrors[0].Index != 1 {
 			t.Fatalf("out.RowErrors = %+v, want [{Index:1}] from healthy sub-request 0", out.RowErrors)
 		}
@@ -353,6 +393,9 @@ func TestAppendRowErrorIndexBounds(t *testing.T) {
 		}
 		if out.AcknowledgedRows != 0 {
 			t.Fatalf("AcknowledgedRows = %d, want 0", out.AcknowledgedRows)
+		}
+		if s.closed != 1 || w.hasCurrentStream() {
+			t.Fatalf("stream retirement: closed=%d hasCurrentStream=%v, want closed=1 hasCurrentStream=false", s.closed, w.hasCurrentStream())
 		}
 	})
 
@@ -372,7 +415,9 @@ func TestAppendRowErrorIndexBounds(t *testing.T) {
 			},
 		}
 
-		out := newTestWriter(s).Append(context.Background(), makeFourSplitRows())
+		w := newTestWriter(s)
+		defer closeWriterBounded(t, w)
+		out := w.Append(context.Background(), makeFourSplitRows())
 		if out.Err != nil {
 			t.Fatalf("out.Err = %v, want nil for valid in-bounds row errors", out.Err)
 		}
@@ -381,6 +426,43 @@ func TestAppendRowErrorIndexBounds(t *testing.T) {
 		}
 		if len(out.RowErrors) != 2 || out.RowErrors[0].Index != 2 || out.RowErrors[1].Index != 3 {
 			t.Fatalf("out.RowErrors = %+v, want batch indices [2, 3]", out.RowErrors)
+		}
+		if s.closed != 0 || !w.hasCurrentStream() {
+			t.Fatalf("healthy row errors retired stream: closed=%d hasCurrentStream=%v, want closed=0 hasCurrentStream=true", s.closed, w.hasCurrentStream())
+		}
+	})
+
+	t.Run("duplicate_valid_row_errors_on_same_row_preserved_in_append", func(t *testing.T) {
+		s := &fakeStream{
+			results: []appendResult{
+				fakeResult{resp: &storagepb.AppendRowsResponse{}},
+				fakeResult{
+					err: status.Error(codes.InvalidArgument, "multiple field errors on row 0"),
+					resp: &storagepb.AppendRowsResponse{
+						RowErrors: []*storagepb.RowError{
+							{Index: 0, Code: storagepb.RowError_FIELDS_ERROR, Message: "missing field a"},
+							{Index: 0, Code: storagepb.RowError_FIELDS_ERROR, Message: "bad type field b"},
+						},
+					},
+				},
+			},
+		}
+
+		w := newTestWriter(s)
+		defer closeWriterBounded(t, w)
+		out := w.Append(context.Background(), makeFourSplitRows())
+		if out.Err != nil {
+			t.Fatalf("out.Err = %v, want nil", out.Err)
+		}
+		if out.AcknowledgedRows != 2 {
+			t.Fatalf("AcknowledgedRows = %d, want 2", out.AcknowledgedRows)
+		}
+		if len(out.RowErrors) != 2 || out.RowErrors[0].Index != 2 || out.RowErrors[1].Index != 2 ||
+			out.RowErrors[0].Message != "missing field a" || out.RowErrors[1].Message != "bad type field b" {
+			t.Fatalf("out.RowErrors = %+v, want two errors for batch index 2", out.RowErrors)
+		}
+		if s.closed != 0 || !w.hasCurrentStream() {
+			t.Fatalf("duplicate valid row errors retired stream: closed=%d hasCurrentStream=%v", s.closed, w.hasCurrentStream())
 		}
 	})
 
@@ -764,5 +846,382 @@ func TestAppendRowErrorIndexBounds(t *testing.T) {
 				t.Fatalf("s2.closed=%d created=%d, want 1 and 2", s2.closed, created)
 			}
 		})
+
+		t.Run("malformed_row_errors_propagate_recreate_epoch_and_cooldown", func(t *testing.T) {
+			clock := newRecreateClock()
+			rpcErr := status.Error(codes.InvalidArgument, "row error")
+			makeBadStream := func() *fakeStream {
+				return &fakeStream{
+					results: []appendResult{
+						fakeResult{
+							err: rpcErr,
+							resp: &storagepb.AppendRowsResponse{
+								RowErrors: []*storagepb.RowError{
+									{Index: 5, Code: storagepb.RowError_FIELDS_ERROR},
+								},
+							},
+						},
+					},
+				}
+			}
+			streams := []*fakeStream{makeBadStream(), makeBadStream(), makeBadStream(), makeBadStream()}
+			created := 0
+			w := &Writer{
+				opts: WriterOptions{
+					Project:         "p",
+					Dataset:         "d",
+					Table:           "t",
+					MaxRequestBytes: 1000,
+					Now:             clock.Now,
+					RetryHorizon:    10 * time.Minute,
+				},
+				factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+					idx := created
+					created++
+					return streams[idx], nil
+				},
+			}
+			defer closeWriterBounded(t, w)
+
+			for step := 1; step <= 3; step++ {
+				out := w.Append(context.Background(), [][]byte{{1}, {2}})
+				if out.Verdict.Class != Retryable || out.Verdict.Label != LabelInternal || !out.Verdict.StreamRecreate {
+					t.Fatalf("step %d: out.Verdict = %+v, want Retryable/internal/StreamRecreate=true", step, out.Verdict)
+				}
+				g := w.gov()
+				g.recreateMu.Lock()
+				gotConsec := g.consecutiveRecreateFailures
+				gotEpoch := g.recreateEpoch
+				g.recreateMu.Unlock()
+				if gotConsec != step || gotEpoch != uint64(step) {
+					t.Fatalf("step %d: governor (consecutive=%d, epoch=%d), want (%d, %d)",
+						step, gotConsec, gotEpoch, step, step)
+				}
+			}
+			// After 3 consecutive counted failures (> immediateStreamRecreates=2),
+			// the governor enforces streamRecreateCooldown(3)=1s and refuses opening a 4th stream.
+			out4 := w.Append(context.Background(), [][]byte{{1}, {2}})
+			if out4.Verdict.Class != Retryable || out4.Err == nil {
+				t.Fatalf("step 4 during cooldown: out = (%+v, %v), want Retryable cooldown refusal", out4.Verdict, out4.Err)
+			}
+			if created != 3 {
+				t.Fatalf("created = %d during cooldown, want 3 (4th stream must be held off)", created)
+			}
+		})
 	})
+
+	t.Run("retryable_grpc_cause_with_malformed_row_errors_maps_grpc_status_to_internal", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "unavailable", err: status.Error(codes.Unavailable, "backend unavailable")},
+			{name: "resource_exhausted", err: status.Error(codes.ResourceExhausted, "quota exceeded")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := &fakeStream{
+					results: []appendResult{
+						fakeResult{
+							err: tc.err,
+							resp: &storagepb.AppendRowsResponse{
+								RowErrors: []*storagepb.RowError{
+									{Index: 5, Code: storagepb.RowError_FIELDS_ERROR, Message: "oob"},
+								},
+							},
+						},
+					},
+				}
+				w := newTestWriter(s)
+				defer closeWriterBounded(t, w)
+
+				out := w.Append(context.Background(), [][]byte{{1}, {2}})
+				if out.Err == nil || !errors.Is(out.Err, tc.err) {
+					t.Fatalf("out.Err = %v, want non-nil wrapping %v", out.Err, tc.err)
+				}
+				if status.Code(out.Err) != codes.Internal {
+					t.Fatalf("status.Code(out.Err) = %v, want Internal", status.Code(out.Err))
+				}
+				if out.Verdict.Class != Retryable || out.Verdict.Owner != OwnerExporterHelper || out.Verdict.Label != LabelInternal || !out.Verdict.StreamRecreate {
+					t.Fatalf("out.Verdict = %+v, want Retryable/exporterhelper/internal/StreamRecreate=true", out.Verdict)
+				}
+				if s.closed != 1 || w.hasCurrentStream() {
+					t.Fatalf("stream retirement: closed=%d hasCurrentStream=%v, want 1 and false", s.closed, w.hasCurrentStream())
+				}
+			})
+		}
+	})
+
+	t.Run("malformed_row_errors_do_not_doom_concurrently_torn_down_sibling", func(t *testing.T) {
+		var (
+			creations       atomic.Int32
+			p1Dispatched    = make(chan struct{})
+			p1DispatchOnce  sync.Once
+			streamClosed    = make(chan struct{})
+			streamCloseOnce sync.Once
+		)
+		p0Res := newControlledResult()
+		p0Res.resp = &storagepb.AppendRowsResponse{
+			RowErrors: []*storagepb.RowError{
+				{Index: 1, Code: storagepb.RowError_FIELDS_ERROR, Message: "oob for 1-row sub-request"},
+			},
+		}
+		p1Res := newControlledResult()
+		p2Res := newControlledResult()
+
+		s := &funcStream{
+			appendFn: func(_ context.Context, rows [][]byte) (appendResult, error) {
+				switch rows[0][0] {
+				case 'a':
+					return p0Res, nil
+				case 'x':
+					p1DispatchOnce.Do(func() { close(p1Dispatched) })
+					return p1Res, nil
+				default:
+					return p2Res, nil
+				}
+			},
+			closeFn: func() error {
+				streamCloseOnce.Do(func() {
+					close(streamClosed)
+					p1Res.complete(status.Error(codes.Canceled, "stream closed"))
+				})
+				return nil
+			},
+		}
+		w := &Writer{
+			opts: WriterOptions{
+				Project:             "p",
+				Dataset:             "d",
+				Table:               "t",
+				MaxRequestBytes:     1,
+				MaxInflightRequests: 8,
+				RetryDisabled:       true,
+				QuarantineEnabled:   true,
+			},
+			factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+				creations.Add(1)
+				return s, nil
+			},
+		}
+		defer closeWriterBounded(t, w)
+		defer func() {
+			p0Res.complete(status.Error(codes.InvalidArgument, "malformed row error"))
+			p1Res.complete(status.Error(codes.Canceled, "stream closed"))
+			p2Res.complete(context.Canceled)
+		}()
+
+		batchCh := make(chan AppendOutcome, 1)
+		otherCh := make(chan AppendOutcome, 1)
+		otherCtx, otherCancel := context.WithCancel(context.Background())
+		defer otherCancel()
+
+		go func() { batchCh <- w.Append(context.Background(), [][]byte{{'a'}, {'x'}}) }()
+		go func() {
+			<-p1Dispatched
+			otherCh <- w.Append(otherCtx, [][]byte{{'c'}})
+		}()
+
+		// Wait until the concurrent caller has dispatched p2 on the same stream.
+		select {
+		case <-p2Res.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for concurrent caller to dispatch p2")
+		}
+		// Resolve p0 with malformed RowErrors (escalates to Permanent + deferred retire).
+		p0Res.complete(status.Error(codes.InvalidArgument, "malformed row error"))
+
+		// Wait until batch has finished draining p0 and is blocked reading p1.
+		select {
+		case <-p1Res.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for batch to drain p0 and await p1")
+		}
+		// Cancel the concurrent caller so its attempt-end retirement closes the shared stream.
+		otherCancel()
+		select {
+		case <-streamClosed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for concurrent caller to close stream")
+		}
+		p2Res.complete(context.Canceled)
+
+		batchOut := awaitOutcome(t, batchCh, "pipelined batch")
+		otherOut := awaitOutcome(t, otherCh, "concurrent caller")
+
+		if otherOut.Verdict.Class != Uncertain {
+			t.Fatalf("concurrent caller verdict = %+v, want Uncertain", otherOut.Verdict)
+		}
+		if batchOut.Verdict.Class != Uncertain || batchOut.Verdict.Label != LabelUncertainAck {
+			t.Fatalf("pipelined batch verdict = %+v, want Uncertain/%s (p0 malformed row error must not doom sibling p1)",
+				batchOut.Verdict, LabelUncertainAck)
+		}
+		if n := creations.Load(); n != 1 {
+			t.Fatalf("stream creations = %d, want 1 shared stream", n)
+		}
+	})
+}
+
+// lateResponseResult mirrors managedwriter.AppendResult: while incomplete,
+// ctx cancellation returns (nil, ctx.Err()) without leaking the future server
+// response; once ready, FullResponse returns the server's (resp, err).
+type lateResponseResult struct {
+	started      chan struct{}
+	ready        chan struct{}
+	startOnce    sync.Once
+	completeOnce sync.Once
+
+	mu   sync.Mutex
+	resp *storagepb.AppendRowsResponse
+	err  error
+}
+
+func newLateResponseResult(resp *storagepb.AppendRowsResponse) *lateResponseResult {
+	return &lateResponseResult{
+		started: make(chan struct{}),
+		ready:   make(chan struct{}),
+		resp:    resp,
+	}
+}
+
+func (r *lateResponseResult) Ready() <-chan struct{} {
+	return r.ready
+}
+
+func (r *lateResponseResult) GetResult(ctx context.Context) (int64, error) {
+	_, err := r.FullResponse(ctx)
+	return 0, err
+}
+
+func (r *lateResponseResult) FullResponse(ctx context.Context) (*storagepb.AppendRowsResponse, error) {
+	r.startOnce.Do(func() { close(r.started) })
+	select {
+	case <-r.ready:
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.resp, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (r *lateResponseResult) complete(err error) {
+	r.completeOnce.Do(func() {
+		r.mu.Lock()
+		r.err = err
+		r.mu.Unlock()
+		close(r.ready)
+	})
+}
+
+func TestTrackResultIgnoresLateNilErrorWithRowErrors(t *testing.T) {
+	updatedSchema := &storagepb.TableSchema{
+		Fields: []*storagepb.TableFieldSchema{
+			{Name: "late_col", Type: storagepb.TableFieldSchema_STRING},
+		},
+	}
+
+	cases := []struct {
+		name               string
+		rowErrors          []*storagepb.RowError
+		wantConsecutive    int
+		wantSchemaObserved bool
+	}{
+		{
+			name: "late_nil_err_with_valid_row_error_does_not_clear_streak_or_update_schema",
+			rowErrors: []*storagepb.RowError{
+				{Index: 0, Code: storagepb.RowError_FIELDS_ERROR, Message: "late bad row"},
+			},
+			wantConsecutive:    1,
+			wantSchemaObserved: false,
+		},
+		{
+			name: "late_nil_err_with_oob_row_error_does_not_clear_streak_or_update_schema",
+			rowErrors: []*storagepb.RowError{
+				{Index: 5, Code: storagepb.RowError_FIELDS_ERROR, Message: "late oob row"},
+			},
+			wantConsecutive:    1,
+			wantSchemaObserved: false,
+		},
+		{
+			name:               "late_clean_ack_clears_streak_and_updates_schema",
+			rowErrors:          nil,
+			wantConsecutive:    0,
+			wantSchemaObserved: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newRecreateClock()
+			// Stream 1 fails with malformed RowErrors to seed consecutiveRecreateFailures=1.
+			s1 := &fakeStream{
+				results: []appendResult{
+					fakeResult{
+						err: status.Error(codes.InvalidArgument, "seed recreate streak"),
+						resp: &storagepb.AppendRowsResponse{
+							RowErrors: []*storagepb.RowError{
+								{Index: 5, Code: storagepb.RowError_FIELDS_ERROR},
+							},
+						},
+					},
+				},
+			}
+			// Stream 2 holds a pending result whose caller cancels before the server responds.
+			lateRes := newLateResponseResult(&storagepb.AppendRowsResponse{
+				RowErrors:     tc.rowErrors,
+				UpdatedSchema: updatedSchema,
+			})
+			s2 := &fakeStream{results: []appendResult{lateRes}}
+			streams := []*fakeStream{s1, s2}
+			created := 0
+
+			w := &Writer{
+				opts: WriterOptions{
+					Project:         "p",
+					Dataset:         "d",
+					Table:           "t",
+					MaxRequestBytes: 1000,
+					Now:             clock.Now,
+				},
+				factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+					idx := created
+					created++
+					return streams[idx], nil
+				},
+			}
+			defer closeWriterBounded(t, w)
+			defer lateRes.complete(context.Canceled)
+
+			out1 := w.Append(context.Background(), [][]byte{{1}})
+			if out1.Verdict.Class != Retryable || !out1.Verdict.StreamRecreate {
+				t.Fatalf("seed out1.Verdict = %+v, want Retryable/StreamRecreate=true", out1.Verdict)
+			}
+
+			ctx2, cancel2 := context.WithCancel(context.Background())
+			go func() {
+				<-lateRes.started
+				cancel2()
+			}()
+			out2 := w.Append(ctx2, [][]byte{{1}})
+			if out2.Verdict.Class != Uncertain {
+				t.Fatalf("out2.Verdict = %+v, want Uncertain", out2.Verdict)
+			}
+
+			// Now deliver the late nil-error response to trackResult and wait for it to finish.
+			lateRes.complete(nil)
+			w.drainWG.Wait()
+
+			g := w.gov()
+			g.recreateMu.Lock()
+			gotConsec := g.consecutiveRecreateFailures
+			g.recreateMu.Unlock()
+			if gotConsec != tc.wantConsecutive {
+				t.Fatalf("consecutiveRecreateFailures = %d, want %d", gotConsec, tc.wantConsecutive)
+			}
+			gotSchema := w.LastUpdatedSchema() != nil
+			if gotSchema != tc.wantSchemaObserved {
+				t.Fatalf("LastUpdatedSchema != nil is %v, want %v", gotSchema, tc.wantSchemaObserved)
+			}
+		})
+	}
 }
