@@ -24,11 +24,13 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -58,7 +60,51 @@ var (
 	errObjectContentTypeMismatch = errors.New("existing object content type does not match upload")
 	errObjectMD5Mismatch         = errors.New("existing object md5 does not match upload")
 	errObjectSizeMismatch        = errors.New("existing object size does not match upload")
+	errInvalidObjectMD5          = errors.New("GCS object metadata contains invalid md5Hash")
+	errInvalidOffloadBucket      = errors.New("invalid offload bucket name")
+	errGCSBlobStoreClosed        = errors.New("GCS blob store is closed")
 )
+
+type invalidArgumentError struct {
+	operation ErrorOperation
+	cause     error
+}
+
+func (e *invalidArgumentError) Error() string {
+	if e == nil || e.cause == nil {
+		return "invalid offload argument"
+	}
+	return e.cause.Error()
+}
+
+func (e *invalidArgumentError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
+// ObjectContentTypeMismatchError is returned when the content type reported by
+// the object store does not match the uploaded payload content type.
+//
+// Error() stays content-free so normal logs never emit object keys or raw
+// header values; programmatic callers can inspect Object and Operation via
+// errors.As.
+type ObjectContentTypeMismatchError struct {
+	Object    string
+	Operation ErrorOperation
+}
+
+func (e *ObjectContentTypeMismatchError) Error() string {
+	return errObjectContentTypeMismatch.Error()
+}
+
+func (e *ObjectContentTypeMismatchError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return errObjectContentTypeMismatch
+}
 
 // ObjectMD5MismatchError is returned when the MD5 reported by the object store
 // does not match the local payload MD5. Because uploads use ifGenerationMatch=0,
@@ -93,12 +139,13 @@ func (e *ObjectMD5MismatchError) Unwrap() error {
 // error.
 //
 // Error() stays content-free so normal logs never emit object keys or payload
-// sizes; programmatic callers can inspect Object, StoreSize, and LocalSize via
-// errors.As.
+// sizes; programmatic callers can inspect Object, StoreSize, LocalSize, and
+// Operation via errors.As.
 type ObjectSizeMismatchError struct {
 	Object    string
 	StoreSize int64
 	LocalSize int64
+	Operation ErrorOperation
 }
 
 func (e *ObjectSizeMismatchError) Error() string {
@@ -180,6 +227,14 @@ func ClassifyOffloadFailure(err error) (errorCode string, permanent bool, op Err
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return "request_canceled", false, OpUnknown
 	}
+	var ctErr *ObjectContentTypeMismatchError
+	if errors.As(err, &ctErr) && ctErr != nil {
+		op = ctErr.Operation
+		if op == OpUnknown {
+			op = OpMetadataGet
+		}
+		return "content_type_mismatch", true, op
+	}
 	if errors.Is(err, errObjectContentTypeMismatch) {
 		return "content_type_mismatch", true, OpMetadataGet
 	}
@@ -195,8 +250,26 @@ func ClassifyOffloadFailure(err error) (errorCode string, permanent bool, op Err
 		return "md5_mismatch", true, OpUpload
 	}
 	var sizeErr *ObjectSizeMismatchError
-	if (errors.As(err, &sizeErr) && sizeErr != nil) || errors.Is(err, errObjectSizeMismatch) {
+	if errors.As(err, &sizeErr) && sizeErr != nil {
+		op = sizeErr.Operation
+		if op == OpUnknown {
+			op = OpMetadataGet
+		}
+		return "size_mismatch", true, op
+	}
+	if errors.Is(err, errObjectSizeMismatch) {
 		return "size_mismatch", true, OpMetadataGet
+	}
+	var invalidArgErr *invalidArgumentError
+	if errors.As(err, &invalidArgErr) && invalidArgErr != nil {
+		op = invalidArgErr.operation
+		if op == OpUnknown {
+			op = OpUpload
+		}
+		return "invalid_argument", true, op
+	}
+	if errors.Is(err, errInvalidOffloadBucket) {
+		return "invalid_argument", true, OpUpload
 	}
 	var httpErr *GCSHTTPError
 	if errors.As(err, &httpErr) && httpErr != nil {
@@ -300,6 +373,9 @@ type GCSBlobStore struct {
 
 	mu         sync.RWMutex
 	kmsKeyName string
+	closed     bool
+	inFlight   int
+	cleanedUp  bool
 }
 
 // SetKMSKeyName configures the Cloud KMS CryptoKey resource name sent as the
@@ -463,6 +539,149 @@ func trimTrailingBaseSlash(u *url.URL) (basePath, baseEscaped string) {
 	return basePath, baseEscaped
 }
 
+const (
+	minGCSBucketNameLen       = 3
+	maxGCSBucketNameNoDotLen  = 63
+	maxGCSBucketNameDottedLen = 222
+	maxGCSBucketDotLabelLen   = 63
+)
+
+func isLowerASCIIAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+func isIPv4DottedDecimal(s string) bool {
+	parts := strings.Split(s, ".")
+	if len(parts) != 4 {
+		return false
+	}
+	for _, p := range parts {
+		if len(p) == 0 || len(p) > 3 {
+			return false
+		}
+		val := 0
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return false
+			}
+			val = val*10 + int(p[i]-'0')
+		}
+		if val > 255 {
+			return false
+		}
+	}
+	return true
+}
+
+func hasASCIIControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateBucket verifies that bucket is a bare Google Cloud Storage bucket
+// name (3-63 characters without dots, or 3-222 characters with dot-separated
+// labels of at most 63 characters; lowercase ASCII letters, digits, '.', '_',
+// and '-'; starting and ending with a letter or digit; no "..", scheme, path,
+// query, fragment, whitespace, control characters, or IPv4 dotted-decimal
+// literals). Error strings stay static so untrusted input is never echoed.
+func ValidateBucket(bucket string) error {
+	if bucket == "" {
+		return fmt.Errorf("%w: offload bucket must not be empty", errInvalidOffloadBucket)
+	}
+	if strings.HasPrefix(bucket, "gs://") || strings.ContainsAny(bucket, `/\?#`) {
+		return fmt.Errorf("%w: offload bucket must be a bare bucket name without scheme, path, query, or fragment delimiters", errInvalidOffloadBucket)
+	}
+	if len(bucket) < minGCSBucketNameLen || len(bucket) > maxGCSBucketNameDottedLen {
+		return fmt.Errorf("%w: offload bucket length must be between 3 and 222 characters", errInvalidOffloadBucket)
+	}
+	if !isLowerASCIIAlnum(bucket[0]) || !isLowerASCIIAlnum(bucket[len(bucket)-1]) {
+		return fmt.Errorf("%w: offload bucket must start and end with a lowercase ASCII letter or digit", errInvalidOffloadBucket)
+	}
+	for i := 0; i < len(bucket); i++ {
+		b := bucket[i]
+		if !isLowerASCIIAlnum(b) && b != '.' && b != '_' && b != '-' {
+			return fmt.Errorf("%w: offload bucket must contain only lowercase ASCII letters, digits, '.', '_', or '-'", errInvalidOffloadBucket)
+		}
+	}
+	if strings.Contains(bucket, "..") {
+		return fmt.Errorf("%w: offload bucket must not contain consecutive dots", errInvalidOffloadBucket)
+	}
+	if !strings.Contains(bucket, ".") {
+		if len(bucket) > maxGCSBucketNameNoDotLen {
+			return fmt.Errorf("%w: offload bucket without dots must be at most 63 characters", errInvalidOffloadBucket)
+		}
+		return nil
+	}
+	for _, label := range strings.Split(bucket, ".") {
+		if len(label) == 0 || len(label) > maxGCSBucketDotLabelLen {
+			return fmt.Errorf("%w: each dot-separated bucket label must be between 1 and 63 characters", errInvalidOffloadBucket)
+		}
+	}
+	if isIPv4DottedDecimal(bucket) {
+		return fmt.Errorf("%w: offload bucket must not be an IPv4 dotted-decimal address", errInvalidOffloadBucket)
+	}
+	return nil
+}
+
+// ValidatePrefix verifies an optional object-key prefix for offload paths. An
+// empty prefix is valid and selects the default prefix; a single "/" selects
+// the bucket root. Non-empty prefixes allow ordinary interior ASCII spaces
+// (for example, "Team A/logs"), trim leading and trailing slashes, and must
+// not contain control characters, non-ASCII-space whitespace, URI schemes,
+// backslashes, percent signs, query/fragment delimiters, slash-only
+// multi-slash values ("//"), empty interior segments ("a//b"),
+// whitespace-only segments, or dot traversal segments ("." or "..").
+func ValidatePrefix(prefix string) error {
+	if prefix == "" || prefix == "/" {
+		return nil
+	}
+	if strings.Contains(prefix, "://") || strings.ContainsAny(prefix, `\?#%`) {
+		return errors.New("offload prefix must not contain URI schemes, backslashes, percent signs, or query/fragment delimiters")
+	}
+	for _, r := range prefix {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ') {
+			return errors.New("offload prefix must not contain control characters or non-space whitespace")
+		}
+	}
+	trimmed := strings.Trim(prefix, "/")
+	if trimmed == "" {
+		return errors.New("offload prefix must contain at least one path segment")
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == "" || strings.TrimSpace(seg) == "" || seg == "." || seg == ".." {
+			return errors.New("offload prefix must not contain empty, whitespace-only, or dot path segments")
+		}
+	}
+	return nil
+}
+
+// ValidateAuthorizer verifies an optional BigQuery connection resource name
+// recorded in ObjectRef.authorizer. Empty values are valid; non-empty values
+// must not contain ASCII control characters.
+func ValidateAuthorizer(authorizer string) error {
+	if hasASCIIControlChar(authorizer) {
+		return errors.New("offload authorizer must not contain control characters")
+	}
+	return nil
+}
+
+func validateGCSObjectName(object string) error {
+	if object == "" {
+		return errors.New("offload object name must not be empty")
+	}
+	if object == "." || object == ".." {
+		return errors.New("offload object name must not be a dot segment")
+	}
+	if hasASCIIControlChar(object) {
+		return errors.New("offload object name must not contain control characters")
+	}
+	return nil
+}
+
 // buildGCSUploadURL builds the GCS JSON media upload URL from baseURL. It
 // parses and re-encodes valid query parameters (sorting keys via
 // url.Values.Encode, where "%20" becomes "+"; invalid pairs are dropped),
@@ -471,6 +690,12 @@ func trimTrailingBaseSlash(u *url.URL) (basePath, baseEscaped string) {
 // colliding kmsKeyName parameter on baseURL is removed so bucket-default
 // encryption applies.
 func buildGCSUploadURL(baseURL, bucket, object, kmsKeyName string) (string, error) {
+	if err := ValidateBucket(bucket); err != nil {
+		return "", &invalidArgumentError{operation: OpUpload, cause: err}
+	}
+	if err := validateGCSObjectName(object); err != nil {
+		return "", &invalidArgumentError{operation: OpUpload, cause: err}
+	}
 	u, err := url.Parse(baseURL)
 	if err != nil {
 		return "", err
@@ -498,6 +723,12 @@ func buildGCSUploadURL(baseURL, bucket, object, kmsKeyName string) (string, erro
 // url.Values.Encode, where "%20" becomes "+"; invalid pairs are dropped),
 // while the fields projection parameter overrides colliding keys.
 func buildGCSMetadataURL(baseURL, bucket, object string) (string, error) {
+	if err := ValidateBucket(bucket); err != nil {
+		return "", &invalidArgumentError{operation: OpMetadataGet, cause: err}
+	}
+	if err := validateGCSObjectName(object); err != nil {
+		return "", &invalidArgumentError{operation: OpMetadataGet, cause: err}
+	}
 	u, err := url.Parse(baseURL)
 	if err != nil {
 		return "", err
@@ -802,6 +1033,10 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 	if s == nil || s.client == nil {
 		return ObjectMetadata{}, errors.New("GCS blob store is not initialized")
 	}
+	if err := s.beginOp(); err != nil {
+		return ObjectMetadata{}, err
+	}
+	defer s.endOp()
 	uploadURL, err := buildGCSUploadURL(s.baseURL, bucket, object, s.KMSKeyName())
 	if err != nil {
 		return ObjectMetadata{}, fmt.Errorf("building GCS upload URL: %w", redactURLError(err))
@@ -845,6 +1080,9 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 					if ctxErr := ctx.Err(); ctxErr != nil {
 						return ObjectMetadata{}, fmt.Errorf("uploading object to GCS: %w", ctxErr)
 					}
+					if s.isClosed() {
+						return ObjectMetadata{}, errGCSBlobStoreClosed
+					}
 					continue
 				}
 				return ObjectMetadata{}, &GCSHTTPError{
@@ -869,25 +1107,108 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 			return ObjectMetadata{}, fmt.Errorf("GCS upload response exceeded %d-byte limit", maxGCSResponseBytes)
 		}
 
-		var meta struct {
-			Generation string `json:"generation"`
-			Updated    string `json:"updated"`
-			MD5Hash    string `json:"md5Hash"`
-		}
+		var meta gcsObjectMetadataResponse
 		if err := json.Unmarshal(body, &meta); err != nil {
 			return ObjectMetadata{}, fmt.Errorf("decoding GCS upload response: %w", err)
 		}
-		gen := strings.TrimSpace(meta.Generation)
-		if gen == "" {
-			return ObjectMetadata{}, errors.New("decoding GCS upload response: missing generation")
+		var wantMD5Hex string
+		if meta.MD5Hash != "" {
+			md5Sum := md5.Sum(data)
+			wantMD5Hex = hex.EncodeToString(md5Sum[:])
 		}
-		return parseGCSObjectMetadata(gen, meta.Updated, meta.MD5Hash), nil
+		return validateGCSObjectMetadata(meta, object, contentType, int64(len(data)), wantMD5Hex, OpUpload)
 	}
+}
+
+type gcsObjectMetadataResponse struct {
+	Generation  string `json:"generation"`
+	Size        string `json:"size"`
+	ContentType string `json:"contentType"`
+	Updated     string `json:"updated"`
+	MD5Hash     string `json:"md5Hash"`
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateGCSObjectMetadata(
+	meta gcsObjectMetadataResponse,
+	object, wantContentType string,
+	wantSize int64,
+	wantMD5Hex string,
+	op ErrorOperation,
+) (ObjectMetadata, error) {
+	gen := strings.TrimSpace(meta.Generation)
+	if gen == "" {
+		if op == OpMetadataGet {
+			return ObjectMetadata{}, errors.New("decoding existing GCS object metadata: missing generation")
+		}
+		return ObjectMetadata{}, errors.New("decoding GCS upload response: missing generation")
+	}
+	if meta.Size != "" {
+		if !isASCIIDigits(meta.Size) {
+			if op == OpMetadataGet {
+				return ObjectMetadata{}, errors.New("parsing existing GCS object size: invalid integer")
+			}
+			return ObjectMetadata{}, errors.New("parsing GCS upload response size: invalid integer")
+		}
+		gotSize, perr := strconv.ParseInt(meta.Size, 10, 64)
+		if perr != nil {
+			if op == OpMetadataGet {
+				return ObjectMetadata{}, errors.New("parsing existing GCS object size: invalid integer")
+			}
+			return ObjectMetadata{}, errors.New("parsing GCS upload response size: invalid integer")
+		}
+		if gotSize != wantSize {
+			return ObjectMetadata{}, &ObjectSizeMismatchError{
+				Object:    object,
+				StoreSize: gotSize,
+				LocalSize: wantSize,
+				Operation: op,
+			}
+		}
+	}
+	if !contentTypesCompatible(meta.ContentType, wantContentType) {
+		return ObjectMetadata{}, &ObjectContentTypeMismatchError{
+			Object:    object,
+			Operation: op,
+		}
+	}
+	parsed, err := parseGCSObjectMetadata(gen, meta.Updated, meta.MD5Hash)
+	if err != nil {
+		return ObjectMetadata{}, &ObjectMD5MismatchError{
+			Object:    object,
+			LocalMD5:  wantMD5Hex,
+			Operation: op,
+		}
+	}
+	if parsed.MD5Hex != "" && wantMD5Hex != "" && parsed.MD5Hex != wantMD5Hex {
+		return ObjectMetadata{}, &ObjectMD5MismatchError{
+			Object:    object,
+			StoreMD5:  parsed.MD5Hex,
+			LocalMD5:  wantMD5Hex,
+			Operation: op,
+		}
+	}
+	return parsed, nil
 }
 
 func (s *GCSBlobStore) fetchExistingMetadata(
 	ctx context.Context, bucket, object, wantContentType string, wantSize int64, wantMD5Hex string,
 ) (ObjectMetadata, error) {
+	if err := s.beginOp(); err != nil {
+		return ObjectMetadata{}, err
+	}
+	defer s.endOp()
 	metaURL, err := buildGCSMetadataURL(s.baseURL, bucket, object)
 	if err != nil {
 		return ObjectMetadata{}, fmt.Errorf("building GCS metadata URL: %w", redactURLError(err))
@@ -915,49 +1236,14 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 	if truncated {
 		return ObjectMetadata{}, fmt.Errorf("existing GCS object metadata response exceeded %d-byte limit", maxGCSResponseBytes)
 	}
-	var meta struct {
-		Generation  string `json:"generation"`
-		Size        string `json:"size"`
-		ContentType string `json:"contentType"`
-		Updated     string `json:"updated"`
-		MD5Hash     string `json:"md5Hash"`
-	}
+	var meta gcsObjectMetadataResponse
 	if err := json.Unmarshal(body, &meta); err != nil {
 		return ObjectMetadata{}, fmt.Errorf("decoding existing GCS object metadata: %w", err)
 	}
-	gen := strings.TrimSpace(meta.Generation)
-	if gen == "" {
-		return ObjectMetadata{}, errors.New("decoding existing GCS object metadata: missing generation")
-	}
-	if meta.Size != "" {
-		gotSize, perr := strconv.ParseInt(meta.Size, 10, 64)
-		if perr != nil {
-			return ObjectMetadata{}, errors.New("parsing existing GCS object size: invalid integer")
-		}
-		if gotSize != wantSize {
-			return ObjectMetadata{}, &ObjectSizeMismatchError{
-				Object:    object,
-				StoreSize: gotSize,
-				LocalSize: wantSize,
-			}
-		}
-	}
-	if !contentTypesCompatible(meta.ContentType, wantContentType) {
-		return ObjectMetadata{}, errObjectContentTypeMismatch
-	}
-	parsed := parseGCSObjectMetadata(gen, meta.Updated, meta.MD5Hash)
-	if parsed.MD5Hex != "" && wantMD5Hex != "" && parsed.MD5Hex != wantMD5Hex {
-		return ObjectMetadata{}, &ObjectMD5MismatchError{
-			Object:    object,
-			StoreMD5:  parsed.MD5Hex,
-			LocalMD5:  wantMD5Hex,
-			Operation: OpMetadataGet,
-		}
-	}
-	return parsed, nil
+	return validateGCSObjectMetadata(meta, object, wantContentType, wantSize, wantMD5Hex, OpMetadataGet)
 }
 
-func parseGCSObjectMetadata(generation, updated, md5HashB64 string) ObjectMetadata {
+func parseGCSObjectMetadata(generation, updated, md5HashB64 string) (ObjectMetadata, error) {
 	out := ObjectMetadata{Version: strings.TrimSpace(generation)}
 	if updated != "" {
 		if ts, err := time.Parse(time.RFC3339Nano, updated); err == nil {
@@ -967,17 +1253,85 @@ func parseGCSObjectMetadata(generation, updated, md5HashB64 string) ObjectMetada
 		}
 	}
 	if md5HashB64 != "" {
-		if raw, err := base64.StdEncoding.DecodeString(md5HashB64); err == nil && len(raw) == md5.Size {
-			out.MD5Hex = hex.EncodeToString(raw)
+		if strings.ContainsAny(md5HashB64, "\r\n") {
+			return ObjectMetadata{}, errInvalidObjectMD5
 		}
+		raw, err := base64.StdEncoding.Strict().DecodeString(md5HashB64)
+		if err != nil || len(raw) != md5.Size {
+			return ObjectMetadata{}, errInvalidObjectMD5
+		}
+		out.MD5Hex = hex.EncodeToString(raw)
 	}
-	return out
+	return out, nil
 }
 
-// Close releases idle HTTP connections held by the underlying HTTP client.
+func (s *GCSBlobStore) beginOp() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errGCSBlobStoreClosed
+	}
+	s.inFlight++
+	return nil
+}
+
+func (s *GCSBlobStore) isClosed() bool {
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	return closed
+}
+
+func (s *GCSBlobStore) endOp() {
+	var runCleanup func()
+	var closeIdle bool
+	s.mu.Lock()
+	if s.inFlight > 0 {
+		s.inFlight--
+	}
+	if s.closed && s.inFlight == 0 && !s.cleanedUp {
+		s.cleanedUp = true
+		if s.cleanup != nil {
+			runCleanup = s.cleanup
+		} else if s.client != nil {
+			closeIdle = true
+		}
+	}
+	s.mu.Unlock()
+	if runCleanup != nil {
+		runCleanup()
+	} else if closeIdle {
+		s.client.CloseIdleConnections()
+	}
+}
+
+// Close marks the store closed so new operations fail immediately, and releases
+// idle HTTP connections and transport resources. If operations are currently in
+// flight, Close closes currently idle connections without blocking and defers
+// final cleanup until the last in-flight operation returns.
 func (s *GCSBlobStore) Close() error {
-	if s != nil && s.cleanup != nil {
-		s.cleanup()
+	if s == nil {
+		return nil
+	}
+	var runCleanup func()
+	var closeIdle bool
+	s.mu.Lock()
+	s.closed = true
+	if s.inFlight == 0 && !s.cleanedUp {
+		s.cleanedUp = true
+		if s.cleanup != nil {
+			runCleanup = s.cleanup
+		} else if s.client != nil {
+			closeIdle = true
+		}
+	} else if s.inFlight > 0 && s.client != nil {
+		closeIdle = true
+	}
+	s.mu.Unlock()
+	if runCleanup != nil {
+		runCleanup()
+	} else if closeIdle {
+		s.client.CloseIdleConnections()
 	}
 	return nil
 }
@@ -1171,6 +1525,7 @@ type Options struct {
 type Offloader struct {
 	mu             sync.RWMutex
 	store          BlobStore
+	storeEpoch     uint64
 	bucket         string
 	prefix         string
 	authorizer     string
@@ -1188,8 +1543,14 @@ type Offloader struct {
 // New constructs an Offloader for the given BlobStore and options.
 func New(store BlobStore, opts Options) (*Offloader, error) {
 	bucket := strings.TrimSpace(opts.Bucket)
-	if bucket == "" {
-		return nil, errors.New("offload bucket must not be empty")
+	if err := ValidateBucket(bucket); err != nil {
+		return nil, err
+	}
+	if err := ValidatePrefix(opts.Prefix); err != nil {
+		return nil, err
+	}
+	if err := ValidateAuthorizer(opts.Authorizer); err != nil {
+		return nil, err
 	}
 	if opts.MinBytes <= 0 {
 		return nil, fmt.Errorf("offload min_bytes must be positive, got %d", opts.MinBytes)
@@ -1218,7 +1579,7 @@ func New(store BlobStore, opts Options) (*Offloader, error) {
 		nowFn = time.Now
 	}
 	return &Offloader{
-		store:          store,
+		store:          normalizeBlobStore(store),
 		bucket:         bucket,
 		prefix:         prefix,
 		authorizer:     opts.Authorizer,
@@ -1240,25 +1601,71 @@ func (o *Offloader) MaxConcurrency() int {
 	return o.maxConcurrency
 }
 
+func normalizeBlobStore(store BlobStore) BlobStore {
+	if store == nil {
+		return nil
+	}
+	v := reflect.ValueOf(store)
+	switch v.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		if v.IsNil() {
+			return nil
+		}
+	}
+	return store
+}
+
 // SetStore replaces the underlying BlobStore in a thread-safe manner and clears
-// any cached object generations from the previous store.
+// any cached object generations from the previous store. SetStore does not
+// close the previously installed store because callers may wrap and retain it
+// (for example, installing a decorator around Store()); callers that discard a
+// replaced store are responsible for closing it. Offloader.Close closes the
+// currently active store.
 func (o *Offloader) SetStore(store BlobStore) {
+	if o == nil {
+		return
+	}
+	store = normalizeBlobStore(store)
 	o.mu.Lock()
 	o.store = store
-	o.mu.Unlock()
+	o.storeEpoch++
 	o.cache.clear()
+	o.mu.Unlock()
 }
 
 // Store returns the currently configured BlobStore.
 func (o *Offloader) Store() BlobStore {
+	if o == nil {
+		return nil
+	}
 	o.mu.RLock()
 	defer o.mu.RUnlock()
 	return o.store
 }
 
-// Close closes the underlying BlobStore if it implements io.Closer.
+func (o *Offloader) storeAndEpoch() (BlobStore, uint64) {
+	if o == nil {
+		return nil, 0
+	}
+	o.mu.RLock()
+	store, epoch := o.store, o.storeEpoch
+	o.mu.RUnlock()
+	return store, epoch
+}
+
+// Close detaches and closes the currently active BlobStore if it implements
+// io.Closer, clearing cached object generations so subsequent Close calls do
+// not close the same store twice or reuse stale cache entries.
 func (o *Offloader) Close() error {
-	store := o.Store()
+	if o == nil {
+		return nil
+	}
+	o.mu.Lock()
+	store := o.store
+	o.store = nil
+	o.storeEpoch++
+	o.cache.clear()
+	o.mu.Unlock()
 	if closer, ok := store.(io.Closer); ok {
 		return closer.Close()
 	}
@@ -1727,7 +2134,7 @@ func (o *Offloader) uploadCandidates(
 func (o *Offloader) upload(
 	ctx context.Context, signal, contentType string, data []byte, attrPath, ext string,
 ) (transform.PayloadRef, error) {
-	store := o.Store()
+	store, epoch := o.storeAndEpoch()
 	if store == nil {
 		return transform.PayloadRef{}, errors.New("offload blob store is not initialized")
 	}
@@ -1819,7 +2226,7 @@ func (o *Offloader) upload(
 				meta.Version, werr = store.WriteObject(uploadCtx, o.bucket, objectKey, contentType, data)
 			}
 			if werr != nil {
-				if o.onOffload != nil && (attemptExt != "" || !errors.Is(werr, errObjectContentTypeMismatch)) {
+				if o.onOffload != nil && (attemptExt != "" || !shouldRetryWithTextExtension(werr)) {
 					errClass, _ := ClassifyOffloadError(werr)
 					o.onOffload(0, 0, errClass)
 				}
@@ -1838,7 +2245,11 @@ func (o *Offloader) upload(
 				}
 				return transform.BatchUploadResult{}, err
 			}
-			o.cache.put(cacheKey, meta.Version, meta.UpdatedMicros)
+			o.mu.RLock()
+			if o.store != nil && o.storeEpoch == epoch {
+				o.cache.put(cacheKey, meta.Version, meta.UpdatedMicros)
+			}
+			o.mu.RUnlock()
 			if o.onOffload != nil {
 				o.onOffload(1, int64(len(data)), "")
 			}
@@ -1848,7 +2259,7 @@ func (o *Offloader) upload(
 			}, nil
 		})
 		if err != nil {
-			if attemptExt == "" && errors.Is(err, errObjectContentTypeMismatch) {
+			if attemptExt == "" && shouldRetryWithTextExtension(err) {
 				ext = ".txt"
 				continue
 			}
@@ -1877,6 +2288,17 @@ func (o *Offloader) upload(
 			},
 		}, nil
 	}
+}
+
+func shouldRetryWithTextExtension(err error) bool {
+	if !errors.Is(err, errObjectContentTypeMismatch) {
+		return false
+	}
+	var ctErr *ObjectContentTypeMismatchError
+	if errors.As(err, &ctErr) && ctErr != nil && ctErr.Operation == OpUpload {
+		return false
+	}
+	return true
 }
 
 type gcsMetadataDetails struct {

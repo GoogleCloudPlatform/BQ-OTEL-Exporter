@@ -133,7 +133,19 @@ func MigrationSQLV0Alpha2ToV1Pair(
 	if srcProject == "" || srcDataset == "" || dstProject == "" || dstDataset == "" {
 		return nil, fmt.Errorf("migration project and dataset names must be non-empty")
 	}
-	for _, tbl := range []struct {
+	if !ddlProjectPattern.MatchString(srcProject) {
+		return nil, fmt.Errorf("invalid BigQuery source project identifier %q", srcProject)
+	}
+	if !ddlProjectPattern.MatchString(dstProject) {
+		return nil, fmt.Errorf("invalid BigQuery destination project identifier %q", dstProject)
+	}
+	if !ddlIdentPattern.MatchString(srcDataset) {
+		return nil, fmt.Errorf("invalid BigQuery source dataset identifier %q", srcDataset)
+	}
+	if !ddlIdentPattern.MatchString(dstDataset) {
+		return nil, fmt.Errorf("invalid BigQuery destination dataset identifier %q", dstDataset)
+	}
+	srcTables := []struct {
 		name  string
 		value string
 	}{
@@ -141,18 +153,44 @@ func MigrationSQLV0Alpha2ToV1Pair(
 		{"srcLogs", srcLogs},
 		{"srcMetrics", srcMetrics},
 		{"srcQuarantine", srcQuarantine},
+	}
+	dstTables := []struct {
+		name  string
+		value string
+	}{
 		{"dstSpans", dstSpans},
 		{"dstLogs", dstLogs},
 		{"dstMetrics", dstMetrics},
 		{"dstQuarantine", dstQuarantine},
-	} {
+	}
+	for _, tbl := range srcTables {
 		if tbl.value == "" {
 			return nil, fmt.Errorf("migration table name %s must be non-empty", tbl.name)
 		}
+		if !ddlIdentPattern.MatchString(tbl.value) {
+			return nil, fmt.Errorf("invalid BigQuery migration table identifier %s=%q", tbl.name, tbl.value)
+		}
 	}
-	if srcProject == dstProject && srcDataset == dstDataset &&
-		(srcSpans == dstSpans || srcLogs == dstLogs || srcMetrics == dstMetrics || srcQuarantine == dstQuarantine) {
-		return nil, fmt.Errorf("v0alpha2 -> v1 migration requires distinct source and destination tables or side-by-side dataset isolation")
+	seenDst := make(map[string]string, len(dstTables))
+	for _, tbl := range dstTables {
+		if tbl.value == "" {
+			return nil, fmt.Errorf("migration table name %s must be non-empty", tbl.name)
+		}
+		if !ddlIdentPattern.MatchString(tbl.value) {
+			return nil, fmt.Errorf("invalid BigQuery migration table identifier %s=%q", tbl.name, tbl.value)
+		}
+		key := asciiLower(tbl.value)
+		if prev, dup := seenDst[key]; dup {
+			return nil, fmt.Errorf("v0alpha2 -> v1 migration requires distinct destination tables (%s and %s both target %q)", prev, tbl.name, tbl.value)
+		}
+		seenDst[key] = tbl.name
+	}
+	if asciiLower(srcProject) == asciiLower(dstProject) && asciiLower(srcDataset) == asciiLower(dstDataset) {
+		for _, src := range srcTables {
+			if dstName, clash := seenDst[asciiLower(src.value)]; clash {
+				return nil, fmt.Errorf("v0alpha2 -> v1 migration requires distinct source and destination tables or side-by-side dataset isolation (%s %q collides with %s)", src.name, src.value, dstName)
+			}
+		}
 	}
 	return map[string]string{
 		"otel_spans":      strings.TrimSpace(fmt.Sprintf(SpansMigrationSQLV0Alpha2ToV1, srcProject, srcDataset, srcSpans, dstProject, dstDataset, dstSpans)),

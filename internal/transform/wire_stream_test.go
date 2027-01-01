@@ -991,7 +991,7 @@ func TestStreamAndRowParityForMetricBucketsAndTopStrings(t *testing.T) {
 		}
 		preStore := &countingBlobStore{inner: offload.NewMemoryBlobStore()}
 		preOff, err := offload.New(preStore, offload.Options{
-			Bucket:         "b",
+			Bucket:         "test-bucket",
 			MinBytes:       256,
 			MaxObjectBytes: 1 << 20,
 			MaxConcurrency: 4,

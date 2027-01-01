@@ -28,6 +28,7 @@ import (
 	"golang.org/x/oauth2/google"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/clientinfo"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
@@ -1463,6 +1464,14 @@ func (cfg *Config) validateOffload() []error {
 		errs = append(errs, errors.New("offload.bucket must not be empty when offload.enabled is set"))
 	} else if strings.HasPrefix(bucket, "gs://") || strings.Contains(bucket, "/") {
 		errs = append(errs, fmt.Errorf("offload.bucket %q must be a bare bucket name without gs:// or slashes", o.Bucket))
+	} else if err := offload.ValidateBucket(bucket); err != nil {
+		errs = append(errs, fmt.Errorf("offload.bucket: %w", err))
+	}
+	if err := offload.ValidatePrefix(o.Prefix); err != nil {
+		errs = append(errs, fmt.Errorf("offload.prefix: %w", err))
+	}
+	if err := offload.ValidateAuthorizer(o.Authorizer); err != nil {
+		errs = append(errs, fmt.Errorf("offload.authorizer: %w", err))
 	}
 	if o.MinBytes <= 0 {
 		errs = append(errs, errors.New("offload.min_bytes must be positive when offload.enabled is set"))
