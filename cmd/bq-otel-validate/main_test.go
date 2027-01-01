@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,10 +15,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1013,4 +1017,341 @@ exporters:
 	if !rep.Conforms || rep.SchemaVersion != schema.VersionV1_1 {
 		t.Fatalf("v1.1.0 tables: conforms=%v schema_version=%q, want true / %q", rep.Conforms, rep.SchemaVersion, schema.VersionV1_1)
 	}
+}
+
+func TestValidateNoFlagStartupMetadataHelper(t *testing.T) {
+	if os.Getenv("BQ_OTEL_VALIDATE_METADATA_HELPER") != "1" {
+		return
+	}
+	fakeBQURL := os.Getenv("BQ_OTEL_VALIDATE_FAKE_BQ_URL")
+	if fakeBQURL == "" {
+		t.Fatal("BQ_OTEL_VALIDATE_FAKE_BQ_URL must be set")
+	}
+
+	origBQ := bigQueryClientOptions
+	t.Cleanup(func() { bigQueryClientOptions = origBQ })
+	// Supply only the fake BigQuery endpoint with NO authentication option so
+	// cliauth resolves zero-flag ambient GCE metadata credentials end to end.
+	bigQueryClientOptions = func() []option.ClientOption {
+		return []option.ClientOption{option.WithEndpoint(fakeBQURL + "/bigquery/v2/")}
+	}
+
+	args := []string{
+		"-project=" + testProject,
+		"-dataset=" + testDataset,
+		"-checks=schema",
+	}
+	if timeoutFlag := os.Getenv("BQ_OTEL_VALIDATE_TIMEOUT"); timeoutFlag != "" {
+		args = append(args, "-timeout="+timeoutFlag)
+	}
+
+	var stdout, stderr bytes.Buffer
+	start := time.Now()
+	code := run(
+		context.Background(),
+		args,
+		&stdout,
+		&stderr,
+	)
+	elapsed := time.Since(start)
+	if os.Getenv("BQ_OTEL_VALIDATE_EXPECT_FAIL") == "1" {
+		if code == 0 {
+			t.Fatalf("bq-otel-validate unexpectedly succeeded (elapsed=%v), stdout=%q", elapsed, stdout.String())
+		}
+		if !strings.Contains(stderr.String(), context.DeadlineExceeded.Error()) {
+			t.Fatalf("bq-otel-validate stderr = %q, want %q (elapsed=%v)", stderr.String(), context.DeadlineExceeded.Error(), elapsed)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("bq-otel-validate took %v on stalled metadata server, want prompt exit under -timeout", elapsed)
+		}
+		return
+	}
+	if code != 0 {
+		t.Fatalf("bq-otel-validate exited %d, stderr=%q, stdout=%q", code, stderr.String(), stdout.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("unexpected stderr: %q", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "CONFORMANT:") {
+		t.Fatalf("stdout missing CONFORMANT summary:\n%s", stdout.String())
+	}
+}
+
+func TestNoFlagValidateRecoversFromStartupMetadataFailures(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	runHelper := func(t *testing.T, metaHost, fakeBQURL string, extraEnv ...string) (string, error) {
+		t.Helper()
+		emptyDir := t.TempDir()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		cmd := exec.CommandContext(ctx, exe, "-test.v", "-test.run=^TestValidateNoFlagStartupMetadataHelper$")
+		env := make([]string, 0, len(os.Environ())+10+len(extraEnv))
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			switch k {
+			case "GOOGLE_APPLICATION_CREDENTIALS",
+				"GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+				"GOOGLE_CLOUD_QUOTA_PROJECT",
+				"GCE_METADATA_HOST",
+				"BQ_OTEL_VALIDATE_TIMEOUT",
+				"BQ_OTEL_VALIDATE_EXPECT_FAIL",
+				"HOME",
+				"XDG_CONFIG_HOME",
+				"CLOUDSDK_CONFIG",
+				"APPDATA":
+				continue
+			}
+			env = append(env, kv)
+		}
+		env = append(env,
+			"BQ_OTEL_VALIDATE_METADATA_HELPER=1",
+			"BQ_OTEL_VALIDATE_FAKE_BQ_URL="+fakeBQURL,
+			"GCE_METADATA_HOST="+metaHost,
+			"HOME="+emptyDir,
+			"XDG_CONFIG_HOME="+emptyDir,
+			"CLOUDSDK_CONFIG="+emptyDir,
+			"APPDATA="+emptyDir,
+		)
+		env = append(env, extraEnv...)
+		cmd.Env = env
+		out, runErr := cmd.CombinedOutput()
+		return string(out), runErr
+	}
+
+	t.Run("delayed_first_universe_domain_response_recovers", func(t *testing.T) {
+		write := bqfake.NewServer(t)
+		rest := newConformantFakeBigQuery(t, write)
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Connection", "close")
+			rest.ServeHTTP(w, r)
+		}))
+		defer bqSrv.Close()
+
+		var udHits, tokenHits atomic.Int32
+		metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Connection", "close")
+			w.Header().Set("Metadata-Flavor", "Google")
+			switch {
+			case strings.Contains(r.URL.Path, "universe-domain"):
+				if udHits.Add(1) == 1 {
+					select {
+					case <-time.After(1300 * time.Millisecond):
+					case <-r.Context().Done():
+					}
+					return
+				}
+				_, _ = io.WriteString(w, "googleapis.com")
+			case strings.Contains(r.URL.Path, "/token"):
+				tokenHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"access_token":"gce-startup-delayed-tok","expires_in":3600,"token_type":"Bearer"}`)
+			case strings.Contains(r.URL.Path, "project-id"):
+				_, _ = io.WriteString(w, testProject)
+			default:
+				_, _ = io.WriteString(w, "ok")
+			}
+		}))
+		defer metaSrv.Close()
+
+		out, runErr := runHelper(t, strings.TrimPrefix(metaSrv.URL, "http://"), bqSrv.URL)
+		if runErr != nil {
+			t.Fatalf("bq-otel-validate failed on delayed startup metadata server: %v\noutput:\n%s", runErr, out)
+		}
+		if got := udHits.Load(); got < 2 {
+			t.Fatalf("metadata universe-domain hits = %d, want >= 2", got)
+		}
+		if got := tokenHits.Load(); got < 1 {
+			t.Fatalf("metadata token hits = %d, want >= 1", got)
+		}
+		rest.mu.Lock()
+		gotAuth := slices.Clone(rest.authHeaders)
+		rest.mu.Unlock()
+		if len(gotAuth) < 4 {
+			t.Fatalf("BigQuery API calls with Authorization header = %d, want >= 4", len(gotAuth))
+		}
+		for _, hdr := range gotAuth {
+			if hdr != "Bearer gce-startup-delayed-tok" {
+				t.Fatalf("BigQuery Authorization header = %q, want %q", hdr, "Bearer gce-startup-delayed-tok")
+			}
+		}
+	})
+
+	t.Run("brief_connection_refused_metadata_server_recovers", func(t *testing.T) {
+		write := bqfake.NewServer(t)
+		rest := newConformantFakeBigQuery(t, write)
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Connection", "close")
+			rest.ServeHTTP(w, r)
+		}))
+		defer bqSrv.Close()
+
+		isBindAddrInUse := func(err error) bool {
+			if err == nil {
+				return false
+			}
+			if errors.Is(err, syscall.EADDRINUSE) {
+				return true
+			}
+			msg := strings.ToLower(err.Error())
+			return strings.Contains(msg, "address already in use") ||
+				strings.Contains(msg, "only one usage of each socket address")
+		}
+
+		var udHits, tokenHits atomic.Int32
+		metaMux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Connection", "close")
+			w.Header().Set("Metadata-Flavor", "Google")
+			switch {
+			case strings.Contains(r.URL.Path, "universe-domain"):
+				udHits.Add(1)
+				_, _ = io.WriteString(w, "googleapis.com")
+			case strings.Contains(r.URL.Path, "/token"):
+				tokenHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"access_token":"gce-startup-refused-tok","expires_in":3600,"token_type":"Bearer"}`)
+			case strings.Contains(r.URL.Path, "project-id"):
+				_, _ = io.WriteString(w, testProject)
+			default:
+				_, _ = io.WriteString(w, "ok")
+			}
+		})
+
+		const maxPortAttempts = 3
+		var (
+			out       string
+			runErr    error
+			listenErr error
+			metaAddr  string
+		)
+		for attempt := 1; attempt <= maxPortAttempts; attempt++ {
+			udHits.Store(0)
+			tokenHits.Store(0)
+			rest.mu.Lock()
+			rest.authHeaders = nil
+			rest.mu.Unlock()
+
+			// Reserve a loopback address and close the listener so early startup
+			// requests receive genuine OS connection-refused errors before the
+			// metadata server starts listening.
+			probeLn, lnErr := net.Listen("tcp", "127.0.0.1:0")
+			if lnErr != nil {
+				t.Fatalf("net.Listen probe: %v", lnErr)
+			}
+			metaAddr = probeLn.Addr().String()
+			if closeErr := probeLn.Close(); closeErr != nil {
+				t.Fatalf("close probe listener: %v", closeErr)
+			}
+
+			srvErrCh := make(chan error, 1)
+			stopSrv := make(chan struct{})
+			srv := &http.Server{Handler: metaMux}
+			var srvWG sync.WaitGroup
+			srvWG.Add(1)
+			go func(addr string) {
+				defer srvWG.Done()
+				timer := time.NewTimer(1200 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-stopSrv:
+					return
+				case <-timer.C:
+				}
+				ln, err := net.Listen("tcp", addr)
+				if err != nil {
+					srvErrCh <- err
+					return
+				}
+				srvErrCh <- nil
+				_ = srv.Serve(ln)
+			}(metaAddr)
+
+			out, runErr = runHelper(t, metaAddr, bqSrv.URL)
+			close(stopSrv)
+			_ = srv.Close()
+			srvWG.Wait()
+
+			listenErr = nil
+			select {
+			case listenErr = <-srvErrCh:
+			default:
+			}
+			if isBindAddrInUse(listenErr) && attempt < maxPortAttempts {
+				t.Logf("attempt %d: delayed metadata rebind on %s hit EADDRINUSE (%v); retrying with fresh port", attempt, metaAddr, listenErr)
+				continue
+			}
+			break
+		}
+		if listenErr != nil {
+			t.Fatalf("delayed metadata listener failed to bind %s: %v", metaAddr, listenErr)
+		}
+		if runErr != nil {
+			t.Fatalf("bq-otel-validate failed on briefly-refusing startup metadata server: %v\noutput:\n%s", runErr, out)
+		}
+		if got := udHits.Load(); got < 1 {
+			t.Fatalf("metadata universe-domain hits = %d, want >= 1", got)
+		}
+		if got := tokenHits.Load(); got < 1 {
+			t.Fatalf("metadata token hits = %d, want >= 1", got)
+		}
+		rest.mu.Lock()
+		gotAuth := slices.Clone(rest.authHeaders)
+		rest.mu.Unlock()
+		if len(gotAuth) < 4 {
+			t.Fatalf("BigQuery API calls with Authorization header = %d, want >= 4", len(gotAuth))
+		}
+		for _, hdr := range gotAuth {
+			if hdr != "Bearer gce-startup-refused-tok" {
+				t.Fatalf("BigQuery Authorization header = %q, want %q", hdr, "Bearer gce-startup-refused-tok")
+			}
+		}
+	})
+
+	t.Run("stalled_metadata_server_respects_timeout_and_stops_retrying", func(t *testing.T) {
+		write := bqfake.NewServer(t)
+		rest := newConformantFakeBigQuery(t, write)
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Connection", "close")
+			rest.ServeHTTP(w, r)
+		}))
+		defer bqSrv.Close()
+
+		var udHits atomic.Int32
+		release := make(chan struct{})
+		metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Connection", "close")
+			w.Header().Set("Metadata-Flavor", "Google")
+			if strings.Contains(r.URL.Path, "universe-domain") {
+				udHits.Add(1)
+				select {
+				case <-r.Context().Done():
+				case <-release:
+				}
+				return
+			}
+			_, _ = io.WriteString(w, "ok")
+		}))
+		// Close release before metaSrv.Close so any in-flight handler unblocks
+		// cleanly without leaking goroutines.
+		defer metaSrv.Close()
+		defer close(release)
+
+		out, runErr := runHelper(
+			t,
+			strings.TrimPrefix(metaSrv.URL, "http://"),
+			bqSrv.URL,
+			"BQ_OTEL_VALIDATE_TIMEOUT=400ms",
+			"BQ_OTEL_VALIDATE_EXPECT_FAIL=1",
+		)
+		if runErr != nil {
+			t.Fatalf("stalled metadata -timeout helper failed: %v\noutput:\n%s", runErr, out)
+		}
+		if got := udHits.Load(); got != 1 {
+			t.Fatalf("metadata universe-domain hits after -timeout = %d, want 1 (no extra post-deadline retries)", got)
+		}
+	})
 }

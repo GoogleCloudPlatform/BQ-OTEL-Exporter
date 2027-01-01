@@ -1167,7 +1167,7 @@ func TestZeroFlagAmbientADCPolicyAndLazyValidation(t *testing.T) {
 		credFile := writeJSONCredFile(t, "concurrent_gdch.json", gdchPayload(caPath, p256PEM, stsSrv.URL+"/authenticate"))
 		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credFile)
 
-		creds, cleanup := newLazyValidatedAmbientCredentials([]string{bigqueryapi.BigqueryScope}, "", "https://bigquery.googleapis.com", "")
+		creds, cleanup := newLazyValidatedAmbientCredentials(context.Background(), []string{bigqueryapi.BigqueryScope}, "", "https://bigquery.googleapis.com", "")
 		ctx := context.Background()
 		var wg sync.WaitGroup
 		start := make(chan struct{})
@@ -1197,7 +1197,7 @@ func TestZeroFlagAmbientADCPolicyAndLazyValidation(t *testing.T) {
 		earlyCredFile := writeJSONCredFile(t, "early_cleanup_gdch.json", gdchPayload(earlyCAPath, p256PEM, earlySrv.URL+"/authenticate"))
 		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", earlyCredFile)
 
-		credsEarly, cleanupEarly := newLazyValidatedAmbientCredentials([]string{bigqueryapi.BigqueryScope}, "", "https://bigquery.googleapis.com", "")
+		credsEarly, cleanupEarly := newLazyValidatedAmbientCredentials(context.Background(), []string{bigqueryapi.BigqueryScope}, "", "https://bigquery.googleapis.com", "")
 		cleanupEarly()
 		if _, err := credsEarly.UniverseDomain(ctx); err == nil {
 			t.Fatal("UniverseDomain after early cleanup succeeded, want error")
@@ -1355,7 +1355,7 @@ func TestZeroFlagAmbientADCPolicyAndLazyValidation(t *testing.T) {
 		credFile := writeJSONCredFile(t, "race_close_gdch.json", gdchPayload(caPath, p256PEM, stsSrv.URL+"/authenticate"))
 		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credFile)
 
-		creds, cleanup := newLazyValidatedAmbientCredentials([]string{bigqueryapi.BigqueryScope}, "", "https://bigquery.googleapis.com", "")
+		creds, cleanup := newLazyValidatedAmbientCredentials(context.Background(), []string{bigqueryapi.BigqueryScope}, "", "https://bigquery.googleapis.com", "")
 		errCh := make(chan error, 1)
 		go func() {
 			_, err := creds.Token(context.Background())
@@ -2720,6 +2720,7 @@ func TestLazyAmbientCredentialsCloseCancelsBlockingMetadata(t *testing.T) {
 		t.Setenv("GCE_METADATA_HOST", strings.TrimPrefix(metaSrv.URL, "http://"))
 
 		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			context.Background(),
 			[]string{bigqueryapi.BigqueryScope},
 			"",
 			"https://bigquery.googleapis.com",
@@ -2795,6 +2796,7 @@ func TestLazyAmbientCredentialsCloseCancelsBlockingMetadata(t *testing.T) {
 		t.Setenv("GCE_METADATA_HOST", strings.TrimPrefix(metaSrv.URL, "http://"))
 
 		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			context.Background(),
 			[]string{bigqueryapi.BigqueryScope},
 			"",
 			"https://bigquery.googleapis.com",
@@ -3316,6 +3318,7 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 		t.Setenv("GCE_METADATA_HOST", strings.TrimPrefix(metaSrv.URL, "http://"))
 
 		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			context.Background(),
 			[]string{bigqueryapi.BigqueryScope},
 			"",
 			"https://bigquery.googleapis.com",
@@ -3367,6 +3370,7 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 		t.Setenv("GCE_METADATA_HOST", strings.TrimPrefix(metaSrv.URL, "http://"))
 
 		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			context.Background(),
 			[]string{bigqueryapi.BigqueryScope},
 			"",
 			"https://bigquery.googleapis.com",
@@ -3426,6 +3430,7 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 			t.Setenv("GCE_METADATA_HOST", strings.TrimPrefix(metaSrv.URL, "http://"))
 
 			creds, closeLazy := newLazyValidatedAmbientCredentials(
+				context.Background(),
 				[]string{bigqueryapi.BigqueryScope},
 				"",
 				"https://bigquery.googleapis.com",
@@ -3450,6 +3455,10 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 		})
 
 		t.Run("backend_timeout_recovers_without_poisoning_cache", func(t *testing.T) {
+			origSleep := sleepMetadataRetry
+			t.Cleanup(func() { sleepMetadataRetry = origSleep })
+			sleepMetadataRetry = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+
 			for _, tc := range []struct {
 				name       string
 				timeoutErr error
@@ -3475,6 +3484,7 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 					}
 
 					creds, closeLazy := newLazyValidatedAmbientCredentials(
+						context.Background(),
 						[]string{bigqueryapi.BigqueryScope},
 						"",
 						"https://bigquery.googleapis.com",
@@ -3482,13 +3492,9 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 					)
 					defer closeLazy()
 
-					_, err1 := creds.UniverseDomain(context.Background())
-					if err1 == nil {
-						t.Fatal("first UniverseDomain() = nil, want timeout error")
-					}
-					ud, err2 := creds.UniverseDomain(context.Background())
-					if err2 != nil || ud != "googleapis.com" {
-						t.Fatalf("second UniverseDomain() after %s = %q, %v; want googleapis.com, nil", tc.name, ud, err2)
+					ud, err := creds.UniverseDomain(context.Background())
+					if err != nil || ud != "googleapis.com" {
+						t.Fatalf("UniverseDomain() after %s = %q, %v; want googleapis.com, nil", tc.name, ud, err)
 					}
 					if calls.Load() != 2 {
 						t.Fatalf("backend calls = %d, want 2", calls.Load())
@@ -3498,6 +3504,10 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 		})
 
 		t.Run("caches_after_bounded_consecutive_backend_timeouts", func(t *testing.T) {
+			origSleep := sleepMetadataRetry
+			t.Cleanup(func() { sleepMetadataRetry = origSleep })
+			sleepMetadataRetry = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+
 			var calls atomic.Int32
 			origDetect := detectAmbientCredentials
 			t.Cleanup(func() { detectAmbientCredentials = origDetect })
@@ -3512,6 +3522,7 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 			}
 
 			creds, closeLazy := newLazyValidatedAmbientCredentials(
+				context.Background(),
 				[]string{bigqueryapi.BigqueryScope},
 				"",
 				"https://bigquery.googleapis.com",
@@ -3519,22 +3530,25 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 			)
 			defer closeLazy()
 
-			for attempt := 1; attempt <= maxTransientUniverseLoadTimeouts; attempt++ {
+			attemptsPerLoad := len(metadataUniverseLoadBackoffs) + 1
+			for wave := 1; wave <= maxTransientUniverseLoadFailures; wave++ {
 				_, err := creds.UniverseDomain(context.Background())
 				if err == nil {
-					t.Fatalf("attempt %d: UniverseDomain() = nil, want timeout error", attempt)
+					t.Fatalf("wave %d: UniverseDomain() = nil, want timeout error", wave)
 				}
-				if got := int(calls.Load()); got != attempt {
-					t.Fatalf("attempt %d: backend calls = %d, want %d", attempt, got, attempt)
+				wantCalls := wave * attemptsPerLoad
+				if got := int(calls.Load()); got != wantCalls {
+					t.Fatalf("wave %d: backend calls = %d, want %d", wave, got, wantCalls)
 				}
 			}
 
 			_, err4 := creds.UniverseDomain(context.Background())
 			if err4 == nil {
-				t.Fatal("attempt 4: UniverseDomain() = nil, want cached timeout error")
+				t.Fatal("wave 4: UniverseDomain() = nil, want cached timeout error")
 			}
-			if got := int(calls.Load()); got != maxTransientUniverseLoadTimeouts {
-				t.Fatalf("attempt 4: backend calls = %d, want cached at %d", got, maxTransientUniverseLoadTimeouts)
+			wantCached := maxTransientUniverseLoadFailures * attemptsPerLoad
+			if got := int(calls.Load()); got != wantCached {
+				t.Fatalf("wave 4: backend calls = %d, want cached at %d", got, wantCached)
 			}
 		})
 
@@ -3553,6 +3567,7 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 			}
 
 			creds, closeLazy := newLazyValidatedAmbientCredentials(
+				context.Background(),
 				[]string{bigqueryapi.BigqueryScope},
 				"",
 				"https://bigquery.googleapis.com",
@@ -3578,6 +3593,7 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", saPath)
 
 		creds, closeLazy := newLazyValidatedAmbientCredentials(
+			context.Background(),
 			[]string{bigqueryapi.BigqueryScope},
 			"",
 			"https://bigquery.googleapis.com",
@@ -3651,6 +3667,7 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credPath)
 
 				creds, closeLazy := newLazyValidatedAmbientCredentials(
+					context.Background(),
 					[]string{bigqueryapi.BigqueryScope},
 					"",
 					srv.URL,
@@ -3718,6 +3735,7 @@ func TestLazyAmbientPermanentLoadFailureCachedVsCallerCanceled(t *testing.T) {
 			}
 
 			creds, closeLazy := newLazyValidatedAmbientCredentials(
+				context.Background(),
 				[]string{bigqueryapi.BigqueryScope},
 				"",
 				"https://bigquery.googleapis.com",
