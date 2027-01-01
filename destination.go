@@ -611,11 +611,23 @@ func (e *signalExporter) prepareSignalDestination(ctx context.Context, admin des
 // rather than a credential/token-minting HTTP 403 or a transient outage (503,
 // 500, 429, 408, timeouts, network errors).
 func isPermissionDeniedRead(err error) bool {
-	if err == nil || isAuthTokenCarrierError(err) {
+	if err == nil {
 		return false
 	}
-	perm, label := classifyDestinationPrepareError(err)
-	return perm && label == bqi.LabelPermission
+	branches := bqi.SplitJoinedErrors(err)
+	if len(branches) == 0 {
+		return false
+	}
+	for _, branch := range branches {
+		if isSingleAuthTokenCarrierError(branch) {
+			return false
+		}
+		perm, label := classifySingleDestinationPrepareError(branch)
+		if !perm || label != bqi.LabelPermission {
+			return false
+		}
+	}
+	return true
 }
 
 // prepareSignalDestinationWithOutcome validates (and where enabled reconciles)

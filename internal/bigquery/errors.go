@@ -24,6 +24,7 @@ import (
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"github.com/googleapis/gax-go/v2/apierror"
+	"go.opentelemetry.io/collector/consumer/consumererror"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -448,6 +449,15 @@ func IsPermanentCredentialConfigMessage(err error) bool {
 		strings.Contains(lower, "parsing credential_source json") ||
 		strings.Contains(lower, "parsing certificate json") ||
 		strings.Contains(lower, "into go struct field .credential_source of type ") ||
+		isCredentialDotFieldUnmarshalMessage(lower) ||
+		strings.Contains(lower, "into go struct field credentialsfile.") ||
+		strings.Contains(lower, "into go struct field serviceaccountfile.") ||
+		strings.Contains(lower, "into go struct field usercredentialsfile.") ||
+		strings.Contains(lower, "into go struct field externalaccountfile.") ||
+		strings.Contains(lower, "into go struct field externalaccountauthorizeduserfile.") ||
+		strings.Contains(lower, "into go struct field impersonatedserviceaccountfile.") ||
+		strings.Contains(lower, "into go struct field gdchserviceaccountfile.") ||
+		strings.Contains(lower, "into go struct field clientcredentialsfile.") ||
 		strings.Contains(lower, "credentials json has unsupported type ") ||
 		(strings.Contains(lower, "credentials file ") && strings.Contains(lower, " has unsupported type ")) ||
 		strings.Contains(lower, "credentials: both credentials file and json were provided") ||
@@ -495,6 +505,57 @@ func IsPermanentCredentialConfigMessage(err error) bool {
 		strings.Contains(lower, "oauth2/google: token should be created with fields to make it valid") ||
 		strings.Contains(lower, "oauth2/google: the credentials do not contain the necessary fields") ||
 		strings.Contains(lower, "could not find default credentials")
+}
+
+func isCredentialDotFieldUnmarshalMessage(lower string) bool {
+	if !strings.Contains(lower, "into go struct field .") {
+		return false
+	}
+	if hasCredentialURLWrapperPrefix(lower) ||
+		strings.Contains(lower, "error getting credentials using ") ||
+		strings.Contains(lower, "per-rpc creds failed") {
+		return true
+	}
+	dotFields := [...]string{
+		"into go struct field .private_key ",
+		"into go struct field .private_key_id ",
+		"into go struct field .client_email ",
+		"into go struct field .client_id ",
+		"into go struct field .client_secret ",
+		"into go struct field .refresh_token ",
+		"into go struct field .credential_source ",
+		"into go struct field .credential_source.",
+		"into go struct field .service_account_impersonation ",
+		"into go struct field .service_account_impersonation.",
+		"into go struct field .service_account_impersonation_url ",
+		"into go struct field .source_credentials ",
+		"into go struct field .source_credentials.",
+		"into go struct field .format_version ",
+		"into go struct field .service_account_email ",
+		"into go struct field .ca_cert_path ",
+		"into go struct field .trust_chain_path ",
+		"into go struct field .token_uri ",
+		"into go struct field .token_url ",
+		"into go struct field .token_info_url ",
+		"into go struct field .auth_uri ",
+		"into go struct field .revoke_url ",
+		"into go struct field .quota_project_id ",
+		"into go struct field .workforce_pool_user_project ",
+		"into go struct field .subject_token_type ",
+		"into go struct field .subject_token_field_name ",
+		"into go struct field .universe_domain ",
+		"into go struct field .cred_verification_url ",
+		"into go struct field .regional_cred_verification_url ",
+		"into go struct field .imdsv2_session_token_url ",
+		"into go struct field .certificate_config_location ",
+		"into go struct field .use_default_certificate_config ",
+	}
+	for _, field := range dotFields {
+		if strings.Contains(lower, field) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasCredentialURLWrapperPrefix(own string) bool {
@@ -610,7 +671,7 @@ func IsTransientPathError(pathErr *fs.PathError) bool {
 	if errors.As(pathErr, &pathErrno) && (pathErrno.Timeout() || isTransientPathErrno(pathErrno)) {
 		return true
 	}
-	return strings.Contains(strings.ToLower(pathErr.Error()), "file changed while opening")
+	return pathErr.Err != nil && strings.Contains(strings.ToLower(pathErr.Err.Error()), "file changed while opening")
 }
 
 // IsTransientSocketErrno reports whether errno represents a transient socket
@@ -711,51 +772,61 @@ func HasRetryableQuotaDetail(
 	return hasQuotaFailure && hasRetryInfo
 }
 
-// extractTypedMetadataHTTPCode reads the HTTP status code from a typed GCE
-// compute metadata.Error without promoting the indirect
-// cloud.google.com/go/compute/metadata dependency to a direct requirement.
-func extractTypedMetadataHTTPCode(err error) int {
+func isComputeMetadataErrorType(rt reflect.Type) bool {
+	return rt.PkgPath() == "cloud.google.com/go/compute/metadata" && rt.Name() == "Error"
+}
+
+// extractTypedMetadataErrorMatching reads the HTTP status code and message from
+// a typed GCE compute metadata.Error (value or pointer) without promoting the
+// indirect cloud.google.com/go/compute/metadata dependency to a direct
+// requirement.
+func extractTypedMetadataErrorMatching(err error, matchType func(reflect.Type) bool) (code int, message string, ok bool) {
 	const maxDepth = 32
 	const maxNodes = 128
 	visited := 0
-	var walk func(cur error, depth int) int
-	walk = func(cur error, depth int) int {
+	var walk func(cur error, depth int) (int, string, bool)
+	walk = func(cur error, depth int) (int, string, bool) {
 		if cur == nil || depth >= maxDepth || visited >= maxNodes {
-			return 0
+			return 0, "", false
 		}
 		rv := reflect.ValueOf(cur)
 		if rv.Kind() == reflect.Pointer {
 			if rv.IsNil() {
-				return 0
+				return 0, "", false
 			}
 			rv = rv.Elem()
 		}
 		visited++
-		if rv.Kind() == reflect.Struct {
-			rt := rv.Type()
-			if rt.PkgPath() == "cloud.google.com/go/compute/metadata" && rt.Name() == "Error" {
-				if f := rv.FieldByName("Code"); f.IsValid() && f.Kind() == reflect.Int {
-					if code := int(f.Int()); code >= 100 && code <= 599 {
-						return code
+		if rv.Kind() == reflect.Struct && matchType(rv.Type()) {
+			if f := rv.FieldByName("Code"); f.IsValid() && f.Kind() == reflect.Int {
+				if parsed := int(f.Int()); parsed >= 100 && parsed <= 599 {
+					var msg string
+					if mf := rv.FieldByName("Message"); mf.IsValid() && mf.Kind() == reflect.String {
+						msg = mf.String()
 					}
+					return parsed, msg, true
 				}
 			}
 		}
 		if u, ok := cur.(interface{ Unwrap() error }); ok {
-			if code := walk(u.Unwrap(), depth+1); code != 0 {
-				return code
+			if c, m, found := walk(u.Unwrap(), depth+1); found {
+				return c, m, true
 			}
 		}
 		if u, ok := cur.(interface{ Unwrap() []error }); ok {
 			for _, child := range u.Unwrap() {
-				if code := walk(child, depth+1); code != 0 {
-					return code
+				if c, m, found := walk(child, depth+1); found {
+					return c, m, true
 				}
 			}
 		}
-		return 0
+		return 0, "", false
 	}
 	return walk(err, 0)
+}
+
+func extractTypedMetadataError(err error) (code int, message string, ok bool) {
+	return extractTypedMetadataErrorMatching(err, isComputeMetadataErrorType)
 }
 
 // hasStructuredBigQueryError reports whether err wraps a
@@ -838,16 +909,20 @@ func isAuthPrefixBoundary(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == ':' || b == '"' || b == '\''
 }
 
-// extractAuthMessageHTTPStatus parses HTTP status codes formatted by
-// cloud.google.com/go/auth impersonation, STS/WIF token providers, and GCE
-// compute/metadata errors ("impersonate: status code <NNN>: <body>",
-// "credentials: status code <NNN>: <body>", and
+// extractAuthMessageHTTPStatusDetailed parses HTTP status codes formatted by
+// cloud.google.com/go/auth impersonation, STS/WIF token providers, legacy
+// oauth2/google token providers, and GCE compute/metadata errors
+// ("impersonate: status code <NNN>: <body>",
+// "credentials: status code <NNN>: <body>",
+// "oauth2/google: status code <NNN>: <body>",
+// "oauth2/google/externalaccount: status code <NNN>: <body>", and
 // "compute: Received <NNN> `<message>`"). It requires an explicit token
 // boundary before the prefix, exactly three ASCII digits in [100, 599]
 // followed by its delimiter, and selects the earliest match by byte offset
-// across all three prefixes so an inner quoted error cannot shadow the outer
-// status code.
-func extractAuthMessageHTTPStatus(msg string) (code int, body string, ok bool) {
+// across all prefixes so an inner quoted error cannot shadow the outer status
+// code. For "compute: Received ", body stays empty (preserving OAuth 400
+// isolation) while computeMsg holds the backtick-delimited metadata payload.
+func extractAuthMessageHTTPStatusDetailed(msg string) (code int, body, computeMsg string, ok bool) {
 	type authPrefix struct {
 		text     string
 		delim    byte
@@ -857,6 +932,8 @@ func extractAuthMessageHTTPStatus(msg string) (code int, body string, ok bool) {
 	prefixes := [...]authPrefix{
 		{text: "impersonate: status code ", delim: ':', hasBody: true},
 		{text: "credentials: status code ", delim: ':', hasBody: true},
+		{text: "oauth2/google: status code ", delim: ':', hasBody: true},
+		{text: "oauth2/google/externalaccount: status code ", delim: ':', hasBody: true},
 		{text: "compute: Received ", delim: ' ', nextByte: '`', hasBody: false},
 	}
 	bestIdx := -1
@@ -887,8 +964,13 @@ func extractAuthMessageHTTPStatus(msg string) (code int, body string, ok bool) {
 						code = parsed
 						if p.hasBody {
 							body = strings.TrimSpace(rest[4:])
+							computeMsg = ""
 						} else {
 							body = ""
+							computeMsg = ""
+							if end := strings.IndexByte(rest[5:], '`'); end >= 0 {
+								computeMsg = strings.TrimSpace(rest[5 : 5+end])
+							}
 						}
 						ok = true
 						break
@@ -898,7 +980,7 @@ func extractAuthMessageHTTPStatus(msg string) (code int, body string, ok bool) {
 			off = idx + len(p.text)
 		}
 	}
-	return code, body, ok
+	return code, body, computeMsg, ok
 }
 
 func classifyOAuthErrorCode(code string) (label string, ok bool) {
@@ -929,14 +1011,48 @@ func oauthErrorCodeFromBody(body []byte) string {
 	if len(trimmed) > maxFormBodyBytes || trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == '<' {
 		return ""
 	}
-	if bytes.ContainsAny(trimmed, "\r\n") || !bytes.Contains(trimmed, []byte("error=")) {
+	if bytes.ContainsAny(trimmed, " \t\r\n\v\f") || !bytes.Contains(trimmed, []byte("error=")) {
 		return ""
 	}
-	vals, err := url.ParseQuery(string(trimmed))
-	if err != nil || !vals.Has("error") {
-		return ""
+	var errorVal string
+	hasError := false
+	for _, seg := range strings.Split(string(trimmed), "&") {
+		if seg == "" {
+			return ""
+		}
+		k, v, found := strings.Cut(seg, "=")
+		if !found || k == "" {
+			return ""
+		}
+		key, err := url.QueryUnescape(k)
+		if err != nil || !isValidFormParamKey(key) {
+			return ""
+		}
+		val, err := url.QueryUnescape(v)
+		if err != nil {
+			return ""
+		}
+		if key == "error" && !hasError {
+			errorVal = val
+			hasError = true
+		}
 	}
-	return vals.Get("error")
+	return errorVal
+}
+
+func isValidFormParamKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		b := key[i]
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+			(b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func oauthErrorCodeFromAuthErrorMessage(msg string) string {
@@ -959,8 +1075,10 @@ func ClassifyTransientOAuthError(err error) (label string, ok bool) {
 	if err == nil {
 		return "", false
 	}
+	hasTypedAuth := false
 	var oauthErr *oauth2.RetrieveError
 	if errors.As(err, &oauthErr) && oauthErr != nil {
+		hasTypedAuth = true
 		if lbl, matched := classifyOAuthErrorCode(oauthErr.ErrorCode); matched {
 			return lbl, true
 		}
@@ -972,6 +1090,7 @@ func ClassifyTransientOAuthError(err error) (label string, ok bool) {
 	}
 	var authErr *auth.Error
 	if errors.As(err, &authErr) && authErr != nil {
+		hasTypedAuth = true
 		if len(authErr.Body) > 0 {
 			if lbl, matched := classifyOAuthErrorCode(oauthErrorCodeFromBody(authErr.Body)); matched {
 				return lbl, true
@@ -981,8 +1100,11 @@ func ClassifyTransientOAuthError(err error) (label string, ok bool) {
 			return lbl, true
 		}
 	}
-	if !hasNonAuthStructuredAPIError(err) {
-		if _, body, matched := extractAuthMessageHTTPStatus(err.Error()); matched && body != "" {
+	if _, _, matched := extractTypedMetadataError(err); matched {
+		hasTypedAuth = true
+	}
+	if !hasTypedAuth && !hasNonAuthStructuredAPIError(err) {
+		if _, body, _, matched := extractAuthMessageHTTPStatusDetailed(err.Error()); matched && body != "" {
 			if lbl, ok := classifyOAuthErrorCode(oauthErrorCodeFromBody([]byte(body))); ok {
 				return lbl, true
 			}
@@ -991,22 +1113,20 @@ func ClassifyTransientOAuthError(err error) (label string, ok bool) {
 	return "", false
 }
 
-func authBodyHasRetryableQuota(body []byte) bool {
-	var envelope struct {
-		Error struct {
-			Status string `json:"status"`
-			Errors []struct {
-				Reason string `json:"reason"`
-			} `json:"errors"`
-			Details []struct {
-				Type   string `json:"@type"`
-				Reason string `json:"reason"`
-			} `json:"details"`
-		} `json:"error"`
-	}
-	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&envelope); err != nil {
-		return false
-	}
+type authQuotaEnvelope struct {
+	Error struct {
+		Status string `json:"status"`
+		Errors []struct {
+			Reason string `json:"reason"`
+		} `json:"errors"`
+		Details []struct {
+			Type   string `json:"@type"`
+			Reason string `json:"reason"`
+		} `json:"details"`
+	} `json:"error"`
+}
+
+func authQuotaEnvelopeHasRetryableQuota(envelope authQuotaEnvelope) bool {
 	if IsQuotaAPIReason(envelope.Error.Status) {
 		return true
 	}
@@ -1031,30 +1151,65 @@ func authBodyHasRetryableQuota(body []byte) bool {
 	return hasQuotaFailure && hasRetryInfo
 }
 
-// HasRetryableAuthQuotaBody reports whether an OAuth2, IAM impersonation, or
-// STS/WIF HTTP 403 authentication error carries a structured JSON quota or
-// rate-limit body (AIP-193 ErrorInfo reason, RESOURCE_EXHAUSTED status, legacy
-// errors[].reason, or QuotaFailure paired with RetryInfo) that should be
-// retried as quota rather than treated as a permanent permission denial.
+func authBodyHasRetryableQuota(body []byte) bool {
+	var envelope authQuotaEnvelope
+	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&envelope); err != nil {
+		return false
+	}
+	return authQuotaEnvelopeHasRetryableQuota(envelope)
+}
+
+func authBodyHasRetryableQuotaStrictJSON(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var envelope authQuotaEnvelope
+	if err := json.Unmarshal(trimmed, &envelope); err != nil {
+		return false
+	}
+	return authQuotaEnvelopeHasRetryableQuota(envelope)
+}
+
+// HasRetryableAuthQuotaBody reports whether an OAuth2, IAM impersonation,
+// STS/WIF, or GCE compute/metadata HTTP 403 authentication error carries a
+// structured JSON quota or rate-limit body (AIP-193 ErrorInfo reason,
+// RESOURCE_EXHAUSTED status, legacy errors[].reason, or QuotaFailure paired
+// with RetryInfo) that should be retried as quota rather than treated as a
+// permanent permission denial.
 func HasRetryableAuthQuotaBody(err error) bool {
 	if err == nil {
 		return false
 	}
+	hasTypedAuth := false
 	var oauthErr *oauth2.RetrieveError
-	if errors.As(err, &oauthErr) && oauthErr != nil && len(oauthErr.Body) > 0 {
-		if authBodyHasRetryableQuota(oauthErr.Body) {
+	if errors.As(err, &oauthErr) && oauthErr != nil {
+		hasTypedAuth = true
+		if len(oauthErr.Body) > 0 && authBodyHasRetryableQuota(oauthErr.Body) {
 			return true
 		}
 	}
 	var authErr *auth.Error
-	if errors.As(err, &authErr) && authErr != nil && len(authErr.Body) > 0 {
-		if authBodyHasRetryableQuota(authErr.Body) {
+	if errors.As(err, &authErr) && authErr != nil {
+		hasTypedAuth = true
+		if len(authErr.Body) > 0 && authBodyHasRetryableQuota(authErr.Body) {
 			return true
 		}
 	}
-	if !hasNonAuthStructuredAPIError(err) {
-		if _, body, ok := extractAuthMessageHTTPStatus(err.Error()); ok && body != "" {
-			return authBodyHasRetryableQuota([]byte(body))
+	if metaCode, metaMsg, ok := extractTypedMetadataError(err); ok {
+		hasTypedAuth = true
+		if metaCode == http.StatusForbidden && metaMsg != "" && authBodyHasRetryableQuotaStrictJSON([]byte(metaMsg)) {
+			return true
+		}
+	}
+	if !hasTypedAuth && !hasNonAuthStructuredAPIError(err) {
+		if code, body, computeMsg, ok := extractAuthMessageHTTPStatusDetailed(err.Error()); ok {
+			if body != "" && authBodyHasRetryableQuota([]byte(body)) {
+				return true
+			}
+			if code == http.StatusForbidden && computeMsg != "" && authBodyHasRetryableQuotaStrictJSON([]byte(computeMsg)) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1083,10 +1238,12 @@ func ExtractAuthHTTPStatus(err error) (code int, temporary bool) {
 		temporary = authErr.Temporary()
 	}
 	if code == 0 {
-		code = extractTypedMetadataHTTPCode(err)
+		if metaCode, _, ok := extractTypedMetadataError(err); ok {
+			code = metaCode
+		}
 	}
 	if code == 0 && !hasNonAuthStructuredAPIError(err) {
-		if parsed, _, ok := extractAuthMessageHTTPStatus(err.Error()); ok {
+		if parsed, _, _, ok := extractAuthMessageHTTPStatusDetailed(err.Error()); ok {
 			code = parsed
 		}
 	}
@@ -1109,6 +1266,234 @@ func ExtractAPIError(err error) (*apierror.APIError, bool) {
 	return apierror.FromError(err)
 }
 
+func isNilError(err error) bool {
+	if err == nil {
+		return true
+	}
+	rv := reflect.ValueOf(err)
+	return rv.Kind() == reflect.Pointer && rv.IsNil()
+}
+
+type splitBranchRewrapper interface {
+	RewrapSplitBranch(error) error
+}
+
+type splitBranchWrapper struct {
+	prefix string
+	suffix string
+	err    error
+}
+
+func (w *splitBranchWrapper) Error() string {
+	return w.prefix + w.err.Error() + w.suffix
+}
+
+func (w *splitBranchWrapper) Unwrap() error {
+	return w.err
+}
+
+type grpcSplitBranchWrapper struct {
+	splitBranchWrapper
+	st *status.Status
+}
+
+func (w *grpcSplitBranchWrapper) GRPCStatus() *status.Status {
+	return w.st
+}
+
+type apiSplitBranchWrapper struct {
+	splitBranchWrapper
+	apiErr *apierror.APIError
+}
+
+func (w *apiSplitBranchWrapper) GRPCStatus() *status.Status {
+	return w.apiErr.GRPCStatus()
+}
+
+func (w *apiSplitBranchWrapper) As(target any) bool {
+	if dst, ok := target.(**apierror.APIError); ok && dst != nil {
+		*dst = w.apiErr
+		return true
+	}
+	return false
+}
+
+func splitWrapperAffixes(cur, child error) (prefix, suffix string) {
+	full := cur.Error()
+	if isNilError(child) {
+		return full, ""
+	}
+	childMsg := child.Error()
+	if childMsg == "" {
+		return full, ""
+	}
+	if idx := strings.LastIndex(full, childMsg); idx >= 0 {
+		return full[:idx], full[idx+len(childMsg):]
+	}
+	return full, ""
+}
+
+func rewrapSplitBranch(wrapper, child, branch error) error {
+	//nolint:errorlint // Direct node check preserves the exact outer single-child wrapper type when splitting an errors.Join subtree.
+	switch w := wrapper.(type) {
+	case splitBranchRewrapper:
+		return w.RewrapSplitBranch(branch)
+	case *url.Error:
+		cp := *w
+		cp.Err = branch
+		return &cp
+	case *fs.PathError:
+		cp := *w
+		cp.Err = branch
+		return &cp
+	case *os.SyscallError:
+		cp := *w
+		cp.Err = branch
+		return &cp
+	case *net.OpError:
+		cp := *w
+		cp.Err = branch
+		return &cp
+	case *auth.Error:
+		cp := *w
+		cp.Err = branch
+		return &cp
+	case *googleapi.Error:
+		cp := *w
+		cp.Wrap(branch)
+		return &cp
+	case *apierror.APIError:
+		prefix, suffix := splitWrapperAffixes(wrapper, child)
+		return &apiSplitBranchWrapper{
+			splitBranchWrapper: splitBranchWrapper{
+				prefix: prefix,
+				suffix: suffix,
+				err:    branch,
+			},
+			apiErr: w,
+		}
+	case interface{ GRPCStatus() *status.Status }:
+		if st := w.GRPCStatus(); st != nil {
+			prefix, suffix := splitWrapperAffixes(wrapper, child)
+			return &grpcSplitBranchWrapper{
+				splitBranchWrapper: splitBranchWrapper{
+					prefix: prefix,
+					suffix: suffix,
+					err:    branch,
+				},
+				st: st,
+			}
+		}
+	}
+	if rt := reflect.TypeOf(wrapper); rt != nil &&
+		rt.PkgPath() == "go.opentelemetry.io/collector/consumer/consumererror" &&
+		rt.Name() == "permanent" {
+		return consumererror.NewPermanent(branch)
+	}
+	prefix, suffix := splitWrapperAffixes(wrapper, child)
+	if prefix == "" && suffix == "" {
+		return branch
+	}
+	return &splitBranchWrapper{
+		prefix: prefix,
+		suffix: suffix,
+		err:    branch,
+	}
+}
+
+var errSplitTruncated = errors.New("error unwrap tree truncated")
+
+// SplitJoinedErrors flattens errors.Join / Unwrap() []error trees into
+// individual non-nil branches while preserving single-child outer wrappers
+// (*url.Error, *fs.PathError, *os.SyscallError, *net.OpError, *auth.Error, and
+// fmt.Errorf message prefixes). Trees with no multi-error nodes return
+// []error{err} unchanged. Cyclic or oversized trees append a retryable sentinel
+// branch so callers using transient-dominant classification fail open.
+func SplitJoinedErrors(err error) []error {
+	if isNilError(err) {
+		return nil
+	}
+	const (
+		maxDepth    = 32
+		maxBranches = 64
+		maxNodes    = 256
+	)
+	visited := 0
+	leafCount := 0
+	truncated := false
+
+	var walk func(cur error, depth int) (branches []error, split bool)
+	walk = func(cur error, depth int) ([]error, bool) {
+		if isNilError(cur) {
+			return nil, false
+		}
+		if depth >= maxDepth || visited >= maxNodes {
+			truncated = true
+			return nil, false
+		}
+		visited++
+
+		if multi, ok := cur.(interface{ Unwrap() []error }); ok {
+			children := multi.Unwrap()
+			var out []error
+			for _, child := range children {
+				if isNilError(child) {
+					continue
+				}
+				if leafCount >= maxBranches {
+					truncated = true
+					break
+				}
+				sub, _ := walk(child, depth+1)
+				out = append(out, sub...)
+			}
+			if len(out) == 0 && !truncated {
+				if leafCount >= maxBranches {
+					truncated = true
+					return nil, false
+				}
+				leafCount++
+				return []error{cur}, false
+			}
+			return out, true
+		}
+
+		if single, ok := cur.(interface{ Unwrap() error }); ok {
+			child := single.Unwrap()
+			if !isNilError(child) {
+				sub, childSplit := walk(child, depth+1)
+				if childSplit {
+					wrapped := make([]error, 0, len(sub))
+					for _, branch := range sub {
+						wrapped = append(wrapped, rewrapSplitBranch(cur, child, branch))
+					}
+					return wrapped, true
+				}
+				if truncated {
+					return nil, false
+				}
+				return []error{cur}, false
+			}
+		}
+
+		if leafCount >= maxBranches {
+			truncated = true
+			return nil, false
+		}
+		leafCount++
+		return []error{cur}, false
+	}
+
+	branches, _ := walk(err, 0)
+	if truncated {
+		branches = append(branches, errSplitTruncated)
+	}
+	if len(branches) == 0 {
+		return []error{err}
+	}
+	return branches
+}
+
 // ClassifyClientError maps a Storage Write client-creation error onto the
 // exporter error matrix. Known configuration, local file, TLS verification,
 // credential-syntax, non-transient OS errno, HTTP 3xx/4xx/501, and permanent gRPC
@@ -1116,8 +1501,50 @@ func ExtractAPIError(err error) (*apierror.APIError, bool) {
 // OutOfRange, Unimplemented, DataLoss, Unauthenticated, and non-quota
 // PermissionDenied) remain permanent, while transient network/DNS/dial/EOF/
 // context/HTTP/gRPC errors and unrecognized failures default to retryable so
-// novel transient failures never drop telemetry permanently.
+// novel transient failures never drop telemetry permanently. Joined multi-error
+// trees use strict transient dominance: they classify Permanent only when every
+// non-nil branch is permanent.
 func ClassifyClientError(err error) Verdict {
+	if isNilError(err) {
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelUnknown}
+	}
+	branches := SplitJoinedErrors(err)
+	if len(branches) == 0 {
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnknown}
+	}
+	if len(branches) == 1 {
+		return classifySingleClientError(branches[0])
+	}
+	var (
+		retryableVerdict Verdict
+		hasRetryable     bool
+		permVerdict      Verdict
+		hasPerm          bool
+	)
+	for _, branch := range branches {
+		v := classifySingleClientError(branch)
+		if v.Class == Retryable {
+			if !hasRetryable || (retryableVerdict.Label == LabelUnknown && v.Label != LabelUnknown) {
+				retryableVerdict = v
+				hasRetryable = true
+			}
+			continue
+		}
+		if !hasPerm {
+			permVerdict = v
+			hasPerm = true
+		}
+	}
+	if hasRetryable {
+		return retryableVerdict
+	}
+	if hasPerm {
+		return permVerdict
+	}
+	return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnknown}
+}
+
+func classifySingleClientError(err error) Verdict {
 	if err == nil {
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelUnknown}
 	}
@@ -1171,10 +1598,6 @@ func ClassifyClientError(err error) Verdict {
 	if errors.As(err, &googleErr) && googleErr != nil {
 		httpCode = googleErr.Code
 	}
-	authCode, authTemp := ExtractAuthHTTPStatus(err)
-	if httpCode == 0 {
-		httpCode = authCode
-	}
 	grpcStatus, hasGRPC := status.FromError(err)
 	apiErr, hasAPIErr := ExtractAPIError(err)
 	if hasAPIErr {
@@ -1190,6 +1613,10 @@ func ClassifyClientError(err error) Verdict {
 	}
 
 	hasHTTPAPIErr := googleErr != nil || (hasAPIErr && apiErr.HTTPCode() > 0)
+	authCode, authTemp := ExtractAuthHTTPStatus(err)
+	if httpCode == 0 {
+		httpCode = authCode
+	}
 
 	switch {
 	case httpCode >= http.StatusMultipleChoices && httpCode < http.StatusBadRequest:
@@ -1222,10 +1649,18 @@ func ClassifyClientError(err error) Verdict {
 			st = grpcStatus
 		}
 		if HasRetryableQuotaDetail(googleErr, apiErr, st) ||
-			(googleErr == nil && authCode == http.StatusForbidden && HasRetryableAuthQuotaBody(err)) {
+			(!hasHTTPAPIErr && authCode == http.StatusForbidden && HasRetryableAuthQuotaBody(err)) {
 			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota}
 		}
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission}
+	case httpCode == http.StatusNotFound:
+		if !hasHTTPAPIErr && authCode == http.StatusNotFound {
+			if authTemp {
+				return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
+			}
+			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
+		}
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument}
 	case httpCode == http.StatusBadRequest:
 		if !hasHTTPAPIErr {
 			if lbl, ok := ClassifyTransientOAuthError(err); ok {

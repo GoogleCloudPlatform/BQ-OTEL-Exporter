@@ -2680,7 +2680,7 @@ func TestRouterAppendClassifiesNewClientErrors(t *testing.T) {
 			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", errors.New("compute: Received 404 `not found`")),
 			wantClass: Permanent,
 			wantOwner: OwnerExporter,
-			wantLabel: LabelInvalidArgument,
+			wantLabel: LabelAuth,
 		},
 		{
 			name: "googleapi_403_rate_limit_exceeded_is_retryable_quota",

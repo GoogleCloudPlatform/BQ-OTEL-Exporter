@@ -16,7 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"syscall"
+	"reflect"
 	"testing"
 	"time"
 
@@ -25,6 +25,7 @@ import (
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 	"github.com/googleapis/gax-go/v2/apierror"
+	"go.opentelemetry.io/collector/consumer/consumererror"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -489,18 +490,26 @@ func TestClassifyClientErrorHTTP3xxPermanent(t *testing.T) {
 			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable},
 		},
 		{
-			name: "http_307_joined_with_grpc_unavailable_takes_permanent_3xx",
+			name: "http_307_joined_with_grpc_unavailable_transient_dominates",
 			err: errors.Join(
 				&googleapi.Error{Code: http.StatusTemporaryRedirect, Message: "Temporary Redirect"},
 				status.Error(codes.Unavailable, "transient"),
 			),
-			want: want3xx,
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable},
 		},
 		{
-			name: "http_307_joined_with_temporary_auth_error_takes_permanent_3xx",
+			name: "http_307_joined_with_temporary_auth_error_transient_dominates",
 			err: errors.Join(
 				&googleapi.Error{Code: http.StatusTemporaryRedirect, Message: "Temporary Redirect"},
 				&auth.Error{Response: &http.Response{StatusCode: http.StatusServiceUnavailable}},
+			),
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable},
+		},
+		{
+			name: "http_307_joined_with_permanent_403_stays_permanent_3xx",
+			err: errors.Join(
+				&googleapi.Error{Code: http.StatusTemporaryRedirect, Message: "Temporary Redirect"},
+				&googleapi.Error{Code: http.StatusForbidden, Message: "Forbidden"},
 			),
 			want: want3xx,
 		},
@@ -661,10 +670,20 @@ func TestSharedErrorClassificationHelpers(t *testing.T) {
 		if code != http.StatusForbidden || temp {
 			t.Fatalf("ExtractAuthHTTPStatus(wrapped metadata 403) = (%d, %v), want (403, false)", code, temp)
 		}
+		code, temp = ExtractAuthHTTPStatus(errors.New(`oauth2/google: status code 403: {"error":{"code":403,"status":"PERMISSION_DENIED"}}`))
+		if code != http.StatusForbidden || temp {
+			t.Fatalf("ExtractAuthHTTPStatus(oauth2/google 403) = (%d, %v), want (403, false)", code, temp)
+		}
+		code, temp = ExtractAuthHTTPStatus(errors.New(`oauth2/google/externalaccount: status code 503: upstream unavailable`))
+		if code != http.StatusServiceUnavailable || temp {
+			t.Fatalf("ExtractAuthHTTPStatus(oauth2/google/externalaccount 503) = (%d, %v), want (503, false)", code, temp)
+		}
 		// Malformed or boundary-violating text must not false-match.
 		for _, bad := range []string{
 			`my_credentials: status code 403: denied`,
 			`my_impersonate: status code 403: denied`,
+			`myoauth2/google: status code 403: denied`,
+			`myoauth2/google/externalaccount: status code 403: denied`,
 			`impersonate: status code 4030: bad`,
 			`impersonate: status code 403 missing colon`,
 			`credentials: status code 040: bad`,
@@ -695,6 +714,14 @@ func TestSharedErrorClassificationHelpers(t *testing.T) {
 			for _, err := range []error{
 				fmt.Errorf("impersonate: status code 403: %s", body),
 				fmt.Errorf("credentials: status code 403: %s", body),
+				fmt.Errorf("oauth2/google: status code 403: %s", body),
+				fmt.Errorf("oauth2/google/externalaccount: status code 403: %s", body),
+				fmt.Errorf("compute: Received 403 `%s`", body),
+				&url.Error{
+					Op:  "Get",
+					URL: "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token",
+					Err: fmt.Errorf("compute: Received 403 `%s`", body),
+				},
 				&auth.Error{Response: &http.Response{StatusCode: http.StatusForbidden}, Body: []byte(body)},
 				&oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusForbidden}, Body: []byte(body)},
 			} {
@@ -705,19 +732,88 @@ func TestSharedErrorClassificationHelpers(t *testing.T) {
 		}
 		nonQuotaBodies := []string{
 			`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Permission 'iam.serviceAccounts.getAccessToken' denied","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"IAM_PERMISSION_DENIED"}]}}`,
+			`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"{\"error\":{\"code\":403,\"status\":\"RESOURCE_EXHAUSTED\"}}"}}`,
 			`{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure"}]}}`,
 			`{"error":"invalid_grant","error_description":"rejected"}`,
 			`<html>403 Forbidden</html>`,
+			`Forbidden`,
 		}
 		for _, body := range nonQuotaBodies {
 			for _, err := range []error{
 				fmt.Errorf("impersonate: status code 403: %s", body),
+				fmt.Errorf("compute: Received 403 `%s`", body),
 				&auth.Error{Response: &http.Response{StatusCode: http.StatusForbidden}, Body: []byte(body)},
 			} {
 				if HasRetryableAuthQuotaBody(err) {
 					t.Errorf("HasRetryableAuthQuotaBody(%v) = true, want false", err)
 				}
 			}
+		}
+		// Compute metadata non-JSON prose prefix or trailing garbage after JSON
+		// must fail closed to permanent permission denial.
+		for _, badMeta := range []error{
+			errors.New("compute: Received 403 `upstream: {\"error\":{\"status\":\"RESOURCE_EXHAUSTED\"}}`"),
+			errors.New("compute: Received 403 `{\"error\":{\"status\":\"RESOURCE_EXHAUSTED\"}} trailing`"),
+			errors.New("compute: Received 400 `{\"error\":{\"status\":\"RESOURCE_EXHAUSTED\"}}`"),
+		} {
+			if HasRetryableAuthQuotaBody(badMeta) {
+				t.Errorf("HasRetryableAuthQuotaBody(%v) = true, want false", badMeta)
+			}
+		}
+		// Verify typed compute metadata.Error reflection handles value,
+		// pointer, typed-nil, and *url.Error-wrapped carriers.
+		matchStubMeta := func(rt reflect.Type) bool {
+			return rt == reflect.TypeOf(stubComputeMetadataErr{})
+		}
+		quotaJSON := quotaBodies[0]
+		for _, tc := range []struct {
+			name     string
+			err      error
+			wantOK   bool
+			wantCode int
+			wantMsg  string
+		}{
+			{
+				name:     "value_metadata_error",
+				err:      stubComputeMetadataErr{Code: http.StatusForbidden, Message: quotaJSON},
+				wantOK:   true,
+				wantCode: http.StatusForbidden,
+				wantMsg:  quotaJSON,
+			},
+			{
+				name:     "pointer_metadata_error",
+				err:      &stubComputeMetadataErr{Code: http.StatusForbidden, Message: quotaJSON},
+				wantOK:   true,
+				wantCode: http.StatusForbidden,
+				wantMsg:  quotaJSON,
+			},
+			{
+				name: "url_wrapped_pointer_metadata_error",
+				err: &url.Error{
+					Op:  "Get",
+					URL: "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token",
+					Err: &stubComputeMetadataErr{Code: http.StatusForbidden, Message: quotaJSON},
+				},
+				wantOK:   true,
+				wantCode: http.StatusForbidden,
+				wantMsg:  quotaJSON,
+			},
+			{
+				name:   "typed_nil_metadata_error",
+				err:    (*stubComputeMetadataErr)(nil),
+				wantOK: false,
+			},
+		} {
+			t.Run("typed_metadata_"+tc.name, func(t *testing.T) {
+				gotCode, gotMsg, gotOK := extractTypedMetadataErrorMatching(tc.err, matchStubMeta)
+				if gotOK != tc.wantOK || gotCode != tc.wantCode || gotMsg != tc.wantMsg {
+					t.Fatalf("extractTypedMetadataErrorMatching(%v) = (%d, %q, %v), want (%d, %q, %v)",
+						tc.err, gotCode, gotMsg, gotOK, tc.wantCode, tc.wantMsg, tc.wantOK)
+				}
+				if tc.wantOK && !authBodyHasRetryableQuotaStrictJSON([]byte(gotMsg)) {
+					t.Fatalf("authBodyHasRetryableQuotaStrictJSON(%q) = false, want true", gotMsg)
+				}
+			})
 		}
 	})
 
@@ -832,12 +928,12 @@ func TestClassifyClientErrorAuthImpersonateSTSAndOuterURLErrorWrapping(t *testin
 			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota},
 		},
 		{
-			name: "outer_googleapi_error_403_joined_with_url_error_permanent_permission",
+			name: "outer_googleapi_error_403_joined_with_unknown_url_error_transient_dominates",
 			err: errors.Join(
 				&googleapi.Error{Code: http.StatusForbidden, Message: "Forbidden"},
 				&url.Error{Op: "Post", URL: "https://bigquery.googleapis.com", Err: errors.New("inner")},
 			),
-			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission},
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnknown},
 		},
 		{
 			name: "outer_loading_credentials_file_wrapping_url_parse_error_permanent_auth",
@@ -853,11 +949,199 @@ func TestClassifyClientErrorAuthImpersonateSTSAndOuterURLErrorWrapping(t *testin
 			err: fmt.Errorf("loading credentials file %q: %w", "/etc/creds.json", &url.Error{
 				Op:  "Get",
 				URL: "https://sts.example.com/token",
-				Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+				Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")},
 			}),
 			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection},
 		},
+		{
+			name: "compute_metadata_403_quota_body_retryable_quota",
+			err:  fmt.Errorf("compute: Received 403 `%s`", iamQuotaBody),
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota},
+		},
+		{
+			name: "compute_metadata_403_url_wrapped_quota_body_retryable_quota",
+			err: &url.Error{
+				Op:  "Get",
+				URL: "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token",
+				Err: fmt.Errorf("compute: Received 403 `%s`", iamQuotaBody),
+			},
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota},
+		},
+		{
+			name: "compute_metadata_403_permission_denied_permanent_permission",
+			err:  fmt.Errorf("compute: Received 403 `%s`", iamDeniedBody),
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission},
+		},
+		{
+			name: "compute_metadata_403_nested_quota_string_in_message_permanent_permission",
+			err:  errors.New("compute: Received 403 `{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"{\\\"error\\\":{\\\"status\\\":\\\"RESOURCE_EXHAUSTED\\\"}}\"}}`"),
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission},
+		},
+		{
+			name: "oauth2_google_403_denied_permanent_permission",
+			err:  fmt.Errorf("oauth2/google: status code 403: %s", iamDeniedBody),
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission},
+		},
+		{
+			name: "oauth2_google_403_quota_retryable_quota",
+			err:  fmt.Errorf("oauth2/google: status code 403: %s", iamQuotaBody),
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota},
+		},
+		{
+			name: "oauth2_google_400_slow_down_retryable_quota",
+			err:  errors.New(`oauth2/google: status code 400: {"error":"slow_down"}`),
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota},
+		},
+		{
+			name: "oauth2_google_externalaccount_404_permanent_auth",
+			err:  errors.New(`oauth2/google/externalaccount: status code 404: {"error":"not_found"}`),
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth},
+		},
+		{
+			name: "impersonate_404_permanent_auth",
+			err:  errors.New(`impersonate: status code 404: {"error":{"code":404,"message":"Not found"}}`),
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth},
+		},
+		{
+			name: "googleapi_404_stays_permanent_invalid_argument",
+			err:  &googleapi.Error{Code: http.StatusNotFound, Message: "Not found"},
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument},
+		},
+		{
+			name: "oauth2_google_externalaccount_503_retryable_unavailable",
+			err:  errors.New(`oauth2/google/externalaccount: status code 503: upstream unavailable`),
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable},
+		},
+		{
+			name: "typed_auth_403_quoting_impersonate_quota_json_stays_permanent_permission",
+			err: &auth.Error{
+				Response: &http.Response{StatusCode: http.StatusForbidden},
+				Body:     []byte(`Permission denied: impersonate: status code 403: {"error":{"status":"RESOURCE_EXHAUSTED"}}`),
+			},
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission},
+		},
+		{
+			name: "typed_auth_400_quoting_credentials_slow_down_stays_permanent_invalid_argument",
+			err: &auth.Error{
+				Response: &http.Response{StatusCode: http.StatusBadRequest},
+				Body:     []byte(`invalid_grant: credentials: status code 400: {"error":"slow_down"}`),
+			},
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument},
+		},
+		{
+			name: "path_error_file_changed_in_path_name_stays_permanent_auth",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/tmp/file changed while opening/creds.json",
+				Err:  os.ErrNotExist,
+			},
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth},
+		},
+		{
+			name: "oauth2_400_form_urlencoded_semicolon_in_error_description_retryable_unavailable",
+			err: &oauth2.RetrieveError{
+				Response: &http.Response{StatusCode: http.StatusBadRequest},
+				Body:     []byte("error=temporarily_unavailable&error_description=upstream;retry"),
+			},
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable},
+		},
+		{
+			name: "oauth2_400_form_urlencoded_semicolon_description_first_retryable_unavailable",
+			err: &oauth2.RetrieveError{
+				Response: &http.Response{StatusCode: http.StatusBadRequest},
+				Body:     []byte("error_description=upstream;retry&error=temporarily_unavailable"),
+			},
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable},
+		},
+		{
+			name: "oauth2_400_form_urlencoded_semicolon_in_error_code_stays_permanent",
+			err: &oauth2.RetrieveError{
+				Response: &http.Response{StatusCode: http.StatusBadRequest},
+				Body:     []byte("error=temporarily_unavailable;extra&error_description=bad"),
+			},
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument},
+		},
+		{
+			name: "credentials_400_form_urlencoded_semicolon_in_description_retryable_unavailable",
+			err:  errors.New("credentials: status code 400: error=temporarily_unavailable&error_description=upstream;retry"),
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable},
+		},
+		{
+			name: "credentials_file_json_field_type_mismatch_permanent_auth",
+			err:  errors.New(`loading credentials file "/etc/otel/bq-sa.json": json: cannot unmarshal number into Go struct field credentialsFile.private_key of type string`),
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth},
+		},
+		{
+			name: "service_account_file_json_field_type_mismatch_permanent_auth",
+			err:  errors.New(`json: cannot unmarshal number into Go struct field ServiceAccountFile.private_key of type string`),
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth},
+		},
+		{
+			name: "bigquery_rest_table_json_field_type_mismatch_stays_retryable_unknown",
+			err:  errors.New(`decoding table metadata: json: cannot unmarshal number into Go struct field Table.type of type string`),
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnknown},
+		},
 	}
+
+	// Single-chain unwrapped HTTP 403 *apierror.APIError wrapping a quota-403
+	// auth error must stay Permanent/LabelPermission (and HTTP 503 APIError
+	// wrapping auth 403 must stay Retryable/LabelUnavailable), while joining
+	// an HTTP 403 *apierror.APIError with a quota-403 auth error via
+	// errors.Join must stay Retryable/LabelQuota in both operand orders.
+	apiErr403, ok403 := apierror.ParseError(&googleapi.Error{Code: http.StatusForbidden, Message: "Access Denied"}, false)
+	if !ok403 {
+		t.Fatal("apierror.ParseError(403) failed")
+	}
+	apiErr503, ok503 := apierror.ParseError(&googleapi.Error{Code: http.StatusServiceUnavailable, Message: "Backend Unavailable"}, false)
+	if !ok503 {
+		t.Fatal("apierror.ParseError(503) failed")
+	}
+	quotaAuth403 := &auth.Error{
+		Response: &http.Response{StatusCode: http.StatusForbidden},
+		Body:     []byte(iamQuotaBody),
+	}
+	permAuth403 := &auth.Error{
+		Response: &http.Response{StatusCode: http.StatusForbidden},
+		Body:     []byte(iamDeniedBody),
+	}
+	cases = append(cases,
+		struct {
+			name string
+			err  error
+			want Verdict
+		}{
+			name: "single_chain_apierror_403_wrapping_quota_auth_403_stays_permanent_permission",
+			err:  &singleChainAPIErrorWrapper{apiErr: apiErr403, inner: quotaAuth403},
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission},
+		},
+		struct {
+			name string
+			err  error
+			want Verdict
+		}{
+			name: "single_chain_apierror_503_wrapping_perm_auth_403_uses_api_503_retryable_unavailable",
+			err:  &singleChainAPIErrorWrapper{apiErr: apiErr503, inner: permAuth403},
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable},
+		},
+		struct {
+			name string
+			err  error
+			want Verdict
+		}{
+			name: "errors_join_apierror_403_and_quota_auth_403_retryable_quota",
+			err:  errors.Join(apiErr403, quotaAuth403),
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota},
+		},
+		struct {
+			name string
+			err  error
+			want Verdict
+		}{
+			name: "errors_join_quota_auth_403_and_apierror_403_retryable_quota",
+			err:  errors.Join(quotaAuth403, apiErr403),
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota},
+		},
+	)
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -871,79 +1155,28 @@ func TestClassifyClientErrorAuthImpersonateSTSAndOuterURLErrorWrapping(t *testin
 
 func TestClassifyClientErrorTransientPathErrnosAndSchemeMismatch(t *testing.T) {
 	retryableUnavailable := Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
+	retryableConnection := Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
 	permanentAuth := Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
 
-	transientErrnos := []struct {
-		name  string
-		errno syscall.Errno
-	}{
-		{name: "EMFILE", errno: syscall.EMFILE},
-		{name: "ENFILE", errno: syscall.ENFILE},
-		{name: "EINTR", errno: syscall.EINTR},
-		{name: "EAGAIN", errno: syscall.EAGAIN},
-		{name: "EWOULDBLOCK", errno: syscall.EWOULDBLOCK},
-		{name: "EIO", errno: syscall.EIO},
-		{name: "ETIMEDOUT", errno: syscall.ETIMEDOUT},
-		{name: "ENOMEM", errno: syscall.ENOMEM},
-		{name: "ENOBUFS", errno: syscall.ENOBUFS},
-		{name: "EBUSY", errno: syscall.EBUSY},
-		{name: "ESTALE", errno: syscall.ESTALE},
-	}
-
-	for _, tc := range transientErrnos {
-		t.Run("path_error_"+tc.name+"_retryable", func(t *testing.T) {
-			if !IsTransientPathErrno(tc.errno) {
-				t.Fatalf("IsTransientPathErrno(%v) = false, want true", tc.errno)
-			}
-			err := &fs.PathError{Op: "open", Path: "/etc/otel/bq-sa.json", Err: tc.errno}
-			if got := ClassifyClientError(err); got != retryableUnavailable {
-				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", err, got, retryableUnavailable)
-			}
-			wrapped := &url.Error{
-				Op:  "Post",
-				URL: "https://oauth2.googleapis.com/token",
-				Err: fmt.Errorf("reading credentials file: %w", err),
-			}
-			if got := ClassifyClientError(wrapped); got != retryableUnavailable {
-				t.Fatalf("ClassifyClientError(wrapped %v) = %+v, want %+v", wrapped, got, retryableUnavailable)
-			}
-		})
-	}
-
-	t.Run("path_error_wrapped_syscall_error_emfile_retryable", func(t *testing.T) {
-		err := &fs.PathError{Op: "open", Path: "/etc/otel/bq-sa.json", Err: os.NewSyscallError("open", syscall.EMFILE)}
-		if got := ClassifyClientError(err); got != retryableUnavailable {
-			t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", err, got, retryableUnavailable)
+	t.Run("path_error_cross_platform_transient_and_permanent", func(t *testing.T) {
+		transErr := &fs.PathError{Op: "read", Path: "/etc/otel/bq-sa.json", Err: os.ErrDeadlineExceeded}
+		if got := ClassifyClientError(transErr); got != retryableUnavailable {
+			t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", transErr, got, retryableUnavailable)
+		}
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "not_exist", err: &fs.PathError{Op: "open", Path: "/etc/otel/bq-sa.json", Err: os.ErrNotExist}},
+			{name: "permission", err: &fs.PathError{Op: "open", Path: "/etc/otel/bq-sa.json", Err: os.ErrPermission}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := ClassifyClientError(tc.err); got != permanentAuth {
+					t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", tc.err, got, permanentAuth)
+				}
+			})
 		}
 	})
-
-	t.Run("bare_emfile_retryable", func(t *testing.T) {
-		err := fmt.Errorf("opening socket: %w", syscall.EMFILE)
-		if got := ClassifyClientError(err); got != retryableUnavailable {
-			t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", err, got, retryableUnavailable)
-		}
-	})
-
-	for _, tc := range []struct {
-		name  string
-		errno syscall.Errno
-	}{
-		{name: "ENOENT", errno: syscall.ENOENT},
-		{name: "EACCES", errno: syscall.EACCES},
-		{name: "EPERM", errno: syscall.EPERM},
-		{name: "EISDIR", errno: syscall.EISDIR},
-		{name: "ENOTDIR", errno: syscall.ENOTDIR},
-	} {
-		t.Run("path_error_"+tc.name+"_permanent_auth", func(t *testing.T) {
-			if IsTransientPathErrno(tc.errno) {
-				t.Fatalf("IsTransientPathErrno(%v) = true, want false", tc.errno)
-			}
-			err := &fs.PathError{Op: "open", Path: "/etc/otel/bq-sa.json", Err: tc.errno}
-			if got := ClassifyClientError(err); got != permanentAuth {
-				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", err, got, permanentAuth)
-			}
-		})
-	}
 
 	t.Run("http_err_scheme_mismatch_permanent_auth", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -1014,16 +1247,118 @@ func TestClassifyClientErrorTransientPathErrnosAndSchemeMismatch(t *testing.T) {
 				want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection},
 			},
 			{
-				name: "path_enoent_and_url_wrapped_dial_error_stays_permanent_auth",
+				name: "path_not_exist_and_url_wrapped_dial_error_transient_dominates",
 				err: errors.Join(
-					&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: syscall.ENOENT},
+					&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: os.ErrNotExist},
 					&url.Error{
 						Op:  "Get",
 						URL: "https://bigquery.googleapis.com",
-						Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+						Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")},
 					},
 				),
-				want: permanentAuth,
+				want: retryableConnection,
+			},
+			{
+				name: "path_not_exist_and_path_deadline_exceeded_transient_dominates",
+				err: errors.Join(
+					&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: os.ErrNotExist},
+					&fs.PathError{Op: "read", Path: "/etc/otel/bq-sa.json", Err: os.ErrDeadlineExceeded},
+				),
+				want: retryableUnavailable,
+			},
+			{
+				name: "path_deadline_exceeded_and_path_not_exist_transient_dominates",
+				err: errors.Join(
+					&fs.PathError{Op: "read", Path: "/etc/otel/bq-sa.json", Err: os.ErrDeadlineExceeded},
+					&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: os.ErrNotExist},
+				),
+				want: retryableUnavailable,
+			},
+			{
+				name: "oauth2_403_and_auth_503_transient_dominates",
+				err: errors.Join(
+					&oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusForbidden}},
+					&auth.Error{Response: &http.Response{StatusCode: http.StatusServiceUnavailable}},
+				),
+				want: retryableUnavailable,
+			},
+			{
+				name: "auth_503_and_oauth2_403_transient_dominates",
+				err: errors.Join(
+					&auth.Error{Response: &http.Response{StatusCode: http.StatusServiceUnavailable}},
+					&oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusForbidden}},
+				),
+				want: retryableUnavailable,
+			},
+			{
+				name: "googleapi_403_and_auth_503_transient_dominates",
+				err: errors.Join(
+					&googleapi.Error{Code: http.StatusForbidden, Message: "Forbidden"},
+					&auth.Error{Response: &http.Response{StatusCode: http.StatusServiceUnavailable}},
+				),
+				want: retryableUnavailable,
+			},
+			{
+				name: "auth_503_and_googleapi_403_transient_dominates",
+				err: errors.Join(
+					&auth.Error{Response: &http.Response{StatusCode: http.StatusServiceUnavailable}},
+					&googleapi.Error{Code: http.StatusForbidden, Message: "Forbidden"},
+				),
+				want: retryableUnavailable,
+			},
+			{
+				name: "scheme_mismatch_and_unexpected_eof_transient_dominates",
+				err:  errors.Join(http.ErrSchemeMismatch, io.ErrUnexpectedEOF),
+				want: retryableConnection,
+			},
+			{
+				name: "unexpected_eof_and_scheme_mismatch_transient_dominates",
+				err:  errors.Join(io.ErrUnexpectedEOF, http.ErrSchemeMismatch),
+				want: retryableConnection,
+			},
+			{
+				name: "auth_403_and_grpc_unavailable_transient_dominates",
+				err: errors.Join(
+					&auth.Error{Response: &http.Response{StatusCode: http.StatusForbidden}},
+					status.Error(codes.Unavailable, "transient"),
+				),
+				want: retryableUnavailable,
+			},
+			{
+				name: "grpc_unavailable_and_auth_403_transient_dominates",
+				err: errors.Join(
+					status.Error(codes.Unavailable, "transient"),
+					&auth.Error{Response: &http.Response{StatusCode: http.StatusForbidden}},
+				),
+				want: retryableUnavailable,
+			},
+			{
+				name: "fmt_wrapped_mixed_errors_join_transient_dominates",
+				err: fmt.Errorf("preparing client: %w", errors.Join(
+					&googleapi.Error{Code: http.StatusForbidden, Message: "Forbidden"},
+					&auth.Error{Response: &http.Response{StatusCode: http.StatusServiceUnavailable}},
+				)),
+				want: retryableUnavailable,
+			},
+			{
+				name: "url_wrapped_mixed_errors_join_transient_dominates",
+				err: &url.Error{
+					Op:  "Post",
+					URL: "https://oauth2.googleapis.com/token",
+					Err: errors.Join(
+						http.ErrSchemeMismatch,
+						io.ErrUnexpectedEOF,
+					),
+				},
+				want: retryableConnection,
+			},
+			{
+				name: "all_permanent_errors_join_stays_permanent",
+				err: errors.Join(
+					&googleapi.Error{Code: http.StatusForbidden, Message: "Forbidden"},
+					http.ErrSchemeMismatch,
+				),
+				want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission},
 			},
 		}
 		for _, tc := range cases {
@@ -1034,10 +1369,44 @@ func TestClassifyClientErrorTransientPathErrnosAndSchemeMismatch(t *testing.T) {
 			})
 		}
 
+		// Cyclic and oversized multi-error trees fail open to retryable.
+		cyclicMulti := &cyclicMultiTestErr{
+			perm: &googleapi.Error{Code: http.StatusForbidden, Message: "Forbidden"},
+		}
+		cyclicMulti.self = cyclicMulti
+		wantRetryUnknown := Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnknown}
+		if got := ClassifyClientError(cyclicMulti); got != wantRetryUnknown {
+			t.Fatalf("ClassifyClientError(cyclicMulti) = %+v, want %+v", got, wantRetryUnknown)
+		}
+		manyPerm := make([]error, 80)
+		for i := range manyPerm {
+			manyPerm[i] = &googleapi.Error{Code: http.StatusForbidden, Message: "Forbidden"}
+		}
+		if got := ClassifyClientError(errors.Join(manyPerm...)); got != wantRetryUnknown {
+			t.Fatalf("ClassifyClientError(80 permanent branches) = %+v, want %+v", got, wantRetryUnknown)
+		}
+		var typedNilMulti *cyclicMultiTestErr
+		if got := SplitJoinedErrors(typedNilMulti); len(got) != 0 {
+			t.Fatalf("SplitJoinedErrors(typedNil) = %v, want empty", got)
+		}
+
 		var nilOp *net.OpError
 		var nilURL *url.Error
 		if HasNonURLNetError(nilOp, true) || HasNonURLNetError(nilURL, false) {
 			t.Fatal("HasNonURLNetError on typed-nil pointers must return false")
+		}
+		// Non-OpError/non-DNSError net.Error wrapped inside *url.Error pins
+		// the *url.Error recursion case in HasNonURLNetError.
+		urlWrappedCustomNet := &url.Error{
+			Op:  "Post",
+			URL: "https://oauth2.googleapis.com/token",
+			Err: stubNetTimeoutErr{},
+		}
+		if !HasNonURLNetError(urlWrappedCustomNet, true) {
+			t.Fatal("HasNonURLNetError must traverse *url.Error to find custom net.Error")
+		}
+		if got := ClassifyClientError(urlWrappedCustomNet); got != retryableConnection {
+			t.Fatalf("ClassifyClientError(urlWrappedCustomNet) = %+v, want %+v", got, retryableConnection)
 		}
 		joinedNetTimeout := errors.Join(
 			&url.Error{Op: "Post", URL: "https://oauth2.googleapis.com/token", Err: &auth.Error{Response: &http.Response{StatusCode: http.StatusForbidden}}},
@@ -1046,9 +1415,8 @@ func TestClassifyClientErrorTransientPathErrnosAndSchemeMismatch(t *testing.T) {
 		if !HasNonURLNetError(joinedNetTimeout, true) {
 			t.Fatal("HasNonURLNetError must find net.Error sibling in errors.Join alongside *url.Error")
 		}
-		wantConn := Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
-		if got := ClassifyClientError(joinedNetTimeout); got != wantConn {
-			t.Fatalf("ClassifyClientError(joinedNetTimeout) = %+v, want %+v", got, wantConn)
+		if got := ClassifyClientError(joinedNetTimeout); got != retryableConnection {
+			t.Fatalf("ClassifyClientError(joinedNetTimeout) = %+v, want %+v", got, retryableConnection)
 		}
 	})
 
@@ -1229,16 +1597,6 @@ func TestClassifyClientErrorTransientPathErrnosAndSchemeMismatch(t *testing.T) {
 				err:  errors.New(`credentials: status code 403: {"error":{"code":403,"status":"RESOURCE_EXHAUSTED","message":"impersonate: status code 403: quota"}}`),
 				want: retryableQuota,
 			},
-			{
-				name: "joined_custom_net_timeout_and_non_transient_errno_retryable_connection",
-				err:  errors.Join(stubNetTimeoutErr{}, syscall.ENOENT),
-				want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection},
-			},
-			{
-				name: "joined_non_transient_errno_and_custom_net_timeout_retryable_connection",
-				err:  errors.Join(syscall.ENOENT, stubNetTimeoutErr{}),
-				want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection},
-			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1364,7 +1722,7 @@ func TestClassifyClientErrorTransientPathErrnosAndSchemeMismatch(t *testing.T) {
 			&url.Error{Op: "Get", URL: "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/d", Err: fmt.Errorf("credentials: failed to properly build http request: %w", parseErr)},
 			fmt.Errorf("reading destination dataset metadata for p.d: %w", &url.Error{Op: "Get", URL: "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/d", Err: fmt.Errorf("credentials: HTTP request for URL-sourced credential failed: %w", parseErr)}),
 			&url.Error{Op: "Post", URL: "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/d/tables", Err: fmt.Errorf("impersonate: unable to create request: %w", parseErr)},
-			errors.Join(errors.New("unrelated diagnostic"), &url.Error{Op: "Get", URL: "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/d", Err: fmt.Errorf("auth: cannot fetch token: %w", parseErr)}),
+			errors.Join(http.ErrSchemeMismatch, &url.Error{Op: "Get", URL: "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/d", Err: fmt.Errorf("auth: cannot fetch token: %w", parseErr)}),
 		}
 		for _, err := range positiveParseErrors {
 			if !IsCredentialURLParseError(err) {
@@ -1373,6 +1731,20 @@ func TestClassifyClientErrorTransientPathErrnosAndSchemeMismatch(t *testing.T) {
 			if got := ClassifyClientError(err); got != permanentAuth {
 				t.Errorf("ClassifyClientError(%v) = %+v, want %+v", err, got, permanentAuth)
 			}
+		}
+		// Joined with an unknown diagnostic sibling: IsCredentialURLParseError
+		// still detects the parse branch, while ClassifyClientError stays
+		// retryable under strict transient dominance.
+		joinedDiagParse := errors.Join(
+			errors.New("unrelated diagnostic"),
+			&url.Error{Op: "Get", URL: "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/d", Err: fmt.Errorf("auth: cannot fetch token: %w", parseErr)},
+		)
+		if !IsCredentialURLParseError(joinedDiagParse) {
+			t.Errorf("IsCredentialURLParseError(%v) = false, want true", joinedDiagParse)
+		}
+		wantUnknownRetry := Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnknown}
+		if got := ClassifyClientError(joinedDiagParse); got != wantUnknownRetry {
+			t.Errorf("ClassifyClientError(%v) = %+v, want %+v", joinedDiagParse, got, wantUnknownRetry)
 		}
 
 		var typedNilURLErr *url.Error
@@ -1408,6 +1780,297 @@ type cyclicTestErr struct {
 
 func (e *cyclicTestErr) Error() string { return "cyclic" }
 func (e *cyclicTestErr) Unwrap() error { return e.next }
+
+type cyclicMultiTestErr struct {
+	perm error
+	self error
+}
+
+func (e *cyclicMultiTestErr) Error() string   { return "cyclic multi" }
+func (e *cyclicMultiTestErr) Unwrap() []error { return []error{e.perm, e.self} }
+
+type stubComputeMetadataErr struct {
+	Code    int
+	Message string
+}
+
+func (e stubComputeMetadataErr) Error() string {
+	return fmt.Sprintf("compute: Received %d `%s`", e.Code, e.Message)
+}
+
+type singleChainAPIErrorWrapper struct {
+	apiErr *apierror.APIError
+	inner  error
+}
+
+func (e *singleChainAPIErrorWrapper) Error() string {
+	return e.apiErr.Error() + ": " + e.inner.Error()
+}
+
+func (e *singleChainAPIErrorWrapper) Unwrap() error { return e.inner }
+
+func (e *singleChainAPIErrorWrapper) As(target any) bool {
+	if out, ok := target.(**apierror.APIError); ok {
+		*out = e.apiErr
+		return true
+	}
+	return false
+}
+
+type stubGRPCStatusWrapper struct {
+	code codes.Code
+	msg  string
+	err  error
+}
+
+func (e *stubGRPCStatusWrapper) Error() string {
+	return e.msg + ": " + e.err.Error()
+}
+
+func (e *stubGRPCStatusWrapper) Unwrap() error { return e.err }
+
+func (e *stubGRPCStatusWrapper) GRPCStatus() *status.Status {
+	return status.New(e.code, e.msg)
+}
+
+type stubRewrapSplitBranchWrapper struct {
+	tag string
+	err error
+}
+
+func (e *stubRewrapSplitBranchWrapper) Error() string { return e.err.Error() }
+func (e *stubRewrapSplitBranchWrapper) Unwrap() error { return e.err }
+func (e *stubRewrapSplitBranchWrapper) RewrapSplitBranch(branch error) error {
+	return &stubRewrapSplitBranchWrapper{tag: e.tag, err: branch}
+}
+
+func TestSplitJoinedErrorsPreservesOuterWrappersAndPrefix(t *testing.T) {
+	permanentAuth := Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
+	permanentPerm := Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission}
+	permanentInvalidArg := Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument}
+	retryableUnavailable := Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
+	retryableConn := Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
+
+	t.Run("fmt_prefix_preserved_across_split_for_credential_url_parse", func(t *testing.T) {
+		urlParseErr1 := &url.Error{Op: "parse", URL: "://bad-1", Err: errors.New("missing protocol scheme")}
+		urlParseErr2 := &url.Error{Op: "parse", URL: "://bad-2", Err: errors.New("missing protocol scheme")}
+		wrapped := fmt.Errorf("loading credentials file %q: %w", "/etc/creds.json", errors.Join(urlParseErr1, urlParseErr2))
+
+		branches := SplitJoinedErrors(wrapped)
+		if len(branches) != 2 {
+			t.Fatalf("SplitJoinedErrors len = %d, want 2", len(branches))
+		}
+		for i, b := range branches {
+			if !IsCredentialURLParseError(b) {
+				t.Fatalf("branch[%d] (%v) lost credential wrapper prefix", i, b)
+			}
+		}
+		if got := ClassifyClientError(wrapped); got != permanentAuth {
+			t.Fatalf("ClassifyClientError = %+v, want %+v", got, permanentAuth)
+		}
+	})
+
+	t.Run("outer_googleapi_error_preserved_across_split", func(t *testing.T) {
+		gErrPerm := &googleapi.Error{Code: http.StatusForbidden, Message: "Access Denied"}
+		gErrPerm.Wrap(errors.Join(errors.New("detail-a"), errors.New("detail-b")))
+		if got := ClassifyClientError(gErrPerm); got != permanentPerm {
+			t.Fatalf("ClassifyClientError(googleapi 403 wrapping join) = %+v, want %+v", got, permanentPerm)
+		}
+
+		gErrMixed := &googleapi.Error{Code: http.StatusForbidden, Message: "Access Denied"}
+		gErrMixed.Wrap(errors.Join(errors.New("detail-a"), context.DeadlineExceeded))
+		if got := ClassifyClientError(gErrMixed); got != retryableUnavailable {
+			t.Fatalf("ClassifyClientError(googleapi 403 wrapping mixed join) = %+v, want %+v", got, retryableUnavailable)
+		}
+	})
+
+	t.Run("outer_grpc_status_wrapper_preserved_across_split", func(t *testing.T) {
+		grpcPerm := &stubGRPCStatusWrapper{
+			code: codes.InvalidArgument,
+			msg:  "bad request",
+			err:  errors.Join(errors.New("field-a"), errors.New("field-b")),
+		}
+		if got := ClassifyClientError(grpcPerm); got != permanentInvalidArg {
+			t.Fatalf("ClassifyClientError(grpc InvalidArgument wrapping join) = %+v, want %+v", got, permanentInvalidArg)
+		}
+
+		grpcMixed := &stubGRPCStatusWrapper{
+			code: codes.InvalidArgument,
+			msg:  "bad request",
+			err:  errors.Join(errors.New("field-a"), io.ErrUnexpectedEOF),
+		}
+		if got := ClassifyClientError(grpcMixed); got != retryableConn {
+			t.Fatalf("ClassifyClientError(grpc InvalidArgument wrapping mixed join) = %+v, want %+v", got, retryableConn)
+		}
+	})
+
+	t.Run("outer_apierror_and_consumererror_and_custom_rewrapper_preserved", func(t *testing.T) {
+		consPerm := consumererror.NewPermanent(errors.Join(errors.New("perm-a"), errors.New("perm-b")))
+		branches := SplitJoinedErrors(consPerm)
+		if len(branches) != 2 {
+			t.Fatalf("SplitJoinedErrors(consumererror.NewPermanent) len = %d, want 2", len(branches))
+		}
+		for i, b := range branches {
+			if !consumererror.IsPermanent(b) {
+				t.Fatalf("branch[%d] (%v) lost consumererror.IsPermanent", i, b)
+			}
+		}
+
+		custom := &stubRewrapSplitBranchWrapper{
+			tag: "custom-tag",
+			err: errors.Join(errors.New("x"), errors.New("y")),
+		}
+		cBranches := SplitJoinedErrors(custom)
+		if len(cBranches) != 2 {
+			t.Fatalf("SplitJoinedErrors(custom rewrapper) len = %d, want 2", len(cBranches))
+		}
+		for i, b := range cBranches {
+			var dst *stubRewrapSplitBranchWrapper
+			if !errors.As(b, &dst) || dst.tag != "custom-tag" {
+				t.Fatalf("branch[%d] (%v) lost custom RewrapSplitBranch wrapper", i, b)
+			}
+		}
+
+		gErr403 := &googleapi.Error{Code: http.StatusForbidden, Message: "Forbidden"}
+		apiErr403, ok := apierror.ParseError(gErr403, false)
+		if !ok {
+			t.Fatal("apierror.ParseError returned false")
+		}
+		rewrappedAPI := rewrapSplitBranch(apiErr403, errors.New("child"), errors.New("branch-leaf"))
+		gotAPI, hasAPI := ExtractAPIError(rewrappedAPI)
+		if !hasAPI || gotAPI.HTTPCode() != http.StatusForbidden {
+			t.Fatalf("rewrapped *apierror.APIError lost HTTPCode=403: hasAPI=%v apiErr=%v", hasAPI, gotAPI)
+		}
+		if got := ClassifyClientError(rewrappedAPI); got != permanentPerm {
+			t.Fatalf("ClassifyClientError(rewrapped apierror 403) = %+v, want %+v", got, permanentPerm)
+		}
+	})
+}
+
+func TestOAuthErrorCodeFromBodyRejectsProseAndEmbeddedURLs(t *testing.T) {
+	retryableUnavailable := Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
+	retryableQuota := Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota}
+	permanentInvalidArg := Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument}
+
+	validCases := []struct {
+		name string
+		err  error
+		want Verdict
+	}{
+		{
+			name: "semicolon_in_error_description_accepted",
+			err:  errors.New("credentials: status code 400: error=temporarily_unavailable&error_description=upstream;retry"),
+			want: retryableUnavailable,
+		},
+		{
+			name: "description_first_semicolon_accepted",
+			err:  errors.New("credentials: status code 400: error_description=upstream;retry&error=temporarily_unavailable"),
+			want: retryableUnavailable,
+		},
+		{
+			name: "standard_form_urlencoded_with_uri_accepted",
+			err:  errors.New("credentials: status code 400: error=slow_down&error_description=rate+limited&error_uri=https%3A%2F%2Fexample.com%2Fdocs"),
+			want: retryableQuota,
+		},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyClientError(tc.err); got != tc.want {
+				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", tc.err, got, tc.want)
+			}
+		})
+	}
+
+	rejectedCases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "prose_with_embedded_help_url",
+			err:  errors.New("credentials: status code 400: Invalid client_id; see https://auth.example.com/help?section=oauth&error=server_error"),
+		},
+		{
+			name: "prose_prefix_with_space_before_amp_error",
+			err:  errors.New("credentials: status code 400: Invalid client configuration &error=temporarily_unavailable"),
+		},
+		{
+			name: "bare_url_without_spaces_invalid_key_chars",
+			err:  errors.New("credentials: status code 400: https://auth.example.com/help?section=oauth&error=server_error"),
+		},
+		{
+			name: "trailing_non_kv_segment_rejected",
+			err:  errors.New("credentials: status code 400: error=temporarily_unavailable&trailing_prose_without_equals"),
+		},
+		{
+			name: "invalid_percent_encoding_in_other_segment_rejected",
+			err:  errors.New("credentials: status code 400: error=temporarily_unavailable&error_description=%ZZ"),
+		},
+		{
+			name: "trailing_empty_segment_rejected",
+			err:  errors.New("credentials: status code 400: error=temporarily_unavailable&"),
+		},
+		{
+			name: "raw_tab_in_form_body_rejected",
+			err:  errors.New("credentials: status code 400: error=temporarily_unavailable\t&x=1"),
+		},
+	}
+	for _, tc := range rejectedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyClientError(tc.err); got != permanentInvalidArg {
+				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", tc.err, got, permanentInvalidArg)
+			}
+		})
+	}
+}
+
+func TestIsPermanentCredentialConfigMessageGo127DotFields(t *testing.T) {
+	permanentAuth := Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
+	retryableUnknown := Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnknown}
+
+	adcPath := filepath.Join(t.TempDir(), "bad_adc.json")
+	if err := os.WriteFile(adcPath, []byte(`{"type":"service_account","private_key":12345}`), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+	_, detectErr := credentials.DetectDefault(&credentials.DetectOptions{
+		Scopes: []string{"https://www.googleapis.com/auth/bigquery"},
+	})
+	if detectErr == nil {
+		t.Fatal("credentials.DetectDefault unexpectedly succeeded on bad private_key type")
+	}
+	if !IsPermanentCredentialConfigMessage(detectErr) {
+		t.Fatalf("IsPermanentCredentialConfigMessage(%v) = false, want true", detectErr)
+	}
+	if got := ClassifyClientError(detectErr); got != permanentAuth {
+		t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", detectErr, got, permanentAuth)
+	}
+
+	wrappedPerRPC := status.Errorf(codes.Unauthenticated, "transport: per-RPC creds failed due to error: %v", detectErr)
+	if !IsPermanentCredentialConfigMessage(wrappedPerRPC) {
+		t.Fatalf("IsPermanentCredentialConfigMessage(per-RPC creds failed) = false, want true: %v", wrappedPerRPC)
+	}
+
+	gdchFormatErr := errors.New(`loading credentials file "/etc/gdch.json": json: cannot unmarshal number into Go struct field .format_version of type string`)
+	if !IsPermanentCredentialConfigMessage(gdchFormatErr) {
+		t.Fatalf("IsPermanentCredentialConfigMessage(%v) = false, want true", gdchFormatErr)
+	}
+	if got := ClassifyClientError(gdchFormatErr); got != permanentAuth {
+		t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", gdchFormatErr, got, permanentAuth)
+	}
+
+	nestedCredSourceErr := errors.New("json: cannot unmarshal number into Go struct field .credential_source.file of type string")
+	if !IsPermanentCredentialConfigMessage(nestedCredSourceErr) {
+		t.Fatalf("IsPermanentCredentialConfigMessage(%v) = false, want true", nestedCredSourceErr)
+	}
+
+	bqTableDecodeErr := errors.New("reading destination table metadata for p.d.t: json: cannot unmarshal number into Go struct field .type of type string")
+	if IsPermanentCredentialConfigMessage(bqTableDecodeErr) {
+		t.Fatalf("IsPermanentCredentialConfigMessage(BigQuery REST TableMetadata .type) = true, want false")
+	}
+	if got := ClassifyClientError(bqTableDecodeErr); got != retryableUnknown {
+		t.Fatalf("ClassifyClientError(BigQuery REST TableMetadata .type) = %+v, want %+v", got, retryableUnknown)
+	}
+}
 
 func contains(s, sub string) bool {
 	return len(s) >= len(sub) && (func() bool {
