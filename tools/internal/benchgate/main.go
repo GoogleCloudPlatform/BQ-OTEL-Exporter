@@ -333,6 +333,9 @@ func parseTableDataRow(lineNum int, rec []string, pkg, baseCol, candCol, unit st
 		row.pText = strings.TrimSpace(rec[6])
 		baseStr := strings.TrimSpace(rec[1])
 		candStr := strings.TrimSpace(rec[3])
+		if baseStr == "" && candStr == "" {
+			return benchRow{}, fmt.Errorf("line %d: missing both %s base and candidate medians for benchmark %q", lineNum, unit, name)
+		}
 
 		if baseStr != "" {
 			baseVal, err := parseMedianCell(lineNum, unit, "base", baseStr, name)
@@ -404,7 +407,11 @@ func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 		activeConfig       = make(map[string]string)
 		curMetaBlock       = make(map[string]string)
 		inMetadataBlock    bool
+		metaBlockLine      int
 		lastMetaLine       int
+		pendingMetadata    bool
+		pendingMetaLine    int
+		seenTableSinceMeta bool
 		awaitingUnitHeader bool
 		colHeaderLine      int
 		inDataTable        bool
@@ -426,31 +433,56 @@ func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 		return nil
 	}
 
-	flushMetadataBlock := func() {
+	flushMetadataBlock := func() error {
 		if !inMetadataBlock {
-			return
+			return nil
 		}
-		// Real `benchstat -format csv` prints only changed `.config` keys
-		// between tables in a single run (e.g. `cpu: Xeon2`), preserving
-		// unchanged `pkg`. Clear stale `curPkg` only when a metadata block
-		// begins a new concatenated preamble (`goos:`/`goarch:`, or repeating
-		// an existing key with the identical value) or explicitly sets `pkg:`.
-		isPreamble := false
+		// Real `benchstat -format csv` prints all `.config` keys in the first
+		// preamble (with empty values if absent in the first table) and only
+		// changed keys between subsequent tables (e.g. `goarch: arm64`,
+		// `goos: linux`, `cpu: Xeon2`), preserving unchanged `pkg`.
+		// Detect concatenated report preambles via repeated key-value pairs,
+		// honor explicit `pkg:` updates/resets, and fail closed when a later
+		// metadata block omits `pkg:` without repeating preamble metadata on
+		// an ambiguous boundary (an unknown key or no intervening table) while
+		// a package is active.
 		if len(activeConfig) > 0 {
+			hasRepeated := false
+			_, hasPkg := curMetaBlock["pkg"]
+			unknownKey := ""
 			for k, v := range curMetaBlock {
-				if k == "goos" || k == "goarch" {
-					isPreamble = true
-					break
+				prev, known := activeConfig[k]
+				if known {
+					if prev == v {
+						hasRepeated = true
+					}
+					continue
 				}
-				if prev, ok := activeConfig[k]; ok && prev == v {
-					isPreamble = true
-					break
+				if unknownKey == "" || k < unknownKey {
+					unknownKey = k
 				}
 			}
-		}
-		if isPreamble {
-			clear(activeConfig)
-			curPkg = ""
+			switch {
+			case hasRepeated:
+				clear(activeConfig)
+				curPkg = ""
+			case hasPkg:
+				if seenTableSinceMeta && unknownKey != "" {
+					clear(activeConfig)
+				}
+			case curPkg != "" && unknownKey != "":
+				return fmt.Errorf(
+					"line %d: ambiguous metadata block introduces unknown key %q while package %q is active (repeat preamble keys or set explicit pkg:)",
+					metaBlockLine, unknownKey, curPkg,
+				)
+			case curPkg != "" && !seenTableSinceMeta:
+				return fmt.Errorf(
+					"line %d: ambiguous metadata block without intervening table while package %q is active (repeat preamble keys or set explicit pkg:)",
+					metaBlockLine, curPkg,
+				)
+			case seenTableSinceMeta && unknownKey != "":
+				clear(activeConfig)
+			}
 		}
 		for k, v := range curMetaBlock {
 			activeConfig[k] = v
@@ -460,6 +492,9 @@ func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 		}
 		clear(curMetaBlock)
 		inMetadataBlock = false
+		metaBlockLine = 0
+		seenTableSinceMeta = false
+		return nil
 	}
 
 	for {
@@ -482,7 +517,9 @@ func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 			if err := closeActiveTable(); err != nil {
 				return nil, err
 			}
-			flushMetadataBlock()
+			if err := flushMetadataBlock(); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		if len(rec) == 1 {
@@ -500,16 +537,27 @@ func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 			// key marks a new metadata block.
 			if inMetadataBlock {
 				if _, dup := curMetaBlock[key]; dup || lineNum != lastMetaLine+1 {
-					flushMetadataBlock()
+					if err := flushMetadataBlock(); err != nil {
+						return nil, err
+					}
 				}
 			}
-			inMetadataBlock = true
+			if !inMetadataBlock {
+				inMetadataBlock = true
+				metaBlockLine = lineNum
+			}
+			if !pendingMetadata {
+				pendingMetadata = true
+				pendingMetaLine = lineNum
+			}
 			lastMetaLine = lineNum
 			curMetaBlock[key] = val
 			continue
 		}
 
-		flushMetadataBlock()
+		if err := flushMetadataBlock(); err != nil {
+			return nil, err
+		}
 
 		if awaitingUnitHeader {
 			if lineNum != colHeaderLine+1 {
@@ -543,6 +591,8 @@ func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 			curBaseCol = strings.TrimSpace(rec[1])
 			curCandCol = strings.TrimSpace(rec[3])
 			curUnit = ""
+			pendingMetadata = false
+			pendingMetaLine = 0
 			awaitingUnitHeader = true
 			colHeaderLine = lineNum
 			continue
@@ -580,6 +630,7 @@ func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 		}
 		lastTableLine = lineNum
 		tableDataRows++
+		seenTableSinceMeta = true
 		rows = append(rows, row)
 	}
 	if awaitingUnitHeader {
@@ -587,6 +638,12 @@ func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
 	}
 	if err := closeActiveTable(); err != nil {
 		return nil, err
+	}
+	if err := flushMetadataBlock(); err != nil {
+		return nil, err
+	}
+	if pendingMetadata {
+		return nil, fmt.Errorf("line %d: unexpected EOF: trailing metadata block not followed by a benchstat table", pendingMetaLine)
 	}
 	return rows, nil
 }
