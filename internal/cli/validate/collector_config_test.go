@@ -2234,6 +2234,39 @@ exporters:
 				wantErr: "is not a valid BigQuery project ID",
 			},
 			{
+				name: "dot-prefixed domain project rejected",
+				yaml: exporterBlock(
+					"routing:",
+					"  from_resource_attribute: tenant.id",
+					"  allowed_destinations:",
+					`    - project: ".example.com:tenant-a"`,
+					"      dataset: d",
+				),
+				wantErr: "is not a valid BigQuery project ID",
+			},
+			{
+				name: "dash-prefixed domain project rejected",
+				yaml: exporterBlock(
+					"routing:",
+					"  from_resource_attribute: tenant.id",
+					"  allowed_destinations:",
+					`    - project: "-example.com:tenant-a"`,
+					"      dataset: d",
+				),
+				wantErr: "is not a valid BigQuery project ID",
+			},
+			{
+				name: "oversize 129-char domain project rejected",
+				yaml: exporterBlock(
+					"routing:",
+					"  from_resource_attribute: tenant.id",
+					"  allowed_destinations:",
+					"    - project: "+strings.Repeat("a", 116)+".com:tenant-a",
+					"      dataset: d",
+				),
+				wantErr: "is not a valid BigQuery project ID",
+			},
+			{
 				name: "wildcard in dataset",
 				yaml: exporterBlock(
 					"routing:",

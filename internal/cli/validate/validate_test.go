@@ -143,26 +143,33 @@ func (f *fakeBigQuery) addTable(id string, ts *storagepb.TableSchema) {
 	if !ok {
 		f.t.Fatalf("bqfake has no table %s", id)
 	}
-	applyTableLayout(tbl, ts)
+	applyTableLayout(f.t, tbl, ts)
 	f.edit(func() { f.objects[id] = tbl })
 }
 
-func applyTableLayout(tbl *bigqueryapi.Table, ts *storagepb.TableSchema) {
-	var md *bq.TableMetadata
+func applyTableLayout(t *testing.T, tbl *bigqueryapi.Table, ts *storagepb.TableSchema) {
+	t.Helper()
+	var (
+		md  *bq.TableMetadata
+		err error
+	)
 	switch ts {
 	case nil:
 		return
 	default:
 		switch {
 		case len(ts.GetFields()) > 0 && ts.GetFields()[0].GetName() == "ingest_time":
-			md = mustQuarantineDestinationMetadata()
+			md, err = quarantineDestinationMetadataForContract(schema.DefaultContract)
 		case len(ts.GetFields()) > 0 && ts.GetFields()[0].GetName() == "trace_id":
-			md = mustDestinationMetadata(ts, testProject, testDataset, DefaultTracesTable)
+			md, err = destinationMetadataForContract(ts, testProject, testDataset, DefaultTracesTable, schema.ContractForSchema(ts))
 		case len(ts.GetFields()) > 1 && ts.GetFields()[1].GetName() == "metric_name":
-			md = mustDestinationMetadata(ts, testProject, testDataset, DefaultMetricsTable)
+			md, err = destinationMetadataForContract(ts, testProject, testDataset, DefaultMetricsTable, schema.ContractForSchema(ts))
 		default:
-			md = mustDestinationMetadata(ts, testProject, testDataset, DefaultLogsTable)
+			md, err = destinationMetadataForContract(ts, testProject, testDataset, DefaultLogsTable, schema.ContractForSchema(ts))
 		}
+	}
+	if err != nil {
+		t.Fatalf("applyTableLayout metadata: %v", err)
 	}
 	if md.TimePartitioning != nil {
 		tbl.TimePartitioning = &bigqueryapi.TimePartitioning{
@@ -1846,6 +1853,10 @@ func TestRunRejectsInvalidConfig(t *testing.T) {
 	}{
 		{"project", func(c *Config) { c.Project = "Bad Project" }, `invalid BigQuery project ID "Bad Project"`},
 		{"empty project", func(c *Config) { c.Project = "" }, `invalid BigQuery project ID ""`},
+		{"dot-prefixed domain project", func(c *Config) { c.Project = ".example.com:my-proj" }, `invalid BigQuery project ID ".example.com:my-proj"`},
+		{"dash-prefixed domain project", func(c *Config) { c.Project = "-example.com:my-proj" }, `invalid BigQuery project ID "-example.com:my-proj"`},
+		{"oversize 129-char project", func(c *Config) { c.Project = strings.Repeat("a", 129) }, "invalid BigQuery project ID"},
+		{"oversize 129-char domain project", func(c *Config) { c.Project = strings.Repeat("a", 117) + ".com:my-proj" }, "invalid BigQuery project ID"},
 		{"dataset", func(c *Config) { c.Dataset = "my-dataset" }, `invalid BigQuery dataset ID "my-dataset"`},
 		{"table", func(c *Config) { c.LogsTable = "logs.v2" }, `invalid BigQuery table ID "logs.v2"`},
 		{"whitespace-only table", func(c *Config) { c.TracesTable = "   " }, `invalid BigQuery table ID "   "`},
@@ -1869,6 +1880,83 @@ func TestRunRejectsInvalidConfig(t *testing.T) {
 	}
 	if reqs, queries := f.recorded(); len(reqs) != 0 || len(queries) != 0 {
 		t.Errorf("unexpected fake traffic for invalid configs: requests=%q queries=%q", reqs, queries)
+	}
+}
+
+func TestProjectIDValidationBoundaryAndNoPanic(t *testing.T) {
+	validProjects := []struct {
+		name    string
+		project string
+	}{
+		{"plain_short", "p"},
+		{"numeric_project_number", "123456789012"},
+		{"domain_scoped", "example.com:my-project"},
+		{"max_128_plain", strings.Repeat("a", maxProjectIDLength)},
+		{"max_128_domain", strings.Repeat("a", 116) + ".com:my-proj"},
+	}
+	for _, tc := range validProjects {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			if len(tc.project) > maxProjectIDLength {
+				t.Fatalf("test setup error: len(%q) = %d > %d", tc.project, len(tc.project), maxProjectIDLength)
+			}
+			cfg := Config{Project: tc.project, Dataset: testDataset}
+			if err := cfg.normalize(); err != nil {
+				t.Fatalf("normalize(%q) = %v, want nil", tc.project, err)
+			}
+			v := &validator{cfg: cfg}
+			specs, err := v.tableSpecs()
+			if err != nil {
+				t.Fatalf("tableSpecs(%q) = %v, want nil", tc.project, err)
+			}
+			if len(specs) != 4 {
+				t.Fatalf("len(tableSpecs(%q)) = %d, want 4", tc.project, len(specs))
+			}
+		})
+	}
+
+	invalidProjects := []struct {
+		name    string
+		project string
+	}{
+		{"dot_prefixed_domain", ".example.com:my-proj"},
+		{"dash_prefixed_domain", "-example.com:my-proj"},
+		{"bare_dot_domain", ".:my-proj"},
+		{"bare_dash_domain", "-:my-proj"},
+		{"over_128_plain", strings.Repeat("a", maxProjectIDLength+1)},
+		{"over_128_domain", strings.Repeat("a", 117) + ".com:my-proj"},
+	}
+	for _, tc := range invalidProjects {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			cfg := Config{
+				Project:       tc.project,
+				Dataset:       testDataset,
+				ClientOptions: []option.ClientOption{option.WithoutAuthentication()},
+			}
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "invalid BigQuery project ID") {
+				t.Errorf("Validate(%q) = %v, want invalid BigQuery project ID", tc.project, err)
+			}
+			r, err := Run(context.Background(), cfg)
+			if err == nil || !strings.Contains(err.Error(), "invalid BigQuery project ID") || r != nil {
+				t.Errorf("Run(%q) = (%v, %v), want nil report and invalid BigQuery project ID", tc.project, r, err)
+			}
+		})
+	}
+
+	for _, sig := range allSignals {
+		t.Run("tableSpecs_returns_error_without_panic/"+string(sig), func(t *testing.T) {
+			v := &validator{
+				cfg: Config{
+					Project:        ".example.com:my-proj",
+					Dataset:        testDataset,
+					Signals:        []Signal{sig},
+					SkipQuarantine: true,
+				},
+			}
+			specs, err := v.tableSpecs()
+			if err == nil || !strings.Contains(err.Error(), "invalid BigQuery project identifier") {
+				t.Fatalf("tableSpecs(%s) = (%v, %v), want invalid BigQuery project identifier error", sig, specs, err)
+			}
+		})
 	}
 }
 
