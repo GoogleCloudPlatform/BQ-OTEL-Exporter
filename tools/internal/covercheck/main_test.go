@@ -6,6 +6,8 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -265,9 +267,60 @@ func TestRunHelpExitsZero(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	assert.Equal(t, exitOK, run([]string{"-h"}, &stdout, &stderr))
 	assert.Contains(t, stderr.String(), "usage: covercheck")
+	assert.Contains(t, stderr.String(), "-min percent")
+	assert.NotContains(t, stderr.String(), "-min value")
 	assert.Contains(t, stderr.String(), "-summary")
 	assert.Contains(t, stderr.String(), "/dev/stdin")
 	assert.Contains(t, stderr.String(), "pipes, and FIFOs")
+}
+
+func TestOptionsMinRatioAndEvaluateFailClosed(t *testing.T) {
+	byPkg := map[string]coverage{
+		"example.com/m": {covered: 603, total: 750},
+	}
+	pkgs := []pkgArg{{arg: ".", rel: ""}}
+
+	for _, tc := range []struct {
+		name string
+		opts options
+	}{
+		{name: "NaN", opts: options{min: math.NaN(), pkgs: pkgs}},
+		{name: "pos_inf", opts: options{min: math.Inf(1), pkgs: pkgs}},
+		{name: "neg_inf", opts: options{min: math.Inf(-1), pkgs: pkgs}},
+		{name: "zero", opts: options{min: 0, pkgs: pkgs}},
+		{name: "negative", opts: options{min: -5, pkgs: pkgs}},
+		{name: "above_100", opts: options{min: 100.5, pkgs: pkgs}},
+		{name: "zero_rat", opts: options{minRat: big.NewRat(0, 1), pkgs: pkgs}},
+		{name: "rat_above_1", opts: options{minRat: big.NewRat(101, 100), pkgs: pkgs}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rat, err := tc.opts.minRatio()
+			require.Error(t, err)
+			assert.Nil(t, rat)
+			assert.Contains(t, err.Error(), "invalid coverage floor")
+
+			res, evalErr := evaluate(tc.opts, "example.com/m", byPkg)
+			require.Error(t, evalErr)
+			assert.Nil(t, res)
+			assert.Contains(t, evalErr.Error(), "invalid coverage floor")
+		})
+	}
+
+	t.Run("valid_float_fallback", func(t *testing.T) {
+		opts := options{min: 80.4, pkgs: pkgs}
+		res, err := evaluate(opts, "example.com/m", byPkg)
+		require.NoError(t, err)
+		require.Len(t, res, 1)
+		assert.Equal(t, statusOK, res[0].status)
+
+		below := map[string]coverage{
+			"example.com/m": {covered: 602, total: 750},
+		}
+		res, err = evaluate(opts, "example.com/m", below)
+		require.NoError(t, err)
+		require.Len(t, res, 1)
+		assert.Equal(t, statusBelowFloor, res[0].status)
+	})
 }
 
 func TestRunAppendsMarkdownSummary(t *testing.T) {

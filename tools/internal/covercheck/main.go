@@ -113,12 +113,21 @@ func parseMinRatio(raw string, fallback float64) (*big.Rat, bool) {
 	return nil, false
 }
 
-func (o options) minRatio() *big.Rat {
+func (o options) minRatio() (*big.Rat, error) {
 	if o.minRat != nil {
-		return o.minRat
+		if o.minRat.Sign() <= 0 || o.minRat.Cmp(big.NewRat(1, 1)) > 0 {
+			return nil, fmt.Errorf("invalid coverage floor %s: must be greater than 0 and at most 100%%", o.minRat.RatString())
+		}
+		return o.minRat, nil
 	}
-	r, _ := parseMinRatio(strconv.FormatFloat(o.min, 'f', -1, 64), o.min)
-	return r
+	if math.IsNaN(o.min) || math.IsInf(o.min, 0) || o.min <= 0 || o.min > 100 {
+		return nil, fmt.Errorf("invalid coverage floor %v: must be greater than 0 and at most 100", o.min)
+	}
+	r, ok := parseMinRatio(strconv.FormatFloat(o.min, 'f', -1, 64), o.min)
+	if !ok || r.Sign() <= 0 || r.Cmp(big.NewRat(1, 1)) > 0 {
+		return nil, fmt.Errorf("invalid coverage floor %v: must be greater than 0 and at most 100", o.min)
+	}
+	return r, nil
 }
 
 // coverage counts the statements of one package.
@@ -197,7 +206,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 
-	results := evaluate(opts, modulePath, byPkg)
+	results, err := evaluate(opts, modulePath, byPkg)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "covercheck: %v\n", err)
+		return exitUsage
+	}
 	if err := writeTable(stdout, results); err != nil {
 		_, _ = fmt.Fprintf(stderr, "covercheck: writing report: %v\n", err)
 		return exitUsage
@@ -243,7 +256,7 @@ func parseArgs(args []string, stderr io.Writer) (options, error) {
 	}
 	minArg := minFlag{raw: "80", val: 80}
 	fs.StringVar(&opts.profile, "profile", "", "coverage profile written by go test -coverprofile (required)")
-	fs.Var(&minArg, "min", "minimum statement coverage percent for each package, in (0, 100]")
+	fs.Var(&minArg, "min", "minimum statement coverage `percent` for each package, in (0, 100]")
 	fs.StringVar(&opts.summary, "summary", "", "optional file to append a Markdown summary to, such as $GITHUB_STEP_SUMMARY")
 	fs.StringVar(&opts.goMod, "gomod", "go.mod", "go.mod file that names the module the packages belong to")
 	if err := fs.Parse(args); err != nil {
@@ -421,8 +434,11 @@ func parseProfile(text, name string) (map[string]coverage, error) {
 // evaluate compares each requested package against the floor using exact
 // rational arithmetic so that a package sitting exactly on the floor passes
 // without IEEE-754 binary64 rounding error.
-func evaluate(opts options, modulePath string, byPkg map[string]coverage) []result {
-	minRat := opts.minRatio()
+func evaluate(opts options, modulePath string, byPkg map[string]coverage) ([]result, error) {
+	minRat, err := opts.minRatio()
+	if err != nil {
+		return nil, err
+	}
 	results := make([]result, 0, len(opts.pkgs))
 	for _, p := range opts.pkgs {
 		importPath := modulePath
@@ -444,7 +460,7 @@ func evaluate(opts options, modulePath string, byPkg map[string]coverage) []resu
 		}
 		results = append(results, r)
 	}
-	return results
+	return results, nil
 }
 
 func aggregateCoverage(results []result) (coverage, string) {

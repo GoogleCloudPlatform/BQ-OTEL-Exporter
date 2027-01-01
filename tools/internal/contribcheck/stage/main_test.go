@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -81,7 +82,7 @@ func TestRunStageAllPRs(t *testing.T) {
 
 				modBytes, err := os.ReadFile(filepath.Join(compDir, "go.mod"))
 				require.NoError(t, err)
-				assert.Contains(t, string(modBytes), "replace "+contribcheck.LibraryPath+" => "+repoRoot)
+				assert.Contains(t, string(modBytes), "replace "+contribcheck.LibraryPath+" => "+formatGoModPath(repoRoot))
 
 				chlogBytes, err := os.ReadFile(chlogPath)
 				require.NoError(t, err)
@@ -536,6 +537,160 @@ func TestRunStageRemovesStaleComponentFilesAndGuardsSymlinks(t *testing.T) {
 		_, statErr = os.Stat(filepath.Join(localRepo, filepath.FromSlash(contribcheck.ComponentDir)))
 		assert.ErrorIs(t, statErr, os.ErrNotExist, "symlinked out must not create component dir inside local-repo")
 	})
+
+	t.Run("refuses non-directory component path without deleting file", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			filePath func(out string) string
+		}{
+			{
+				name:     "exporter_parent_is_regular_file",
+				filePath: func(out string) string { return filepath.Join(out, "exporter") },
+			},
+			{
+				name:     "component_dir_is_regular_file",
+				filePath: func(out string) string { return filepath.Join(out, filepath.FromSlash(contribcheck.ComponentDir)) },
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				out := t.TempDir()
+				target := tc.filePath(out)
+				require.NoError(t, os.MkdirAll(filepath.Dir(target), 0o755))
+				require.NoError(t, os.WriteFile(target, []byte("keep-file"), 0o600))
+
+				err := runStage(stageOptions{
+					repoDir:        repoRoot,
+					pr:             1,
+					outDir:         out,
+					libraryVersion: contribcheck.LibraryVersion,
+				})
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "non-directory")
+
+				got, readErr := os.ReadFile(target)
+				require.NoError(t, readErr)
+				assert.Equal(t, "keep-file", string(got))
+			})
+		}
+	})
+
+	t.Run("refuses dangling symlink out before cleaning or writing", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privileges on Windows")
+		}
+		fakeRepo := t.TempDir()
+		copyStagedDocs(t, fakeRepo)
+		linkDir := t.TempDir()
+
+		danglingInRepo := filepath.Join(linkDir, "dangling-to-repo")
+		require.NoError(t, os.Symlink(filepath.Join(fakeRepo, "nonexistent-target"), danglingInRepo))
+
+		danglingOutside := filepath.Join(linkDir, "dangling-outside")
+		require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "missing-target"), danglingOutside))
+
+		for _, tc := range []struct {
+			name   string
+			outDir string
+		}{
+			{name: "direct_dangling_into_repo", outDir: danglingInRepo},
+			{name: "child_under_dangling_into_repo", outDir: filepath.Join(danglingInRepo, "nested")},
+			{name: "direct_dangling_outside_repo", outDir: danglingOutside},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := runStage(stageOptions{
+					repoDir:        fakeRepo,
+					pr:             1,
+					outDir:         tc.outDir,
+					libraryVersion: contribcheck.LibraryVersion,
+				})
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "dangling symlink")
+				_, statErr := os.Stat(filepath.Join(fakeRepo, "nonexistent-target"))
+				assert.ErrorIs(t, statErr, os.ErrNotExist)
+			})
+		}
+	})
+
+	t.Run("fails closed when resolving existing component directory fails", func(t *testing.T) {
+		out := t.TempDir()
+		compDir := filepath.Join(out, filepath.FromSlash(contribcheck.ComponentDir))
+		marker := filepath.Join(compDir, "keep.txt")
+		require.NoError(t, os.MkdirAll(compDir, 0o755))
+		require.NoError(t, os.WriteFile(marker, []byte("keep"), 0o600))
+
+		origEval := evalSymlinksFn
+		t.Cleanup(func() { evalSymlinksFn = origEval })
+		evalSymlinksFn = func(path string) (string, error) {
+			if filepath.Clean(path) == filepath.Clean(compDir) {
+				return "", errors.New("simulated eval failure")
+			}
+			return origEval(path)
+		}
+
+		err := cleanComponentDir(out, compDir, repoRoot, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "simulated eval failure")
+
+		got, readErr := os.ReadFile(marker)
+		require.NoError(t, readErr, "component dir must not be deleted when EvalSymlinks fails")
+		assert.Equal(t, "keep", string(got))
+	})
+
+	t.Run("changelog extraction failure preserves existing component dir", func(t *testing.T) {
+		t.Run("empty issue number with chlog-out", func(t *testing.T) {
+			out := t.TempDir()
+			compDir := filepath.Join(out, filepath.FromSlash(contribcheck.ComponentDir))
+			marker := filepath.Join(compDir, "existing.txt")
+			require.NoError(t, os.MkdirAll(compDir, 0o755))
+			require.NoError(t, os.WriteFile(marker, []byte("preserve-me"), 0o600))
+
+			err := runStage(stageOptions{
+				repoDir:        repoRoot,
+				pr:             1,
+				outDir:         out,
+				libraryVersion: contribcheck.LibraryVersion,
+				chlogOut:       filepath.Join(out, ".chloggen", "pr.yaml"),
+				issueNumber:    "",
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "issue number")
+
+			got, readErr := os.ReadFile(marker)
+			require.NoError(t, readErr, "existing component files must not be deleted before changelog validation")
+			assert.Equal(t, "preserve-me", string(got))
+		})
+
+		t.Run("missing changelog section in staging doc", func(t *testing.T) {
+			fakeRepo := t.TempDir()
+			copyStagedDocs(t, fakeRepo)
+			docPath := filepath.Join(fakeRepo, stagedDocs[0].relPath)
+			raw, err := os.ReadFile(docPath)
+			require.NoError(t, err)
+			broken := strings.Replace(string(raw), "### Changelog entry", "### Renamed section", 1)
+			require.NoError(t, os.WriteFile(docPath, []byte(broken), 0o600))
+
+			out := t.TempDir()
+			compDir := filepath.Join(out, filepath.FromSlash(contribcheck.ComponentDir))
+			marker := filepath.Join(compDir, "existing.txt")
+			require.NoError(t, os.MkdirAll(compDir, 0o755))
+			require.NoError(t, os.WriteFile(marker, []byte("preserve-me"), 0o600))
+
+			err = runStage(stageOptions{
+				repoDir:        fakeRepo,
+				pr:             1,
+				outDir:         out,
+				libraryVersion: contribcheck.LibraryVersion,
+				chlogOut:       filepath.Join(out, ".chloggen", "pr.yaml"),
+				issueNumber:    "12345",
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "### Changelog entry")
+
+			got, readErr := os.ReadFile(marker)
+			require.NoError(t, readErr, "existing component files must not be deleted when changelog extraction fails")
+			assert.Equal(t, "preserve-me", string(got))
+		})
+	})
 }
 
 func TestExtractChangelogEntryHeadingBoundaryAndCommonMarkFences(t *testing.T) {
@@ -604,5 +759,128 @@ func TestExtractChangelogEntryHeadingBoundaryAndCommonMarkFences(t *testing.T) {
 		got, err := extractChangelogEntry(md, 1, "888")
 		require.NoError(t, err)
 		assert.Equal(t, "component: right_yml\nissues: [888]\n", got)
+	})
+
+	t.Run("rejects punctuated PR heading suffixes", func(t *testing.T) {
+		for _, heading := range []string{
+			"## Pull request 1.2: sub-phase",
+			"## Pull request 1-alpha: preview",
+			"## Pull request 1/2: split",
+		} {
+			t.Run(heading, func(t *testing.T) {
+				md := strings.Join([]string{
+					heading,
+					"",
+					"### Changelog entry",
+					"",
+					"```yaml",
+					"component: wrong_heading",
+					"```",
+					"",
+					"## Pull request 1: real section",
+					"",
+					"### Changelog entry",
+					"",
+					"```yaml",
+					"component: right_pr1",
+					"issues: [<donation-issue>]",
+					"```",
+				}, "\n")
+
+				got, err := extractChangelogEntry(md, 1, "555")
+				require.NoError(t, err)
+				assert.Equal(t, "component: right_pr1\nissues: [555]\n", got)
+			})
+		}
+	})
+
+	t.Run("stops section scans on H1 and tab-delimited ATX headings", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			md      string
+			wantErr string
+		}{
+			{
+				name: "H1 terminates PR section before changelog heading",
+				md: strings.Join([]string{
+					"## Pull request 1",
+					"",
+					"# Next top-level section",
+					"",
+					"### Changelog entry",
+					"",
+					"```yaml",
+					"component: leaked_across_h1",
+					"```",
+				}, "\n"),
+				wantErr: "could not find ### Changelog entry",
+			},
+			{
+				name: "tab-delimited H2 terminates PR section before changelog heading",
+				md: strings.Join([]string{
+					"## Pull request 1",
+					"",
+					"##\tNext section",
+					"",
+					"### Changelog entry",
+					"",
+					"```yaml",
+					"component: leaked_across_tab_h2",
+					"```",
+				}, "\n"),
+				wantErr: "could not find ### Changelog entry",
+			},
+			{
+				name: "H1 terminates changelog section before yaml fence",
+				md: strings.Join([]string{
+					"## Pull request 1",
+					"",
+					"### Changelog entry",
+					"",
+					"# Next top-level section",
+					"",
+					"```yaml",
+					"component: leaked_yaml_across_h1",
+					"```",
+				}, "\n"),
+				wantErr: "could not find yaml code fence",
+			},
+			{
+				name: "tab-delimited H3 terminates changelog section before yaml fence",
+				md: strings.Join([]string{
+					"## Pull request 1",
+					"",
+					"### Changelog entry",
+					"",
+					"###\tGates",
+					"",
+					"```yaml",
+					"component: leaked_yaml_across_tab_h3",
+					"```",
+				}, "\n"),
+				wantErr: "could not find yaml code fence",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := extractChangelogEntry(tc.md, 1, "999")
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			})
+		}
+
+		// Verify YAML comments inside the changelog fence are preserved.
+		mdWithComment := strings.Join([]string{
+			"## Pull request 1",
+			"",
+			"### Changelog entry",
+			"",
+			"```yaml",
+			"# comment inside yaml fence",
+			"issues: [<donation-issue>]",
+			"```",
+		}, "\n")
+		got, err := extractChangelogEntry(mdWithComment, 1, "321")
+		require.NoError(t, err)
+		assert.Equal(t, "# comment inside yaml fence\nissues: [321]\n", got)
 	})
 }

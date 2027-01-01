@@ -119,6 +119,19 @@ func runStage(opts stageOptions) error {
 		tree["go.mod"] = []byte(updated)
 	}
 
+	var chlogEntry string
+	if strings.TrimSpace(opts.chlogOut) != "" {
+		rawDoc, ok := docBodies[opts.pr]
+		if !ok {
+			return fmt.Errorf("no staging document mapped for PR %d", opts.pr)
+		}
+		var chErr error
+		chlogEntry, chErr = extractChangelogEntry(string(rawDoc), opts.pr, opts.issueNumber)
+		if chErr != nil {
+			return chErr
+		}
+	}
+
 	compDir := filepath.Join(outAbs, filepath.FromSlash(contribcheck.ComponentDir))
 	if err := cleanComponentDir(outAbs, compDir, repoAbs, opts.localRepoDir); err != nil {
 		return err
@@ -128,18 +141,10 @@ func runStage(opts stageOptions) error {
 	}
 
 	if strings.TrimSpace(opts.chlogOut) != "" {
-		rawDoc, ok := docBodies[opts.pr]
-		if !ok {
-			return fmt.Errorf("no staging document mapped for PR %d", opts.pr)
-		}
-		entry, chErr := extractChangelogEntry(string(rawDoc), opts.pr, opts.issueNumber)
-		if chErr != nil {
-			return chErr
-		}
 		if mkErr := os.MkdirAll(filepath.Dir(opts.chlogOut), 0o755); mkErr != nil {
 			return fmt.Errorf("mkdir %s: %w", filepath.Dir(opts.chlogOut), mkErr)
 		}
-		if wErr := os.WriteFile(opts.chlogOut, []byte(entry), 0o644); wErr != nil {
+		if wErr := os.WriteFile(opts.chlogOut, []byte(chlogEntry), 0o644); wErr != nil {
 			return fmt.Errorf("write %s: %w", opts.chlogOut, wErr)
 		}
 	}
@@ -200,6 +205,8 @@ func needsGoModQuote(s string) bool {
 	return false
 }
 
+var evalSymlinksFn = filepath.EvalSymlinks
+
 func cleanComponentDir(outAbs, compDir, repoAbs, localRepoDir string) error {
 	rel, err := filepath.Rel(outAbs, compDir)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
@@ -219,27 +226,32 @@ func cleanComponentDir(outAbs, compDir, repoAbs, localRepoDir string) error {
 		}
 	}
 
-	evalRepo, repoEvalErr := evalPathOrAncestor(repoAbs)
+	evalRepo, err := evalPathOrAncestor(repoAbs)
+	if err != nil {
+		return fmt.Errorf("resolve repo path %s: %w", repoAbs, err)
+	}
 	var evalLocal string
-	var localEvalErr error
 	if absLocal != "" {
-		evalLocal, localEvalErr = evalPathOrAncestor(absLocal)
+		evalLocal, err = evalPathOrAncestor(absLocal)
+		if err != nil {
+			return fmt.Errorf("resolve local-repo path %s: %w", absLocal, err)
+		}
 	}
 
 	// Resolve symlinks on outAbs (or its nearest existing ancestor) before the
-	// os.ErrNotExist early return below so a symlinked --out pointing into
-	// --repo or --local-repo is rejected on first run before WriteTree runs.
-	if evalOut, outEvalErr := evalPathOrAncestor(outAbs); outEvalErr == nil {
-		evalComp := filepath.Join(evalOut, rel)
-		if repoEvalErr == nil {
-			if err := checkNoResolvedOverlap(compDir, evalComp, repoAbs, evalRepo, "repo"); err != nil {
-				return err
-			}
-		}
-		if absLocal != "" && localEvalErr == nil {
-			if err := checkNoResolvedOverlap(compDir, evalComp, absLocal, evalLocal, "local-repo"); err != nil {
-				return err
-			}
+	// os.ErrNotExist early return below so a symlinked or dangling --out
+	// pointing into --repo or --local-repo fails closed before WriteTree runs.
+	evalOut, err := evalPathOrAncestor(outAbs)
+	if err != nil {
+		return fmt.Errorf("resolve out path %s: %w", outAbs, err)
+	}
+	evalCompFromOut := filepath.Join(evalOut, rel)
+	if err := checkNoResolvedOverlap(compDir, evalCompFromOut, repoAbs, evalRepo, "repo"); err != nil {
+		return err
+	}
+	if absLocal != "" {
+		if err := checkNoResolvedOverlap(compDir, evalCompFromOut, absLocal, evalLocal, "local-repo"); err != nil {
+			return err
 		}
 	}
 
@@ -261,16 +273,16 @@ func cleanComponentDir(outAbs, compDir, repoAbs, localRepoDir string) error {
 		}
 	}
 
-	if evalComp, evalErr := filepath.EvalSymlinks(compDir); evalErr == nil {
-		if repoEvalErr == nil {
-			if err := checkNoResolvedOverlap(compDir, evalComp, repoAbs, evalRepo, "repo"); err != nil {
-				return err
-			}
-		}
-		if absLocal != "" && localEvalErr == nil {
-			if err := checkNoResolvedOverlap(compDir, evalComp, absLocal, evalLocal, "local-repo"); err != nil {
-				return err
-			}
+	evalComp, evalErr := evalSymlinksFn(compDir)
+	if evalErr != nil {
+		return fmt.Errorf("resolve component directory %s: %w", compDir, evalErr)
+	}
+	if err := checkNoResolvedOverlap(compDir, evalComp, repoAbs, evalRepo, "repo"); err != nil {
+		return err
+	}
+	if absLocal != "" {
+		if err := checkNoResolvedOverlap(compDir, evalComp, absLocal, evalLocal, "local-repo"); err != nil {
+			return err
 		}
 	}
 
@@ -304,7 +316,7 @@ func evalPathOrAncestor(path string) (string, error) {
 	cur := filepath.Clean(path)
 	var tail []string
 	for {
-		resolved, err := filepath.EvalSymlinks(cur)
+		resolved, err := evalSymlinksFn(cur)
 		if err == nil {
 			for i := len(tail) - 1; i >= 0; i-- {
 				resolved = filepath.Join(resolved, tail[i])
@@ -313,6 +325,9 @@ func evalPathOrAncestor(path string) (string, error) {
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return "", err
+		}
+		if info, lerr := os.Lstat(cur); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("dangling symlink %s: %w", cur, err)
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -362,7 +377,7 @@ func extractChangelogEntry(markdown string, pr int, issue string) (string, error
 			continue
 		}
 		if rest, ok := stripCommonMarkIndent(lines[i]); ok {
-			if strings.HasPrefix(rest, "## ") {
+			if lvl := atxHeadingLevel(rest); lvl >= 1 && lvl <= 2 {
 				break
 			}
 			if strings.TrimSpace(rest) == "### Changelog entry" {
@@ -381,7 +396,7 @@ func extractChangelogEntry(markdown string, pr int, issue string) (string, error
 	fenceIndent := 0
 	for i := chlogHeader + 1; i < len(lines); i++ {
 		if rest, ok := stripCommonMarkIndent(lines[i]); ok {
-			if strings.HasPrefix(rest, "## ") || strings.HasPrefix(rest, "### ") {
+			if lvl := atxHeadingLevel(rest); lvl >= 1 && lvl <= 3 {
 				break
 			}
 		}
@@ -431,6 +446,26 @@ func trimLeadingSpaces(line string, maxSpaces int) string {
 	return line[n:]
 }
 
+// atxHeadingLevel returns the CommonMark ATX heading level (1-6) of a line
+// whose leading 0-3 indentation spaces have already been stripped, or 0 if the
+// line is not an ATX heading.
+func atxHeadingLevel(rest string) int {
+	n := 0
+	for n < len(rest) && rest[n] == '#' {
+		n++
+		if n > 6 {
+			return 0
+		}
+	}
+	if n == 0 {
+		return 0
+	}
+	if len(rest) == n || rest[n] == ' ' || rest[n] == '\t' {
+		return n
+	}
+	return 0
+}
+
 func matchesPRHeading(line string, pr int) bool {
 	rest, ok := stripCommonMarkIndent(line)
 	if !ok {
@@ -444,11 +479,14 @@ func matchesPRHeading(line string, pr int) bool {
 	if suffix == "" {
 		return true
 	}
-	return !isHeadingWordByte(suffix[0])
+	return !isPRHeadingContinuationByte(suffix[0])
 }
 
-func isHeadingWordByte(b byte) bool {
-	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+func isPRHeadingContinuationByte(b byte) bool {
+	return (b >= '0' && b <= '9') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		b == '_' || b == '.' || b == '-' || b == '/'
 }
 
 func isYAMLFenceInfo(info string) bool {
