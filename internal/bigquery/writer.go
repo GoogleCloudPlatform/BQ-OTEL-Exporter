@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"strings"
 	"sync"
@@ -1166,7 +1167,7 @@ func (w *Writer) trackResult(
 
 		resp, rerr := res.FullResponse(ctx)
 		release()
-		if rerr == nil {
+		if rerr == nil && len(resp.GetRowErrors()) == 0 {
 			// A late acknowledgement still proves the stream works.
 			w.noteRecreateSuccess()
 			if updated := resp.GetUpdatedSchema(); updated != nil {
@@ -3196,16 +3197,37 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 		p.pollReady(w.now)
 		pollInflightReady(inflight, w.now)
 		elapsed := p.ackDuration(w.now)
-		if rerr != nil {
-			// Row errors arrive alongside the error; the whole request is not
-			// appended when any row in it fails.
-			rowErrs := extractRowErrorsFromResponse(resp, p.start)
-			if len(rowErrs) > 0 {
-				w.finishResult(p.slot, p.gen, p.reqBytes, elapsed)
-				out.RowErrors = append(out.RowErrors, rowErrs...)
-				return
+		// Row errors normally arrive alongside rerr, and the whole sub-request
+		// is not appended when any row in it fails. Check resp.GetRowErrors()
+		// even if a malformed backend omitted rerr so rejected rows are never
+		// falsely acknowledged, and fail the sub-request with a protocol error
+		// whenever any RowError entry is nil or out of [0, p.count).
+		rowErrs, invalidRowErrs := extractRowErrorsFromResponse(resp, p.start, p.count)
+		if invalidRowErrs > 0 {
+			rerr = &rowErrorProtocolError{
+				cause:   rerr,
+				invalid: invalidRowErrs,
+				count:   p.count,
 			}
+		} else if len(rowErrs) > 0 {
+			w.finishResult(p.slot, p.gen, p.reqBytes, elapsed)
+			out.RowErrors = append(out.RowErrors, rowErrs...)
+			return
+		}
+		if rerr != nil {
 			v, attemptEnded, siblingTeardown, shouldRetire := w.classifyFailure(ctx, rerr, p.slot, p.gen, p.req, true)
+			if invalidRowErrs > 0 && !attemptEnded && !siblingTeardown && v.Class != Uncertain {
+				var epoch uint64
+				if p.gen != nil {
+					epoch = p.gen.recreateEpoch
+				}
+				v, shouldRetire = w.governRecreate(Verdict{
+					Class:          Retryable,
+					Owner:          OwnerExporterHelper,
+					Label:          LabelInternal,
+					StreamRecreate: true,
+				}, epoch)
+			}
 			if siblingTeardown {
 				// A stream answers its requests in the order they were sent,
 				// so a request still unanswered when another of the batch drew
@@ -3222,8 +3244,10 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 				w.finishResult(p.slot, p.gen, p.reqBytes, elapsed)
 			}
 			if shouldRetire {
-				if _, ok := doomedVerdict(p.gen); !ok && v.Class == Permanent && !v.StreamRecreate {
-					doomed = append(doomed, doomedStream{gen: p.gen, v: v})
+				if invalidRowErrs == 0 {
+					if _, ok := doomedVerdict(p.gen); !ok && v.Class == Permanent && !v.StreamRecreate {
+						doomed = append(doomed, doomedStream{gen: p.gen, v: v})
+					}
 				}
 				retire(p.slot, p.gen, v)
 			}
@@ -3472,25 +3496,83 @@ func isPostDispatchTeardown(err error) bool {
 	return ok && s.Code() == codes.Canceled
 }
 
+// rowErrorProtocolError wraps a malformed RowErrors payload from an
+// AppendRowsResponse. It preserves the underlying RPC error via Unwrap while
+// passing through only Uncertain or Canceled gRPC statuses and mapping all
+// other causes (permanent, stream-recreate, retryable, or nil) to
+// codes.Internal so status.Code aligns with the LabelInternal verdict.
+type rowErrorProtocolError struct {
+	cause   error
+	invalid int
+	count   int
+}
+
+func (e *rowErrorProtocolError) Error() string {
+	if e.cause != nil {
+		return fmt.Sprintf("bigquery writer: append response contained %d invalid row error(s) for %d-row sub-request: %v", e.invalid, e.count, e.cause)
+	}
+	return fmt.Sprintf("bigquery writer: append response contained %d invalid row error(s) for %d-row sub-request", e.invalid, e.count)
+}
+
+func (e *rowErrorProtocolError) Unwrap() error {
+	return e.cause
+}
+
+func (e *rowErrorProtocolError) GRPCStatus() *status.Status {
+	if e.cause != nil {
+		if s, ok := status.FromError(e.cause); ok {
+			if v := Classify(e.cause); v.Class == Uncertain || s.Code() == codes.Canceled {
+				return s
+			}
+		} else if errors.Is(e.cause, context.DeadlineExceeded) {
+			return status.New(codes.DeadlineExceeded, e.Error())
+		} else if errors.Is(e.cause, context.Canceled) {
+			return status.New(codes.Canceled, e.Error())
+		}
+	}
+	return status.New(codes.Internal, e.Error())
+}
+
 // extractRowErrorsFromResponse pulls per-row failures out of a response,
-// translating request-local indices into batch-local ones.
-func extractRowErrorsFromResponse(resp *storagepb.AppendRowsResponse, base int) []RowError {
+// translating request-local indices into batch-local ones. Every wire RowError
+// must be non-nil with 0 <= index < count; if any entry violates those bounds
+// (or base < 0, count <= 0, or base > math.MaxInt-count), it returns nil and
+// the count of invalid entries so the caller fails the entire sub-request
+// rather than trusting a corrupted row-error payload, overflowing batch
+// indices, or aliasing into another sub-request's rows.
+func extractRowErrorsFromResponse(resp *storagepb.AppendRowsResponse, base, count int) ([]RowError, int) {
 	if resp == nil {
-		return nil
+		return nil, 0
 	}
 	rowErrors := resp.GetRowErrors()
 	if len(rowErrors) == 0 {
-		return nil
+		return nil, 0
+	}
+	if base < 0 || count <= 0 || base > math.MaxInt-count {
+		return nil, len(rowErrors)
 	}
 	out := make([]RowError, 0, len(rowErrors))
+	invalid := 0
 	for _, re := range rowErrors {
+		if re == nil {
+			invalid++
+			continue
+		}
+		idx := re.GetIndex()
+		if idx < 0 || idx >= int64(count) {
+			invalid++
+			continue
+		}
 		out = append(out, RowError{
-			Index:   int64(base) + re.GetIndex(),
+			Index:   int64(base) + idx,
 			Code:    re.GetCode().String(),
 			Message: re.GetMessage(),
 		})
 	}
-	return out
+	if invalid > 0 {
+		return nil, invalid
+	}
+	return out, 0
 }
 
 func (w *Writer) observeUpdatedSchema(gen *streamGeneration, updated *storagepb.TableSchema) {
