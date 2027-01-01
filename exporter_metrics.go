@@ -135,7 +135,9 @@ func (e *metricsExporter) pushMetricBatch(ctx context.Context, md pmetric.Metric
 		// twice, and the unredacted retry payload is left alone.
 		mdForPeers = opts.Redactor.CloneMetrics(md)
 	}
-	retry := transform.PreserveMetricOrdinalPeersForContract(mdForPeers, candidates, decision.retryableIndices, e.opts)
+	peerOpts := e.opts
+	peerOpts.Redactor = nil
+	retry := transform.PreserveMetricOrdinalPeersForContract(mdForPeers, candidates, decision.retryableIndices, peerOpts)
 	return consumererror.NewMetrics(decision.err, transform.SelectMetricsWithMaxDepth(md, retry, e.opts.Limits.MaxNestingDepth))
 }
 

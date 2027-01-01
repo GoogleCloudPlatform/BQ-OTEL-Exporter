@@ -211,6 +211,14 @@ type EligiblePayloadOffloader interface {
 	HasEligibleLog(lr plog.LogRecord, resource pcommon.Resource, scope pcommon.InstrumentationScope) bool
 }
 
+// PostOffloadValueSizePredictor is an optional read-only PayloadOffloader
+// extension that predicts, without performing any storage I/O or mutation,
+// whether a single scalar leaf value would be offloaded for signal and the
+// exact byte length of the placeholder string that would replace it.
+type PostOffloadValueSizePredictor interface {
+	PredictOffloadedValueLen(signal string, v pcommon.Value) (placeholderLen int, offloaded bool)
+}
+
 // ConcurrentPayloadOffloader is an optional interface implemented by
 // PayloadOffloader implementations that support concurrent batch offloading.
 type ConcurrentPayloadOffloader interface {
@@ -888,7 +896,7 @@ func buildEnvelopeSpanPlan(ctx context.Context, td ptrace.Traces, opts Options, 
 	for rIdx := 0; rIdx < numRes; rIdx++ {
 		rs := td.ResourceSpans().At(rIdx)
 		resource := rs.Resource()
-		resPreBad := checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", false)
+		resPreBad := checkEnvelopeResourcePreOffload(opts, resource)
 		plan.res[rIdx] = envResPlan{
 			preBad: resPreBad,
 			effRes: resource,
@@ -1171,7 +1179,7 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 		resource := rs.Resource()
 		var resPreBad *Violation
 		if pre == nil {
-			resPreBad = checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", false)
+			resPreBad = checkEnvelopeResourcePreOffload(opts, resource)
 		}
 		var res encodedBag
 		var resTrunc bool
@@ -1430,7 +1438,7 @@ func preOffloadSpans(ctx context.Context, td ptrace.Traces, opts Options, conc i
 	idx := -1
 	for _, rs := range td.ResourceSpans().All() {
 		resource := rs.Resource()
-		resPreBad := checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", false)
+		resPreBad := checkEnvelopeResourcePreOffload(opts, resource)
 		for _, ss := range rs.ScopeSpans().All() {
 			scope := ss.Scope()
 			var scopePreBad *Violation
@@ -1786,7 +1794,7 @@ func buildEnvelopeLogPlan(ctx context.Context, ld plog.Logs, opts Options, envOf
 	for rIdx := 0; rIdx < numRes; rIdx++ {
 		rl := ld.ResourceLogs().At(rIdx)
 		resource := rl.Resource()
-		resPreBad := checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", false)
+		resPreBad := checkEnvelopeResourcePreOffload(opts, resource)
 		plan.res[rIdx] = envResPlan{
 			preBad: resPreBad,
 			effRes: resource,
@@ -1805,7 +1813,11 @@ func buildEnvelopeLogPlan(ctx context.Context, ld plog.Logs, opts Options, envOf
 			}
 			for cLocal := 0; cLocal < sl.LogRecords().Len(); cLocal++ {
 				lr := sl.LogRecords().At(cLocal)
-				if bad := checkLogWithEnvelope(lr, resPreBad, scopePreBad, opts.Limits, false); bad != nil {
+				bad := checkLogWithEnvelope(lr, resPreBad, scopePreBad, opts.Limits, false)
+				if bad == nil {
+					bad = checkDerivedLogColumns(lr, opts, opts.Limits)
+				}
+				if bad != nil {
 					plan.children[idx].preBad = bad
 				} else {
 					plan.res[rIdx].hasValidChild = true
@@ -2088,7 +2100,7 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 		resource := rl.Resource()
 		var resPreBad *Violation
 		if pre == nil {
-			resPreBad = checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", false)
+			resPreBad = checkEnvelopeResourcePreOffload(opts, resource)
 		}
 		var res encodedBag
 		var resTrunc bool
@@ -2240,6 +2252,9 @@ func prepareLog(
 		attempted, preBad, workLR, workRes, workScope, report, offloadErr = p.attempted, p.preBad, p.workLR, p.workRes, p.workScope, p.report, p.err
 	} else {
 		preBad = checkLogWithEnvelope(lr, env.resPreBad, env.scopePreBad, opts.Limits, false)
+		if preBad == nil {
+			preBad = checkDerivedLogColumns(lr, opts, opts.Limits)
+		}
 		if preBad == nil && (!deps.hasEligChecker || deps.eligChecker.HasEligibleLog(lr, env.resource, env.scope)) {
 			attempted = true
 			workLR = cloneLogRecordForOffload(lr)
@@ -2313,7 +2328,7 @@ func preOffloadLogs(ctx context.Context, ld plog.Logs, opts Options, conc int) [
 	idx := -1
 	for _, rl := range ld.ResourceLogs().All() {
 		resource := rl.Resource()
-		resPreBad := checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", false)
+		resPreBad := checkEnvelopeResourcePreOffload(opts, resource)
 		for _, sl := range rl.ScopeLogs().All() {
 			scope := sl.Scope()
 			var scopePreBad *Violation
@@ -2322,7 +2337,11 @@ func preOffloadLogs(ctx context.Context, ld plog.Logs, opts Options, conc int) [
 			}
 			for _, lr := range sl.LogRecords().All() {
 				idx++
-				if bad := checkLogWithEnvelope(lr, resPreBad, scopePreBad, opts.Limits, false); bad != nil {
+				bad := checkLogWithEnvelope(lr, resPreBad, scopePreBad, opts.Limits, false)
+				if bad == nil {
+					bad = checkDerivedLogColumns(lr, opts, opts.Limits)
+				}
+				if bad != nil {
 					out[idx].preBad = bad
 					continue
 				}
@@ -2379,7 +2398,73 @@ func checkLogRecordMode(lr plog.LogRecord, l Limits, checkValueBytes bool) *Viol
 	if bad := l.checkMapMode(lr.Attributes(), "attributes", checkValueBytes); bad != nil {
 		return bad
 	}
-	return l.checkValueMode(lr.Body(), "body", 1, checkValueBytes)
+	if bad := l.checkValueMode(lr.Body(), "body", 1, checkValueBytes); bad != nil {
+		return bad
+	}
+	// Top-level event_name is never offloaded, so enforce MaxValueBytes in both
+	// pre-offload and post-offload checks after structural checks to avoid
+	// uploading payloads while preserving structural rejection reasons.
+	return l.checkStringBytes(lr.EventName(), "event_name")
+}
+
+// checkDerivedServiceName enforces MaxValueBytes on the inline top-level
+// service_name column, which is always extracted from pre-offload
+// resource.attributes["service.name"] and is never replaced by an offload
+// placeholder.
+func checkDerivedServiceName(res pcommon.Resource, l Limits) *Violation {
+	return l.checkStringBytes(stringAttr(res.Attributes(), serviceNameAttr), "service_name")
+}
+
+// checkEnvelopeResourcePreOffload runs pre-offload structural checks on
+// resource.attributes and then enforces MaxValueBytes on the inline derived
+// service_name column so oversized service.name values are rejected before any
+// payload upload under OnOversizeReject.
+func checkEnvelopeResourcePreOffload(opts Options, res pcommon.Resource) *Violation {
+	if bad := checkEnvelopeMap(opts, res.Attributes(), "resource.attributes", false); bad != nil {
+		return bad
+	}
+	return checkDerivedServiceName(res, opts.Limits)
+}
+
+// firstRawStringAttr returns the raw (pre-sanitization) first non-empty string
+// value among configured and wellKnown keys, mirroring firstStringAttr's
+// selection semantics while preserving raw byte length for checkStringBytes.
+func firstRawStringAttr(attrs pcommon.Map, configured string, wellKnown []string) string {
+	if configured != "" {
+		if raw := stringAttr(attrs, configured); raw != "" {
+			return raw
+		}
+	}
+	for _, key := range wellKnown {
+		if raw := stringAttr(attrs, key); raw != "" {
+			return raw
+		}
+	}
+	return ""
+}
+
+// checkDerivedLogColumns enforces MaxValueBytes on top-level log columns
+// extracted from pre-offload record attributes (insert_id, log_name, and
+// attribute-fallback event_name when lr.EventName() is empty). These columns
+// are emitted inline from the original record even when payload offloading
+// replaces the corresponding attributes in the JSON column.
+func checkDerivedLogColumns(lr plog.LogRecord, opts Options, l Limits) *Violation {
+	if l.truncateOversize() {
+		return nil
+	}
+	attrs := lr.Attributes()
+	if bad := l.checkStringBytes(firstRawStringAttr(attrs, opts.InsertIDAttribute, insertIDAttrs), "insert_id"); bad != nil {
+		return bad
+	}
+	if bad := l.checkStringBytes(firstRawStringAttr(attrs, opts.LogNameAttribute, logNameAttrs), "log_name"); bad != nil {
+		return bad
+	}
+	if lr.EventName() == "" {
+		if bad := l.checkStringBytes(stringAttr(attrs, eventNameAttr), "event_name"); bad != nil {
+			return bad
+		}
+	}
+	return nil
 }
 
 // validateLog enforces the INT64 columns of the log contract before any row is
