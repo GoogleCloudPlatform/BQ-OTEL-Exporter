@@ -948,3 +948,91 @@ If your cluster pre-provisions a Kubernetes ServiceAccount named `<release>-sa`
 `serviceAccount.create: false` and leaving `serviceAccount.name` empty, set
 `serviceAccount.name: "<release>-sa"` explicitly before upgrading so pods keep
 using that ServiceAccount instead of falling back to `"default"`.
+
+### Live upgrade guards for PersistentVolumeClaim and ServiceAccount deletions
+
+Earlier chart revisions evaluated `persistence.enabled` and
+`serviceAccount.create` with raw Go template truthiness, so string values such
+as `--set-string persistence.enabled=false` or YAML `serviceAccount.create: "false"`
+evaluated as truthy and created release-owned `PersistentVolumeClaim/<release>-queue`
+or `ServiceAccount/<name>` resources. The chart now parses boolean flags
+strictly, so `"false"` evaluates as `false` and omits those manifests.
+
+To prevent accidental data loss or broken pod identity during live `helm upgrade`,
+`templates/pvc.yaml` and `templates/serviceaccount.yaml` inspect the cluster via
+Helm `lookup` whenever `.Release.IsUpgrade` is `true` and a release-owned PVC or
+ServiceAccount (`app.kubernetes.io/managed-by: Helm`, matching
+`meta.helm.sh/release-name` and `meta.helm.sh/release-namespace`) would be
+omitted without an exact `helm.sh/resource-policy: keep` annotation (case-sensitive,
+no surrounding whitespace).
+
+> **Offline rendering note:** Helm's `lookup` function only queries the cluster
+> during live `helm upgrade` and `helm upgrade --dry-run=server`. Offline
+> `helm template` and client-side `helm upgrade --dry-run` (or `--dry-run=client`)
+> receive an empty map from `lookup`, so these guards do not run in offline
+> GitOps rendering pipelines. Inspect live values and cluster resources before
+> syncing rendered manifests.
+
+When a guard blocks an upgrade:
+
+- **Keep a release-owned PVC (`<release>-queue`)**:
+  - Pass boolean `--set persistence.enabled=true` to keep Helm managing the PVC,
+    **or** annotate the PVC so Helm leaves it intact before retrying:
+    ```bash
+    kubectl annotate pvc <release>-queue -n <namespace> helm.sh/resource-policy=keep
+    ```
+  - When migrating to `persistence.existingClaim` or `persistentQueue.enabled=true`,
+    annotate `helm.sh/resource-policy=keep` first so Helm does not delete
+    `<release>-queue` during the transition.
+- **Intentionally remove a release-owned PVC (`<release>-queue`)**:
+  - Drain any buffered queue records first, then remove the PVC (or annotate
+    `helm.sh/resource-policy=keep` if you want to decommission it later) before
+    retrying `helm upgrade`:
+    ```bash
+    kubectl delete pvc <release>-queue -n <namespace>
+    ```
+- **Keep a release-owned ServiceAccount (`<release>-sa` or custom `serviceAccount.name`)**:
+  - Pass boolean `--set serviceAccount.create=true` to keep Helm managing the
+    ServiceAccount, **or** annotate it so Helm leaves it in place:
+    ```bash
+    kubectl annotate serviceaccount <sa-name> -n <namespace> helm.sh/resource-policy=keep
+    ```
+  - If you preserve `<release>-sa` with `serviceAccount.create=false` and
+    `serviceAccount.name` was previously empty, also pass
+    `--set serviceAccount.name=<release>-sa` so pods keep Workload Identity and
+    RBAC continuity instead of falling back to `"default"`.
+- **Intentionally remove a release-owned ServiceAccount or switch pods to `"default"`**:
+  - Confirm that the replacement ServiceAccount exists (or that `"default"` has
+    the required permissions) and run `kubectl delete serviceaccount <sa-name> -n <namespace>`
+    (or annotate `helm.sh/resource-policy=keep`) before retrying `helm upgrade`.
+
+### Audit string-encoded booleans before Helm upgrades
+
+Before running `helm upgrade` (especially with `--reuse-values`), inspect live
+release values to verify no boolean flags were stored as quoted strings
+(`"false"` or `"true"`):
+
+```bash
+helm get values <release> -n <namespace> --all
+```
+
+Normalize any string-encoded boolean values to real YAML booleans before
+upgrading. In addition to `persistence.enabled` and `serviceAccount.create`,
+strict boolean parsing also changes how string `"false"` is evaluated for:
+
+- **`persistentQueue.enabled`** *(workload kind cutover)*: string `"false"`
+  previously rendered a `StatefulSet`, headless `Service`, and per-pod
+  `volumeClaimTemplates`; it now renders a `Deployment`, which deletes the
+  `StatefulSet` and headless `Service` on upgrade. Set boolean
+  `persistentQueue.enabled: true` to stay on the `StatefulSet`, or drain
+  per-pod queues before cutting over to boolean `false`.
+- **Autoscaling flags**: `autoscaling.enabled`,
+  `autoscaling.admittedRateMetric.enabled`, `autoscaling.queueDepthMetric.enabled`,
+  and `autoscaling.queueAgeMetric.enabled`.
+- **ConfigMap exporter and queue toggles**: `bigquery.autoCreateDataset`,
+  `bigquery.autoCreateCompanionViews`, `bigquery.autoCreateAllowUnprunableViews`,
+  `bigquery.autoCreateSearchIndexes`,
+  `bigquery.{traces,logs,metrics}.requirePartitionFilter`, `quarantine.enabled`,
+  `quarantine.metadataOnly`, `quarantine.requirePartitionFilter`,
+  `redaction.enabled`, `redaction.disableDefaultKeys`,
+  `redaction.redactLogBody`, and `sendingQueue.batch.enabled`.

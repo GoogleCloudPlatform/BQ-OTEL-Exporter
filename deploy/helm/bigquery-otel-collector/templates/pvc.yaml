@@ -32,6 +32,12 @@
 {{- end -}}
 {{- end -}}
 {{- $createClaim := and $persistenceEnabled (not $persistentQueueEnabled) (not $persistence.existingClaim) -}}
+{{- if not $createClaim -}}
+{{- $pvcName := printf "%s-queue" .Release.Name -}}
+{{- if eq (include "bigquery-otel-collector.releaseOwnedUnkeptResource" (dict "root" . "apiVersion" "v1" "kind" "PersistentVolumeClaim" "name" $pvcName)) "true" -}}
+{{- fail (printf "refusing Helm upgrade that would delete release-owned PersistentVolumeClaim %q in namespace %q and destroy any buffered queue records; to keep the PVC, set boolean persistence.enabled=true or run `kubectl annotate pvc %s -n %s helm.sh/resource-policy=keep` (when switching to persistence.existingClaim or persistentQueue.enabled=true, annotate keep first); to remove it intentionally, drain buffered queue records and run `kubectl delete pvc %s -n %s` (or annotate keep) before retrying `helm upgrade`" $pvcName .Release.Namespace $pvcName .Release.Namespace $pvcName .Release.Namespace) -}}
+{{- end -}}
+{{- end -}}
 {{- if and $createClaim (not $persistence.accessModes) -}}
 {{- fail "persistence.accessModes must list at least one access mode (for example ReadWriteOnce) when persistence.enabled is true and persistence.existingClaim is empty" -}}
 {{- end -}}
