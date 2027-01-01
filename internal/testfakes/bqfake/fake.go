@@ -2586,6 +2586,9 @@ func (s *Server) CreditUncertainSubmittedKeys(table string, submitted *Submitted
 					creditTier1(ck, slot, tag)
 					if extra := submitted.multiTags[seqSlotKey{ck: ck, slot: slot}]; len(extra) > 0 {
 						for et := range extra {
+							if et == tag {
+								continue
+							}
 							creditTier1(ck, slot, et)
 						}
 					}
@@ -2597,6 +2600,9 @@ func (s *Server) CreditUncertainSubmittedKeys(table string, submitted *Submitted
 				creditTier1(ck, slot, tag)
 				if extra := submitted.multiTags[seqSlotKey{ck: ck, slot: slot}]; len(extra) > 0 {
 					for et := range extra {
+						if et == tag {
+							continue
+						}
 						creditTier1(ck, slot, et)
 					}
 				}
@@ -2939,12 +2945,6 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 		}
 
 		serialized := req.GetProtoRows().GetRows().GetSerializedRows()
-		var batchKey [32]byte
-		batchKeyComputed := false
-		if s.hasPeriodicFaults.Load() {
-			batchKey = hashSerializedRowsWithDesc(streamDesc, serialized, ignoreFields)
-			batchKeyComputed = true
-		}
 
 		s.mu.Lock()
 		s.requests++
@@ -2952,11 +2952,6 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 		if tableDesc == nil && streamBareTable != "" {
 			tableDesc = s.descriptors[streamBareTable]
 		}
-		discardRows := s.discardRows
-		trackUnique := s.trackUniqueAcked
-		beforeCommit := s.beforeCommitHook
-		onRowCommitted := s.onRowCommitted
-		fault := s.popMatchingFaultWithDescLocked(streamTable, streamDesc, batchKey, batchKeyComputed, serialized, ignoreFields)
 		s.mu.Unlock()
 
 		if md, ok := metadata.FromIncomingContext(srv.Context()); ok {
@@ -3001,6 +2996,21 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 				continue
 			}
 		}
+
+		var batchKey [32]byte
+		batchKeyComputed := false
+		if s.hasPeriodicFaults.Load() {
+			batchKey = hashSerializedRowsWithDesc(streamDesc, serialized, ignoreFields)
+			batchKeyComputed = true
+		}
+
+		s.mu.Lock()
+		discardRows := s.discardRows
+		trackUnique := s.trackUniqueAcked
+		beforeCommit := s.beforeCommitHook
+		onRowCommitted := s.onRowCommitted
+		fault := s.popMatchingFaultWithDescLocked(streamTable, streamDesc, batchKey, batchKeyComputed, serialized, ignoreFields)
+		s.mu.Unlock()
 
 		switch fault.Mode {
 		case FaultStreamClosed:
