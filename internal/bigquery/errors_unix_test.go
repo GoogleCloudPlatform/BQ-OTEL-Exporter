@@ -72,6 +72,69 @@ func TestClassifyClientErrorUnixPathAndSocketErrnos(t *testing.T) {
 		}
 	})
 
+	netMountDisconnectErrnos := []struct {
+		name  string
+		errno syscall.Errno
+	}{
+		{name: "ENOTCONN", errno: syscall.ENOTCONN},
+		{name: "EHOSTUNREACH", errno: syscall.EHOSTUNREACH},
+		{name: "ECONNRESET", errno: syscall.ECONNRESET},
+	}
+	for _, tc := range netMountDisconnectErrnos {
+		t.Run("path_error_netmount_"+tc.name+"_retryable", func(t *testing.T) {
+			if IsTransientPathErrno(tc.errno) {
+				t.Fatalf("IsTransientPathErrno(%v) = true, want false (socket errno stays scoped)", tc.errno)
+			}
+			if !IsTransientSocketErrno(tc.errno) {
+				t.Fatalf("IsTransientSocketErrno(%v) = false, want true", tc.errno)
+			}
+			direct := &fs.PathError{Op: "open", Path: "/mnt/nfs/bq-sa.json", Err: tc.errno}
+			if !IsTransientPathError(direct) {
+				t.Fatalf("IsTransientPathError(%v) = false, want true", direct)
+			}
+			if got := ClassifyClientError(direct); got != retryableUnavailable {
+				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", direct, got, retryableUnavailable)
+			}
+
+			syscallWrapped := &fs.PathError{Op: "read", Path: "/mnt/nfs/bq-sa.json", Err: os.NewSyscallError("read", tc.errno)}
+			if !IsTransientPathError(syscallWrapped) {
+				t.Fatalf("IsTransientPathError(%v) = false, want true", syscallWrapped)
+			}
+			if got := ClassifyClientError(syscallWrapped); got != retryableUnavailable {
+				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", syscallWrapped, got, retryableUnavailable)
+			}
+
+			urlWrapped := &url.Error{
+				Op:  "Post",
+				URL: "https://oauth2.googleapis.com/token",
+				Err: fmt.Errorf("reading credentials file: %w", direct),
+			}
+			if got := ClassifyClientError(urlWrapped); got != retryableUnavailable {
+				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", urlWrapped, got, retryableUnavailable)
+			}
+
+			permENOENT := &fs.PathError{Op: "open", Path: "/bad/creds.json", Err: syscall.ENOENT}
+			for _, joined := range []error{
+				errors.Join(permENOENT, direct),
+				errors.Join(direct, permENOENT),
+			} {
+				if got := ClassifyClientError(joined); got != retryableUnavailable {
+					t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", joined, got, retryableUnavailable)
+				}
+			}
+		})
+	}
+
+	t.Run("bare_enotconn_retryable_connection", func(t *testing.T) {
+		if !IsTransientSocketErrno(syscall.ENOTCONN) {
+			t.Fatal("IsTransientSocketErrno(ENOTCONN) = false, want true")
+		}
+		err := fmt.Errorf("socket read: %w", syscall.ENOTCONN)
+		if got := ClassifyClientError(err); got != retryableConnection {
+			t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", err, got, retryableConnection)
+		}
+	})
+
 	for _, tc := range []struct {
 		name  string
 		errno syscall.Errno
@@ -86,7 +149,13 @@ func TestClassifyClientErrorUnixPathAndSocketErrnos(t *testing.T) {
 			if IsTransientPathErrno(tc.errno) {
 				t.Fatalf("IsTransientPathErrno(%v) = true, want false", tc.errno)
 			}
+			if IsTransientSocketErrno(tc.errno) {
+				t.Fatalf("IsTransientSocketErrno(%v) = true, want false", tc.errno)
+			}
 			err := &fs.PathError{Op: "open", Path: "/etc/otel/bq-sa.json", Err: tc.errno}
+			if IsTransientPathError(err) {
+				t.Fatalf("IsTransientPathError(%v) = true, want false", err)
+			}
 			if got := ClassifyClientError(err); got != permanentAuth {
 				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", err, got, permanentAuth)
 			}
