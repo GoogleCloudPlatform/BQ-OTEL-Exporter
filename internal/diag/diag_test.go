@@ -36,14 +36,20 @@ func TestSanitizeDropsTelemetryContent(t *testing.T) {
 
 // Sanitizing must still leave something useful: the column names involved.
 func TestSanitizeKeepsColumnNames(t *testing.T) {
-	got := SanitizeFieldPath("Invalid value for field object_refs in row")
-	if got != "object_refs" {
-		t.Fatalf("got %q, want object_refs", got)
+	for msg, want := range map[string]string{
+		"Invalid value for field object_refs in row": "object_refs",
+		"Invalid value for field is_truncated":       "is_truncated",
+		"Field is_truncated does not exist":          "is_truncated",
+	} {
+		if got := SanitizeFieldPath(msg); got != want {
+			t.Errorf("SanitizeFieldPath(%q) = %q, want %q", msg, got, want)
+		}
 	}
 }
 
-// The allowlist must track the table contracts exactly: a missing name would
-// drop a location an operator needs, and an extra one is a name no column has.
+// The allowlist must track the table contracts across every supported schema
+// contract generation: a missing name would drop a location an operator needs,
+// and an extra one is a name no column has.
 func TestKnownFieldTokensMatchTheContract(t *testing.T) {
 	want := map[string]bool{}
 	var walk func([]*storagepb.TableFieldSchema)
@@ -53,10 +59,25 @@ func TestKnownFieldTokensMatchTheContract(t *testing.T) {
 			walk(f.GetFields())
 		}
 	}
-	walk(schema.SpansTableSchema().GetFields())
-	walk(schema.LogsTableSchema().GetFields())
-	walk(schema.MetricsTableSchema().GetFields())
-	walk(schema.QuarantineTableSchema().GetFields())
+	var sawV1, sawV1_1 bool
+	for c := schema.Contract(0); ; c++ {
+		if _, _, _, _, ok := c.VersionCoordinates(); !ok {
+			break
+		}
+		if c == schema.ContractV1 {
+			sawV1 = true
+		}
+		if c == schema.ContractV1_1 {
+			sawV1_1 = true
+		}
+		walk(schema.SpansTableSchemaForContract(c).GetFields())
+		walk(schema.LogsTableSchemaForContract(c).GetFields())
+		walk(schema.MetricsTableSchemaForContract(c).GetFields())
+		walk(schema.QuarantineTableSchemaForContract(c).GetFields())
+	}
+	if !sawV1 || !sawV1_1 {
+		t.Fatalf("contract walk missed expected generations: sawV1=%v sawV1_1=%v", sawV1, sawV1_1)
+	}
 
 	for name := range want {
 		if !knownFieldTokens[name] {
