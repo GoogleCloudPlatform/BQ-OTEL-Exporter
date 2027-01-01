@@ -623,3 +623,211 @@ Returns path or "".
 {{- $keyFile -}}
 {{- end -}}
 {{- end -}}
+
+{{- /*
+Parse and format an integer value as canonical base-10 decimal text without
+scientific notation. Accepts native signed/unsigned integers, finite whole-
+valued float32/float64 numbers, and whole-valued decimal or scientific-notation
+strings (such as Helm `--set` / `--set-string` values "1e7", "30.0", "0", or
+"-5"). Fails closed with an error naming `.name` on nil, booleans, maps/slices,
+whitespace-only or malformed strings (such as "30d"), octal-ambiguous leading-
+zero integer mantissas (such as "09" or "030"), non-finite or fractional values
+(such as 30.5 or "1e-1"), and values outside signed 64-bit integer range.
+*/ -}}
+{{- define "bigquery-otel-collector.intValue" -}}
+{{- $name := .name -}}
+{{- $val := .value -}}
+{{- if eq (printf "%T" $val) "<nil>" -}}
+{{- fail (printf "%s must be an integer (got <nil>)" $name) -}}
+{{- else if or (kindIs "int" $val) (kindIs "int8" $val) (kindIs "int16" $val) (kindIs "int32" $val) (kindIs "int64" $val) -}}
+{{- printf "%d" $val -}}
+{{- else if or (kindIs "uint" $val) (kindIs "uint8" $val) (kindIs "uint16" $val) (kindIs "uint32" $val) (kindIs "uint64" $val) -}}
+{{- $digits := printf "%d" $val -}}
+{{- if gt (len $digits) 19 -}}
+{{- fail (printf "%s (%s) is out of 64-bit integer range" $name $digits) -}}
+{{- else if eq (len $digits) 19 -}}
+{{- if gt $digits "9223372036854775807" -}}
+{{- fail (printf "%s (%s) is out of 64-bit integer range" $name $digits) -}}
+{{- end -}}
+{{- end -}}
+{{- $digits -}}
+{{- else if or (kindIs "float32" $val) (kindIs "float64" $val) -}}
+{{- $rawF := printf "%v" $val -}}
+{{- if regexMatch "(?i)nan|inf" $rawF -}}
+{{- fail (printf "%s (%s) must be a finite integer" $name $rawF) -}}
+{{- end -}}
+{{- $fu := regexReplaceAll "^[+-]" $rawF "" -}}
+{{- $fMant := regexReplaceAll "[eE].*$" $fu "" -}}
+{{- $fFrac := "" -}}
+{{- if contains "." $fMant -}}
+{{- $fFrac = regexReplaceAll "0+$" (regexReplaceAll "^[^.]*\\." $fMant "") "" -}}
+{{- end -}}
+{{- if regexMatch "[eE]" $fu -}}
+{{- $fExpStr := regexReplaceAll "^.*[eE]" $fu "" -}}
+{{- $fExpNeg := regexMatch "^-" $fExpStr -}}
+{{- $fExpMag := regexReplaceAll "^[+-]?0*" $fExpStr "" -}}
+{{- if $fExpNeg -}}
+{{- if ne $fExpMag "" -}}
+{{- fail (printf "%s (%s) must be a whole integer without a fractional part" $name $rawF) -}}
+{{- end -}}
+{{- else if ne $fExpMag "" -}}
+{{- if lt (int $fExpMag) (len $fFrac) -}}
+{{- fail (printf "%s (%s) must be a whole integer without a fractional part" $name $rawF) -}}
+{{- end -}}
+{{- else if ne $fFrac "" -}}
+{{- fail (printf "%s (%s) must be a whole integer without a fractional part" $name $rawF) -}}
+{{- end -}}
+{{- else if ne $fFrac "" -}}
+{{- fail (printf "%s (%s) must be a whole integer without a fractional part" $name $rawF) -}}
+{{- end -}}
+{{- $exact := printf "%.0f" $val -}}
+{{- if eq $exact "-0" -}}
+{{- $exact = "0" -}}
+{{- end -}}
+{{- $fNeg := regexMatch "^-" $exact -}}
+{{- $fDigits := regexReplaceAll "^-" $exact "" -}}
+{{- if gt (len $fDigits) 19 -}}
+{{- fail (printf "%s (%s) is out of 64-bit integer range" $name $rawF) -}}
+{{- else if eq (len $fDigits) 19 -}}
+{{- $maxMag := "9223372036854775807" -}}
+{{- if $fNeg -}}
+{{- $maxMag = "9223372036854775808" -}}
+{{- end -}}
+{{- if gt $fDigits $maxMag -}}
+{{- fail (printf "%s (%s) is out of 64-bit integer range" $name $rawF) -}}
+{{- end -}}
+{{- end -}}
+{{- $exact -}}
+{{- else if kindIs "string" $val -}}
+{{- $raw := trim $val -}}
+{{- if eq $raw "" -}}
+{{- fail (printf "%s (%q) must be an integer" $name $val) -}}
+{{- end -}}
+{{- if not (regexMatch "\\A[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?\\z" $raw) -}}
+{{- fail (printf "%s (%q) must be an integer" $name $val) -}}
+{{- end -}}
+{{- $neg := regexMatch "^-" $raw -}}
+{{- $u := regexReplaceAll "^[+-]" $raw "" -}}
+{{- $mant := regexReplaceAll "[eE].*$" $u "" -}}
+{{- $expStr := "" -}}
+{{- if regexMatch "[eE]" $u -}}
+{{- $expStr = regexReplaceAll "^.*[eE]" $u "" -}}
+{{- end -}}
+{{- $intPart := $mant -}}
+{{- $fracPart := "" -}}
+{{- if contains "." $mant -}}
+{{- $intPart = regexReplaceAll "\\..*$" $mant "" -}}
+{{- $fracPart = regexReplaceAll "^[^.]*\\." $mant "" -}}
+{{- end -}}
+{{- if regexMatch "^0[0-9]+$" $intPart -}}
+{{- fail (printf "%s (%q) must be a base-10 integer without leading zeros" $name $val) -}}
+{{- end -}}
+{{- $fracPart = regexReplaceAll "0+$" $fracPart "" -}}
+{{- $intPart = regexReplaceAll "^0+" $intPart "" -}}
+{{- if and (eq $intPart "") (eq $fracPart "") -}}
+0
+{{- else -}}
+{{- $expNeg := regexMatch "^-" $expStr -}}
+{{- $expMag := regexReplaceAll "^[+-]?0*" $expStr "" -}}
+{{- $digits := "" -}}
+{{- if eq $expMag "" -}}
+{{- if ne $fracPart "" -}}
+{{- fail (printf "%s (%q) must be a whole integer without a fractional part" $name $val) -}}
+{{- end -}}
+{{- $digits = $intPart -}}
+{{- else if $expNeg -}}
+{{- if ne $fracPart "" -}}
+{{- fail (printf "%s (%q) must be a whole integer without a fractional part" $name $val) -}}
+{{- end -}}
+{{- if gt (len $expMag) 6 -}}
+{{- fail (printf "%s (%q) must be a whole integer without a fractional part" $name $val) -}}
+{{- end -}}
+{{- $expAbs := int $expMag -}}
+{{- if ge $expAbs (len $intPart) -}}
+{{- fail (printf "%s (%q) must be a whole integer without a fractional part" $name $val) -}}
+{{- end -}}
+{{- $zSuffix := printf "%0*d" $expAbs 0 -}}
+{{- if not (regexMatch (printf "%s$" $zSuffix) $intPart) -}}
+{{- fail (printf "%s (%q) must be a whole integer without a fractional part" $name $val) -}}
+{{- end -}}
+{{- $digits = regexReplaceAll (printf "%s$" $zSuffix) $intPart "" -}}
+{{- else -}}
+{{- if gt (len $expMag) 6 -}}
+{{- fail (printf "%s (%q) is out of 64-bit integer range" $name $val) -}}
+{{- end -}}
+{{- $exp := int $expMag -}}
+{{- if lt $exp (len $fracPart) -}}
+{{- fail (printf "%s (%q) must be a whole integer without a fractional part" $name $val) -}}
+{{- end -}}
+{{- if eq $exp (len $fracPart) -}}
+{{- $digits = regexReplaceAll "^0+" (printf "%s%s" $intPart $fracPart) "" -}}
+{{- else -}}
+{{- $boundStr := printf "%s%s" $fracPart "000000000000000000" -}}
+{{- if gt $exp (len $boundStr) -}}
+{{- fail (printf "%s (%q) is out of 64-bit integer range" $name $val) -}}
+{{- end -}}
+{{- $zeros := printf "%0*d" $exp 0 -}}
+{{- $digits = regexReplaceAll "^0+" (printf "%s%s%s" $intPart $fracPart (slice $zeros (len $fracPart))) "" -}}
+{{- end -}}
+{{- end -}}
+{{- if gt (len $digits) 19 -}}
+{{- fail (printf "%s (%q) is out of 64-bit integer range" $name $val) -}}
+{{- else if eq (len $digits) 19 -}}
+{{- $maxMag := "9223372036854775807" -}}
+{{- if $neg -}}
+{{- $maxMag = "9223372036854775808" -}}
+{{- end -}}
+{{- if gt $digits $maxMag -}}
+{{- fail (printf "%s (%q) is out of 64-bit integer range" $name $val) -}}
+{{- end -}}
+{{- end -}}
+{{- if $neg -}}
+{{- printf "-%s" $digits -}}
+{{- else -}}
+{{- $digits -}}
+{{- end -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "%s (%v) must be an integer (got %T)" $name $val $val) -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Resolves an optional integer key from a map block (`.block` / `.key`), failing
+closed with `.name` on invalid types or malformed numeric strings.
+- Missing key, nil value, or exact empty string "" returns "" (omitted).
+- Any other value (including booleans such as false, maps, slices, whitespace-
+  only strings, or fractional/leading-zero strings) is validated via
+  `bigquery-otel-collector.intValue`.
+- When `.omitZero` is true and the canonical integer equals "0" (whether passed
+  as 0, 0.0, "0", "0.0", "-0", or "0e0"), returns "" so numeric 0 and
+  `--set-string` "0"/"0.0" produce identical manifests.
+*/ -}}
+{{- define "bigquery-otel-collector.optionalIntValue" -}}
+{{- $block := .block -}}
+{{- $key := .key -}}
+{{- $name := .name -}}
+{{- $omitZero := false -}}
+{{- if hasKey . "omitZero" -}}
+{{- $omitZero = .omitZero -}}
+{{- end -}}
+{{- if kindIs "map" $block -}}
+{{- if hasKey $block $key -}}
+{{- $val := index $block $key -}}
+{{- if ne (printf "%T" $val) "<nil>" -}}
+{{- $isEmptyStr := false -}}
+{{- if kindIs "string" $val -}}
+{{- if eq $val "" -}}
+{{- $isEmptyStr = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $isEmptyStr -}}
+{{- $parsed := include "bigquery-otel-collector.intValue" (dict "name" $name "value" $val) -}}
+{{- if not (and $omitZero (eq $parsed "0")) -}}
+{{- $parsed -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

@@ -18,14 +18,14 @@ cannot protect the second lookup there.
 {{- fail "persistence.enabled cannot be combined with autoscaling.enabled: standalone Deployment persistence mounts a single ReadWriteOnce PVC across all replicas; use persistentQueue.enabled=true (StatefulSet volumeClaimTemplates) instead" -}}
 {{- end -}}
 {{- /* Values carried over from a release installed before autoscaling existed have no replica bounds. */ -}}
-{{- $minReplicas := printf "%v" $autoscaling.minReplicas -}}
-{{- if or (eq $minReplicas "<nil>") (eq $minReplicas "") -}}
+{{- if or (not (hasKey $autoscaling "minReplicas")) (eq (printf "%T" $autoscaling.minReplicas) "<nil>") (eq (printf "%v" $autoscaling.minReplicas) "") -}}
 {{- fail "autoscaling.minReplicas must be set when autoscaling.enabled is true (for example 2)" -}}
 {{- end -}}
-{{- $maxReplicas := printf "%v" $autoscaling.maxReplicas -}}
-{{- if or (eq $maxReplicas "<nil>") (eq $maxReplicas "") -}}
+{{- $minReplicas := include "bigquery-otel-collector.intValue" (dict "name" "autoscaling.minReplicas" "value" $autoscaling.minReplicas) -}}
+{{- if or (not (hasKey $autoscaling "maxReplicas")) (eq (printf "%T" $autoscaling.maxReplicas) "<nil>") (eq (printf "%v" $autoscaling.maxReplicas) "") -}}
 {{- fail "autoscaling.maxReplicas must be set when autoscaling.enabled is true (for example 10)" -}}
 {{- end -}}
+{{- $maxReplicas := include "bigquery-otel-collector.intValue" (dict "name" "autoscaling.maxReplicas" "value" $autoscaling.maxReplicas) -}}
 {{- $admittedRateMetric := $autoscaling.admittedRateMetric | default dict -}}
 {{- $queueDepthMetric := $autoscaling.queueDepthMetric | default dict -}}
 {{- $queueAgeMetric := $autoscaling.queueAgeMetric | default dict -}}
@@ -52,7 +52,11 @@ cannot protect the second lookup there.
 {{- fail "autoscaling.queueAgeMetric is not supported on exporterhelper v0.165.0 (which does not emit a queue-age metric); scale on targetCPUUtilizationPercentage, admittedRateMetric, or queueDepthMetric (otelcol_exporter_queue_size) instead" -}}
 {{- end -}}
 {{- end -}}
-{{- $hasCPU := gt (int $autoscaling.targetCPUUtilizationPercentage) 0 -}}
+{{- $targetCPU := include "bigquery-otel-collector.optionalIntValue" (dict "name" "autoscaling.targetCPUUtilizationPercentage" "block" $autoscaling "key" "targetCPUUtilizationPercentage" "omitZero" true) -}}
+{{- $hasCPU := false -}}
+{{- if ne $targetCPU "" -}}
+{{- $hasCPU = gt (int $targetCPU) 0 -}}
+{{- end -}}
 {{- $hasAdmitted := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "autoscaling.admittedRateMetric.enabled" "block" $admittedRateMetric "key" "enabled" "default" false)) "true" -}}
 {{- $hasDepth := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "autoscaling.queueDepthMetric.enabled" "block" $queueDepthMetric "key" "enabled" "default" false)) "true" -}}
 {{- if not (or $hasCPU $hasAdmitted $hasDepth) -}}
@@ -76,10 +80,14 @@ cannot protect the second lookup there.
 {{- fail (printf "autoscaling.behavior.scaleDown.selectPolicy must be empty, Disabled, Min, or Max when persistentQueue.enabled is false (got %q)" $scaleDownSelectPolicy) -}}
 {{- end -}}
 {{- $stabilizationWindow := 0 -}}
-{{- if hasKey $scaleDown "stabilizationWindowSeconds" -}}
-{{- $stabilizationWindow = int $scaleDown.stabilizationWindowSeconds -}}
-{{- else if hasKey $behavior "scaleDownStabilizationWindowSeconds" -}}
-{{- $stabilizationWindow = int $behavior.scaleDownStabilizationWindowSeconds -}}
+{{- $scaleDownWindow := include "bigquery-otel-collector.optionalIntValue" (dict "name" "autoscaling.behavior.scaleDown.stabilizationWindowSeconds" "block" $scaleDown "key" "stabilizationWindowSeconds" "omitZero" false) -}}
+{{- if ne $scaleDownWindow "" -}}
+{{- $stabilizationWindow = int $scaleDownWindow -}}
+{{- else -}}
+{{- $legacyWindow := include "bigquery-otel-collector.optionalIntValue" (dict "name" "autoscaling.behavior.scaleDownStabilizationWindowSeconds" "block" $behavior "key" "scaleDownStabilizationWindowSeconds" "omitZero" false) -}}
+{{- if ne $legacyWindow "" -}}
+{{- $stabilizationWindow = int $legacyWindow -}}
+{{- end -}}
 {{- end -}}
 # Safe CPU, admitted-input-rate, and sending_queue HorizontalPodAutoscaler.
 #
@@ -106,8 +114,8 @@ spec:
     kind: Deployment
     {{- end }}
     name: {{ .Release.Name | quote }}
-  minReplicas: {{ $autoscaling.minReplicas }}
-  maxReplicas: {{ $autoscaling.maxReplicas }}
+  minReplicas: {{ $minReplicas }}
+  maxReplicas: {{ $maxReplicas }}
   metrics:
     {{- if $hasCPU }}
     - type: Resource
@@ -115,7 +123,7 @@ spec:
         name: cpu
         target:
           type: Utilization
-          averageUtilization: {{ $autoscaling.targetCPUUtilizationPercentage }}
+          averageUtilization: {{ $targetCPU }}
     {{- end }}
     {{- if $hasAdmitted }}
     - type: Pods

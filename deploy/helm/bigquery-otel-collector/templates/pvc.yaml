@@ -11,8 +11,14 @@
 {{- if and $persistenceEnabled $autoscalingEnabled -}}
 {{- fail "persistence.enabled cannot be combined with autoscaling.enabled on a Deployment: a single ReadWriteOnce PVC and bbolt file_storage lock cannot be shared across autoscaled replicas; use persistentQueue.enabled=true (StatefulSet) instead" -}}
 {{- end -}}
-{{- if and $persistenceEnabled (gt (int .Values.replicaCount) 1) -}}
+{{- $replicaCount := "" -}}
+{{- if and (hasKey .Values "replicaCount") (ne (printf "%T" .Values.replicaCount) "<nil>") -}}
+{{- $replicaCount = include "bigquery-otel-collector.intValue" (dict "name" "replicaCount" "value" .Values.replicaCount) -}}
+{{- end -}}
+{{- if and $persistenceEnabled (ne $replicaCount "") -}}
+{{- if gt (int $replicaCount) 1 -}}
 {{- fail "persistence.enabled on a Deployment requires replicaCount <= 1 because a single ReadWriteOnce PVC and bbolt file_storage lock cannot be mounted by multiple replicas; use persistentQueue.enabled=true (StatefulSet) for multi-replica persistence" -}}
+{{- end -}}
 {{- end -}}
 {{- $createClaim := and $persistenceEnabled (not $persistentQueueEnabled) (not $persistence.existingClaim) -}}
 {{- if and $createClaim (not $persistence.accessModes) -}}
