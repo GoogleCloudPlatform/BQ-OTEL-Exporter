@@ -231,41 +231,84 @@ def main() -> int:
 
     failures = []
     seen_signals = set()
+    signal_step_count = {}
     signal_submitted = {}
+    has_per_result_bq_rec = False
     top_bq_rec = report.get("bq_reconciliation")
 
-    def signal_has_verified_live_bq_rec(sig_name, res_obj, exp_sub, exp_quar):
+    def rec_obj_is_verified(rec_obj):
+        if not isinstance(rec_obj, dict):
+            return False
+        if rec_obj.get("enabled") is not True or rec_obj.get("passed") is not True:
+            return False
+        rec_failures = rec_obj.get("failures")
+        if rec_failures is not None and (not isinstance(rec_failures, list) or len(rec_failures) > 0):
+            return False
+        if "unresolved_results" not in rec_obj:
+            return False
+        rec_unres = rec_obj["unresolved_results"]
+        if not is_exact_int(rec_unres) or rec_unres != 0:
+            return False
+        return True
+
+    def table_verifies_step(tbl, sig_name, expected_dedup):
+        if not isinstance(tbl, dict):
+            return False
+        tname = tbl.get("table")
+        return (
+            tbl.get("signal") == sig_name
+            and isinstance(tname, str)
+            and tname.endswith("_dedup")
+            and tbl.get("passed") is True
+            and is_exact_int(tbl.get("sampled_checksums"))
+            and tbl["sampled_checksums"] > 0
+            and tbl.get("matched_checksums") == tbl["sampled_checksums"]
+            and is_exact_int(tbl.get("expected_rows"))
+            and is_exact_int(tbl.get("observed_rows"))
+            and tbl["expected_rows"] == expected_dedup
+            and tbl["observed_rows"] == tbl["expected_rows"]
+        )
+
+    def signal_has_verified_live_bq_rec(sig_name, res_obj, step_idx, exp_sub, exp_quar):
         if not (report_is_live and cfg_reconcile_bq):
             return False
         if not is_exact_int(exp_sub) or exp_sub <= 0:
             return False
         q_val = exp_quar if is_exact_int(exp_quar) and exp_quar >= 0 else 0
         expected_dedup = max(0, exp_sub - q_val)
-        for rec_obj in (res_obj.get("bq_reconciliation"), top_bq_rec):
-            if not isinstance(rec_obj, dict) or rec_obj.get("passed") is not True:
-                continue
+        if "bq_reconciliation" in res_obj and res_obj["bq_reconciliation"] is not None:
+            rec_obj = res_obj["bq_reconciliation"]
+            if not rec_obj_is_verified(rec_obj):
+                return False
             tbls = rec_obj.get("tables")
             if not isinstance(tbls, list):
-                continue
-            for tbl in tbls:
-                if not isinstance(tbl, dict):
-                    continue
-                tname = tbl.get("table")
-                if (
-                    tbl.get("signal") == sig_name
-                    and isinstance(tname, str)
-                    and tname.endswith("_dedup")
-                    and tbl.get("passed") is True
-                    and is_exact_int(tbl.get("sampled_checksums"))
-                    and tbl["sampled_checksums"] > 0
-                    and tbl.get("matched_checksums") == tbl["sampled_checksums"]
-                    and is_exact_int(tbl.get("expected_rows"))
-                    and is_exact_int(tbl.get("observed_rows"))
-                    and tbl["expected_rows"] == expected_dedup
-                    and tbl["observed_rows"] == tbl["expected_rows"]
-                ):
-                    return True
-        return False
+                return False
+            dedup_tbls = [
+                tbl
+                for tbl in tbls
+                if isinstance(tbl, dict)
+                and isinstance(tbl.get("table"), str)
+                and tbl["table"].endswith("_dedup")
+            ]
+            if any(tbl.get("signal") != sig_name for tbl in dedup_tbls):
+                return False
+            return len(dedup_tbls) == 1 and table_verifies_step(dedup_tbls[0], sig_name, expected_dedup)
+        if not rec_obj_is_verified(top_bq_rec):
+            return False
+        tbls = top_bq_rec.get("tables")
+        if not isinstance(tbls, list):
+            return False
+        sig_tbls = [
+            tbl
+            for tbl in tbls
+            if isinstance(tbl, dict)
+            and tbl.get("signal") == sig_name
+            and isinstance(tbl.get("table"), str)
+            and tbl["table"].endswith("_dedup")
+        ]
+        if step_idx < 0 or step_idx >= len(sig_tbls):
+            return False
+        return table_verifies_step(sig_tbls[step_idx], sig_name, expected_dedup)
 
     if "soak" not in cfg:
         failures.append("missing config.soak, want true (-soak run required)")
@@ -370,12 +413,15 @@ def main() -> int:
             failures.append(f"results[{idx}] is not a JSON object")
             continue
         raw_sig = res.get("signal")
+        sig_step_idx = -1
         if not isinstance(raw_sig, str) or not raw_sig.strip():
             sig = f"results[{idx}]"
             failures.append(f"{sig}: invalid signal={raw_sig!r}, want non-empty string")
         else:
             sig = raw_sig.strip()
             seen_signals.add(sig)
+            sig_step_idx = signal_step_count.get(sig, 0)
+            signal_step_count[sig] = sig_step_idx + 1
 
         elapsed_s = None
         if "elapsed_seconds" not in res:
@@ -553,9 +599,11 @@ def main() -> int:
                         failures.append(f"{sig}: SOAK_REQUIRE_EXTENDED_METRICS=1 but report lacks {leak_field}")
 
         telem = res.get("telemetry")
+        res_raw_quar = 0
         if not isinstance(telem, dict):
             failures.append(f"{sig}: missing telemetry snapshot object")
         else:
+            res_raw_quar = telem.get("quarantined_rows", 0)
             retries = telem.get("retries", 0)
             valid_retries = is_exact_int(retries) and retries >= 0
             if not valid_retries:
@@ -613,12 +661,13 @@ def main() -> int:
                 or sched_replay_events > 0
             )
             raw_quar = telem.get("quarantined_rows", 0)
-            live_bq_rec_verified = signal_has_verified_live_bq_rec(sig, res, submitted, raw_quar)
+            live_bq_rec_verified = signal_has_verified_live_bq_rec(sig, res, sig_step_idx, submitted, raw_quar)
             if isinstance(raw_sig, str) and raw_sig.strip() and is_exact_int(submitted) and submitted > 0:
-                signal_submitted[sig] = (
+                signal_submitted.setdefault(sig, []).append((
+                    idx,
                     submitted,
                     raw_quar if is_exact_int(raw_quar) and raw_quar >= 0 else 0,
-                )
+                ))
             replay_allowed = (
                 (fault_sim_configured and (unique_verified is True) and observed_fault_or_retry)
                 or (live_bq_rec_verified and observed_fault_or_retry)
@@ -691,10 +740,183 @@ def main() -> int:
             elif require_extended:
                 failures.append(f"{sig}: SOAK_REQUIRE_EXTENDED_METRICS=1 but report lacks telemetry.unresolved_results")
 
+        if "bq_reconciliation" in res and res["bq_reconciliation"] is not None:
+            has_per_result_bq_rec = True
+            res_bq_rec = res["bq_reconciliation"]
+            res_ctx = f"{sig} (results[{idx}])"
+            if not isinstance(res_bq_rec, dict):
+                failures.append(
+                    f"{res_ctx}: invalid per-result bq_reconciliation={res_bq_rec!r}, want JSON object"
+                )
+            else:
+                if res_bq_rec.get("enabled") is not True:
+                    failures.append(
+                        f"{res_ctx}: bq_reconciliation.enabled={res_bq_rec.get('enabled')!r}, want true"
+                    )
+                res_rec_failures = res_bq_rec.get("failures")
+                if res_bq_rec.get("passed") is not True:
+                    detail = (
+                        f" ({'; '.join(str(x) for x in res_rec_failures)})"
+                        if isinstance(res_rec_failures, list) and res_rec_failures
+                        else ""
+                    )
+                    failures.append(
+                        f"{res_ctx}: bq_reconciliation.passed={res_bq_rec.get('passed')!r}, want true{detail}"
+                    )
+                if res_rec_failures is not None and not isinstance(res_rec_failures, list):
+                    failures.append(
+                        f"{res_ctx}: invalid bq_reconciliation.failures={res_rec_failures!r}, want list"
+                    )
+                elif isinstance(res_rec_failures, list) and len(res_rec_failures) > 0 and res_bq_rec.get("passed") is True:
+                    failures.append(
+                        f"{res_ctx}: bq_reconciliation reported non-empty failures despite passed=true: {res_rec_failures!r}"
+                    )
+                if "unresolved_results" not in res_bq_rec:
+                    failures.append(f"{res_ctx}: bq_reconciliation missing unresolved_results, want 0")
+                else:
+                    res_rec_unres = res_bq_rec["unresolved_results"]
+                    if not is_exact_int(res_rec_unres) or res_rec_unres != 0:
+                        failures.append(
+                            f"{res_ctx}: bq_reconciliation.unresolved_results={res_rec_unres!r}, want 0"
+                        )
+                if "rss_drift_pct" in res_bq_rec and res_bq_rec["rss_drift_pct"] is not None:
+                    res_rec_drift = res_bq_rec["rss_drift_pct"]
+                    if not is_finite_num(res_rec_drift) or res_rec_drift >= max_rss_drift_pct:
+                        failures.append(
+                            f"{res_ctx}: bq_reconciliation.rss_drift_pct={res_rec_drift!r} >= {max_rss_drift_pct:.2f}%"
+                        )
+                res_rec_tables = res_bq_rec.get("tables")
+                res_sig_dedup_tbls = []
+                res_quar_tbls = []
+                if not isinstance(res_rec_tables, list) or len(res_rec_tables) == 0:
+                    failures.append(f"{res_ctx}: bq_reconciliation.tables must be a non-empty list")
+                else:
+                    for tidx, tbl in enumerate(res_rec_tables):
+                        if not isinstance(tbl, dict):
+                            failures.append(
+                                f"{res_ctx}: bq_reconciliation.tables[{tidx}] must be an object"
+                            )
+                            continue
+                        tname = tbl.get("table", f"tables[{tidx}]")
+                        tsig = tbl.get("signal", "")
+                        if tbl.get("passed") is not True:
+                            failures.append(
+                                f"{res_ctx}: bq_reconciliation table {tname!r} failed (passed={tbl.get('passed')!r})"
+                            )
+                        exp_r = tbl.get("expected_rows")
+                        obs_r = tbl.get("observed_rows")
+                        if not is_exact_int(exp_r) or not is_exact_int(obs_r) or exp_r < 0 or obs_r != exp_r:
+                            failures.append(
+                                f"{res_ctx}: bq_reconciliation table {tname!r}: observed_rows={obs_r!r} != expected_rows={exp_r!r}"
+                            )
+                        samp_c = tbl.get("sampled_checksums", 0)
+                        match_c = tbl.get("matched_checksums", 0)
+                        if not is_exact_int(samp_c) or not is_exact_int(match_c) or samp_c < 0 or match_c != samp_c:
+                            failures.append(
+                                f"{res_ctx}: bq_reconciliation table {tname!r}: matched_checksums={match_c!r} != sampled_checksums={samp_c!r}"
+                            )
+                        if isinstance(tname, str) and tname.endswith("_dedup"):
+                            if not isinstance(tsig, str) or not tsig.strip():
+                                failures.append(
+                                    f"{res_ctx}: bq_reconciliation table {tname!r} missing valid signal"
+                                )
+                            elif isinstance(raw_sig, str) and raw_sig.strip() and tsig.strip() != sig:
+                                failures.append(
+                                    f"{res_ctx}: bq_reconciliation has unexpected *_dedup table {tname!r} for signal {tsig.strip()!r}"
+                                )
+                            else:
+                                res_sig_dedup_tbls.append(tbl)
+                                if not is_exact_int(samp_c) or samp_c <= 0:
+                                    failures.append(
+                                        f"{res_ctx}: bq_reconciliation table {tname!r}: sampled_checksums={samp_c!r}, want > 0"
+                                    )
+                        if (isinstance(tsig, str) and tsig.strip() == "quarantine") or (
+                            isinstance(tname, str) and "quarantine" in tname and not tname.endswith("_dedup")
+                        ):
+                            res_quar_tbls.append(tbl)
+                if isinstance(raw_sig, str) and raw_sig.strip() and is_exact_int(submitted) and submitted > 0:
+                    res_q_val = res_raw_quar if is_exact_int(res_raw_quar) and res_raw_quar >= 0 else 0
+                    want_res_dedup = max(0, submitted - res_q_val)
+                    if len(res_sig_dedup_tbls) != 1:
+                        failures.append(
+                            f"{res_ctx}: bq_reconciliation *_dedup table count mismatch: got {len(res_sig_dedup_tbls)}, want 1"
+                        )
+                    elif not table_verifies_step(res_sig_dedup_tbls[0], sig, want_res_dedup):
+                        dt = res_sig_dedup_tbls[0]
+                        failures.append(
+                            f"{res_ctx}: bq_reconciliation *_dedup rows mismatch: "
+                            f"expected_rows={dt.get('expected_rows')!r}, observed_rows={dt.get('observed_rows')!r}, "
+                            f"want {want_res_dedup} (submitted={submitted} - quarantined={res_q_val})"
+                        )
+                    if "expected_admitted_rows" in res_bq_rec:
+                        res_exp_adm = res_bq_rec["expected_admitted_rows"]
+                        if not is_exact_int(res_exp_adm) or res_exp_adm != submitted:
+                            failures.append(
+                                f"{res_ctx}: bq_reconciliation.expected_admitted_rows={res_exp_adm!r} != {submitted}"
+                            )
+                    if "observed_dedup_rows" in res_bq_rec:
+                        res_obs_dedup = res_bq_rec["observed_dedup_rows"]
+                        if not is_exact_int(res_obs_dedup) or res_obs_dedup != want_res_dedup:
+                            failures.append(
+                                f"{res_ctx}: bq_reconciliation.observed_dedup_rows={res_obs_dedup!r} != {want_res_dedup}"
+                            )
+                    res_exp_quar = res_bq_rec.get("expected_quarantined_rows", 0)
+                    if not is_exact_int(res_exp_quar) or res_exp_quar < 0:
+                        failures.append(
+                            f"{res_ctx}: bq_reconciliation.expected_quarantined_rows={res_exp_quar!r}, want non-negative integer"
+                        )
+                    want_res_quar = max(
+                        res_q_val,
+                        res_exp_quar if is_exact_int(res_exp_quar) and res_exp_quar >= 0 else 0,
+                    )
+                    if "observed_quarantined_rows" in res_bq_rec:
+                        res_obs_quar = res_bq_rec["observed_quarantined_rows"]
+                        if not is_exact_int(res_obs_quar) or res_obs_quar != want_res_quar:
+                            failures.append(
+                                f"{res_ctx}: bq_reconciliation.observed_quarantined_rows={res_obs_quar!r} != {want_res_quar}"
+                            )
+                    if want_res_quar > 0 and len(res_quar_tbls) == 0:
+                        failures.append(
+                            f"{res_ctx}: bq_reconciliation missing otel_quarantine table entry despite non-zero quarantined_rows"
+                        )
+                    elif len(res_quar_tbls) > 0:
+                        rq_exp_vals = [t.get("expected_rows") for t in res_quar_tbls]
+                        rq_obs_vals = [t.get("observed_rows") for t in res_quar_tbls]
+                        if not all(is_exact_int(v) for v in rq_exp_vals) or not all(is_exact_int(v) for v in rq_obs_vals):
+                            failures.append(
+                                f"{res_ctx}: bq_reconciliation otel_quarantine rows mismatch: expected_rows={rq_exp_vals!r}, observed_rows={rq_obs_vals!r}, want {want_res_quar}"
+                            )
+                        else:
+                            rq_exp = sum(rq_exp_vals)
+                            rq_obs = sum(rq_obs_vals)
+                            if rq_exp != want_res_quar or rq_obs != want_res_quar:
+                                failures.append(
+                                    f"{res_ctx}: bq_reconciliation otel_quarantine rows mismatch: expected_rows={rq_exp!r}, observed_rows={rq_obs!r}, want {want_res_quar}"
+                                )
+
     for sig in cfg_signals:
         if sig not in seen_signals:
             failures.append(
                 f"missing configured signal {sig!r} from config.signals in soak report results (saw {sorted(seen_signals)})"
+            )
+
+    if cfg_signals:
+        cfg_signal_set = set(cfg_signals)
+        for extra_sig in sorted(seen_signals - cfg_signal_set):
+            failures.append(
+                f"unexpected unconfigured signal {extra_sig!r} in soak report results (config.signals={cfg_signals})"
+            )
+
+    if len(cfg_signals) > 1:
+        step_counts = {s: signal_step_count.get(s, 0) for s in cfg_signals}
+        if len(set(step_counts.values())) > 1:
+            failures.append(
+                f"asymmetric per-signal sweep step counts across config.signals: {step_counts} (partial/interrupted sweep)"
+            )
+    elif len(signal_step_count) > 1:
+        if len(set(signal_step_count.values())) > 1:
+            failures.append(
+                f"asymmetric per-signal sweep step counts in soak report results: {dict(sorted(signal_step_count.items()))} (partial/interrupted sweep)"
             )
 
     for sig in expected_signals:
@@ -703,7 +925,7 @@ def main() -> int:
                 f"missing expected signal {sig!r} in soak report results (saw {sorted(seen_signals)})"
             )
 
-    has_bq_rec = "bq_reconciliation" in report and report["bq_reconciliation"] is not None
+    has_bq_rec = ("bq_reconciliation" in report and report["bq_reconciliation"] is not None) or has_per_result_bq_rec
     if require_bq_reconciliation or cfg_reconcile_bq or has_bq_rec:
         bq_rec = report.get("bq_reconciliation")
         if not isinstance(bq_rec, dict):
@@ -743,19 +965,38 @@ def main() -> int:
                         failures.append(
                             f"bq_reconciliation table {tname!r}: matched_checksums={match_c!r} != sampled_checksums={samp_c!r}"
                         )
-                    if isinstance(tname, str) and tname.endswith("_dedup") and isinstance(tsig, str) and tsig.strip():
-                        dedup_by_signal[tsig.strip()] = tbl
-                        if not is_exact_int(samp_c) or samp_c <= 0:
+                    if isinstance(tname, str) and tname.endswith("_dedup"):
+                        if not isinstance(tsig, str) or not tsig.strip():
                             failures.append(
-                                f"bq_reconciliation table {tname!r}: sampled_checksums={samp_c!r}, want > 0"
+                                f"bq_reconciliation table {tname!r} missing valid signal"
                             )
+                        else:
+                            dedup_by_signal.setdefault(tsig.strip(), []).append(tbl)
+                            if not is_exact_int(samp_c) or samp_c <= 0:
+                                failures.append(
+                                    f"bq_reconciliation table {tname!r}: sampled_checksums={samp_c!r}, want > 0"
+                                )
                     if (isinstance(tsig, str) and tsig.strip() == "quarantine") or (
                         isinstance(tname, str) and "quarantine" in tname and not tname.endswith("_dedup")
                     ):
                         quarantine_tbls.append(tbl)
-            total_quar_rows = sum(q for _, q in signal_submitted.values())
+            total_quar_rows = sum(
+                q for entries in signal_submitted.values() for _, _, q in entries
+            )
             exp_quar_total = bq_rec.get("expected_quarantined_rows", 0)
-            want_quar = max(total_quar_rows, exp_quar_total if is_exact_int(exp_quar_total) else 0)
+            if not is_exact_int(exp_quar_total) or exp_quar_total < 0:
+                failures.append(
+                    f"bq_reconciliation.expected_quarantined_rows={exp_quar_total!r}, want non-negative integer"
+                )
+            want_quar = max(
+                total_quar_rows,
+                exp_quar_total if is_exact_int(exp_quar_total) and exp_quar_total >= 0 else 0,
+            )
+            obs_quar_total = bq_rec.get("observed_quarantined_rows", 0)
+            if not is_exact_int(obs_quar_total) or obs_quar_total != want_quar:
+                failures.append(
+                    f"bq_reconciliation.observed_quarantined_rows={obs_quar_total!r} != {want_quar}"
+                )
             if want_quar > 0 and len(quarantine_tbls) == 0:
                 failures.append(
                     "bq_reconciliation missing otel_quarantine table entry despite non-zero quarantined_rows"
@@ -774,20 +1015,50 @@ def main() -> int:
                         failures.append(
                             f"bq_reconciliation otel_quarantine rows mismatch: expected_rows={q_exp!r}, observed_rows={q_obs!r}, want {want_quar}"
                         )
-            for sig_name, (sub_rows, quar_rows) in sorted(signal_submitted.items()):
-                dedup_tbl = dedup_by_signal.get(sig_name)
-                if dedup_tbl is None:
+            for extra_dedup_sig in sorted(set(dedup_by_signal) - set(signal_submitted)):
+                failures.append(
+                    f"bq_reconciliation has unexpected *_dedup table entry for unsubmitted signal {extra_dedup_sig!r}"
+                )
+            total_submitted = 0
+            total_want_dedup = 0
+            for sig_name, entries in sorted(signal_submitted.items()):
+                for _, sub_rows, quar_rows in entries:
+                    total_submitted += sub_rows
+                    total_want_dedup += max(0, sub_rows - quar_rows)
+                dedup_tbls = dedup_by_signal.get(sig_name, [])
+                if len(dedup_tbls) == 0:
                     failures.append(
                         f"bq_reconciliation missing *_dedup table entry for signal {sig_name!r}"
                     )
-                else:
+                    continue
+                if len(dedup_tbls) != len(entries):
+                    failures.append(
+                        f"bq_reconciliation signal {sig_name!r} *_dedup table count mismatch: "
+                        f"got {len(dedup_tbls)}, want {len(entries)} (matching results entries)"
+                    )
+                    continue
+                for step_idx, (res_idx, sub_rows, quar_rows) in enumerate(entries):
+                    dedup_tbl = dedup_tbls[step_idx]
                     want_dedup = max(0, sub_rows - quar_rows)
                     got_exp = dedup_tbl.get("expected_rows")
                     got_obs = dedup_tbl.get("observed_rows")
                     if not is_exact_int(got_exp) or got_exp != want_dedup or not is_exact_int(got_obs) or got_obs != want_dedup:
+                        step_label = f" (step {step_idx}, results[{res_idx}])" if len(entries) > 1 else ""
                         failures.append(
-                            f"bq_reconciliation signal {sig_name!r} *_dedup rows mismatch: expected_rows={got_exp!r}, observed_rows={got_obs!r}, want {want_dedup} (submitted={sub_rows} - quarantined={quar_rows})"
+                            f"bq_reconciliation signal {sig_name!r}{step_label} *_dedup rows mismatch: "
+                            f"expected_rows={got_exp!r}, observed_rows={got_obs!r}, want {want_dedup} "
+                            f"(submitted={sub_rows} - quarantined={quar_rows})"
                         )
+            exp_admitted = bq_rec.get("expected_admitted_rows")
+            obs_dedup = bq_rec.get("observed_dedup_rows")
+            if not is_exact_int(exp_admitted) or exp_admitted != total_submitted:
+                failures.append(
+                    f"bq_reconciliation.expected_admitted_rows={exp_admitted!r} != {total_submitted}"
+                )
+            if not is_exact_int(obs_dedup) or obs_dedup != total_want_dedup:
+                failures.append(
+                    f"bq_reconciliation.observed_dedup_rows={obs_dedup!r} != {total_want_dedup}"
+                )
             tot_samp = bq_rec.get("sampled_checksum_count")
             tot_match = bq_rec.get("matched_checksum_count")
             if not is_exact_int(tot_samp) or tot_samp <= 0:
@@ -811,7 +1082,9 @@ def main() -> int:
                         f"bq_reconciliation.rss_drift_pct={rec_drift!r} >= {max_rss_drift_pct:.2f}%"
                     )
             rec_failures = bq_rec.get("failures")
-            if isinstance(rec_failures, list) and len(rec_failures) > 0 and bq_rec.get("passed") is True:
+            if rec_failures is not None and not isinstance(rec_failures, list):
+                failures.append(f"invalid bq_reconciliation.failures={rec_failures!r}, want list")
+            elif isinstance(rec_failures, list) and len(rec_failures) > 0 and bq_rec.get("passed") is True:
                 failures.append(f"bq_reconciliation reported non-empty failures despite passed=true: {rec_failures!r}")
 
     if prom_path is not None:

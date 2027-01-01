@@ -104,6 +104,27 @@ if [[ "${SOAK_REQUIRE_BQ_RECONCILIATION+x}" == "x" ]]; then
   fi
 fi
 
+_check_testbench_value_flag() {
+  local _arg="$1"
+  _skip_next_arg=0
+  case "${_arg}" in
+    -mode|--mode|-collector-bin|--collector-bin|-collector-config|--collector-config|\
+    -signals|--signals|-workload-profile|--workload-profile|-resource-attrs|--resource-attrs|\
+    -rate|--rate|-duration|--duration|-max-procs|--max-procs|\
+    -cpuprofile|--cpuprofile|-memprofile|--memprofile|\
+    -batch-size|--batch-size|-workers|--workers|\
+    -stream-pool-size|--stream-pool-size|-stream-pool-sweep|--stream-pool-sweep|\
+    -connection-pool-size|--connection-pool-size|-max-inflight-requests|--max-inflight-requests|\
+    -max-request-bytes|--max-request-bytes|-compression|--compression|-payload-bytes|--payload-bytes|\
+    -offload-dir|--offload-dir|-offload-gcs-bucket|--offload-gcs-bucket|-offload-threshold-bytes|--offload-threshold-bytes|\
+    -simulate-ack-delay|--simulate-ack-delay|-simulate-throttle-every|--simulate-throttle-every|\
+    -fault-schedule|--fault-schedule|-call-timeout|--call-timeout|\
+    -project|--project|-dataset|--dataset|-location|--location|-format|--format|-json-out|--json-out)
+      _skip_next_arg=1
+      ;;
+  esac
+}
+
 _extra_reconcile_bq=0
 if [[ $# -gt 0 ]]; then
   _skip_next_arg=0
@@ -159,22 +180,7 @@ if [[ $# -gt 0 ]]; then
           ;;
       esac
     fi
-    case "${_arg}" in
-      -mode|--mode|-collector-bin|--collector-bin|-collector-config|--collector-config|\
-      -signals|--signals|-workload-profile|--workload-profile|-resource-attrs|--resource-attrs|\
-      -rate|--rate|-duration|--duration|-max-procs|--max-procs|\
-      -cpuprofile|--cpuprofile|-memprofile|--memprofile|\
-      -batch-size|--batch-size|-workers|--workers|\
-      -stream-pool-size|--stream-pool-size|-stream-pool-sweep|--stream-pool-sweep|\
-      -connection-pool-size|--connection-pool-size|-max-inflight-requests|--max-inflight-requests|\
-      -max-request-bytes|--max-request-bytes|-compression|--compression|-payload-bytes|--payload-bytes|\
-      -offload-dir|--offload-dir|-offload-gcs-bucket|--offload-gcs-bucket|-offload-threshold-bytes|--offload-threshold-bytes|\
-      -simulate-ack-delay|--simulate-ack-delay|-simulate-throttle-every|--simulate-throttle-every|\
-      -fault-schedule|--fault-schedule|-call-timeout|--call-timeout|\
-      -project|--project|-dataset|--dataset|-location|--location|-format|--format|-json-out|--json-out)
-        _skip_next_arg=1
-        ;;
-    esac
+    _check_testbench_value_flag "${_arg}"
   done
 fi
 
@@ -226,13 +232,29 @@ elif [[ -n "${SOAK_JSON_OUT:-}" && -z "${SOAK_JSON_OUT//[[:space:]]/}" ]]; then
 fi
 
 if [[ -n "${SOAK_JSON_OUT:-}" && $# -gt 0 ]]; then
+  _skip_next_arg=0
   for _arg in "$@"; do
+    if [[ "${_skip_next_arg}" == "1" ]]; then
+      _skip_next_arg=0
+      continue
+    fi
+    case "${_arg}" in
+      -|--)
+        break
+        ;;
+      -*)
+        ;;
+      *)
+        break
+        ;;
+    esac
     case "${_arg}" in
       -json-out|--json-out|-json-out=*|--json-out=*)
         printf 'error: do not pass %q when SOAK_JSON_OUT is set (use SOAK_JSON_OUT to control the report path)\n' "${_arg}" >&2
         exit 2
         ;;
     esac
+    _check_testbench_value_flag "${_arg}"
   done
 fi
 
@@ -399,13 +421,29 @@ PY
 fi
 
 if [[ -n "${SOAK_JOB_TIMEOUT_MINUTES}" && $# -gt 0 ]]; then
+  _skip_next_arg=0
   for _arg in "$@"; do
+    if [[ "${_skip_next_arg}" == "1" ]]; then
+      _skip_next_arg=0
+      continue
+    fi
+    case "${_arg}" in
+      -|--)
+        break
+        ;;
+      -*)
+        ;;
+      *)
+        break
+        ;;
+    esac
     case "${_arg}" in
       -duration|--duration|-duration=*|--duration=*|-signals|--signals|-signals=*|--signals=*|-stream-pool-sweep|--stream-pool-sweep|-stream-pool-sweep=*|--stream-pool-sweep=*)
         printf 'error: do not pass %q when SOAK_JOB_TIMEOUT_MINUTES is set (use SOAK_DURATION and SOAK_SIGNALS without stream-pool sweeps so the job budget check remains authoritative)\n' "${_arg}" >&2
         exit 2
         ;;
     esac
+    _check_testbench_value_flag "${_arg}"
   done
 fi
 
@@ -462,7 +500,7 @@ if [[ "${SOAK_TARGET}" == "live" ]]; then
 fi
 
 DEFAULT_COLLECTOR_BIN="./otelcol-bq-dist/otelcol-bq"
-if [[ -z "${COLLECTOR_BIN:-}" || "${COLLECTOR_BIN}" == "${DEFAULT_COLLECTOR_BIN}" ]]; then
+if [[ -z "${COLLECTOR_BIN:-}" || "${COLLECTOR_BIN}" == "${DEFAULT_COLLECTOR_BIN}" || "${COLLECTOR_BIN}" == "otelcol-bq-dist/otelcol-bq" || "${COLLECTOR_BIN}" == "${REPO_ROOT}/otelcol-bq-dist/otelcol-bq" ]]; then
   REBUILD_VALUE="${REBUILD_COLLECTOR:-1}"
   if [[ "${REBUILD_VALUE}" == "1" || ! -x "${DEFAULT_COLLECTOR_BIN}" ]]; then
     go run go.opentelemetry.io/collector/cmd/builder@v0.167.0 --config=example/otelcol-builder.yaml
@@ -471,7 +509,8 @@ if [[ -z "${COLLECTOR_BIN:-}" || "${COLLECTOR_BIN}" == "${DEFAULT_COLLECTOR_BIN}
   fi
 else
   if [[ "${REBUILD_COLLECTOR:-0}" == "1" ]]; then
-    go run go.opentelemetry.io/collector/cmd/builder@v0.167.0 --config=example/otelcol-builder.yaml
+    printf 'error: REBUILD_COLLECTOR=1 cannot be combined with custom COLLECTOR_BIN %q (builder writes %q; unset COLLECTOR_BIN to rebuild the default binary or set REBUILD_COLLECTOR=0 to use the custom binary)\n' "${COLLECTOR_BIN}" "${DEFAULT_COLLECTOR_BIN}" >&2
+    exit 2
   fi
   printf 'Using custom Collector binary: %s\n' "${COLLECTOR_BIN}" >&2
 fi
