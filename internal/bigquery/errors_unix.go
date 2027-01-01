@@ -28,3 +28,24 @@ func isTransientSocketErrno(errno syscall.Errno) bool {
 		return false
 	}
 }
+
+func isTransientPathErrno(errno syscall.Errno) bool {
+	if errno == syscall.EWOULDBLOCK {
+		return true
+	}
+	switch errno {
+	case syscall.EMFILE,
+		syscall.ENFILE,
+		syscall.EINTR,
+		syscall.EAGAIN,
+		syscall.EIO,
+		syscall.ETIMEDOUT,
+		syscall.ENOMEM,
+		syscall.ENOBUFS,
+		syscall.EBUSY,
+		syscall.ESTALE:
+		return true
+	default:
+		return false
+	}
+}

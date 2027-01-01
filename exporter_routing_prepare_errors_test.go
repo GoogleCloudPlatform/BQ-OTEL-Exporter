@@ -4,6 +4,7 @@
 package bigqueryexporter
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -24,11 +25,14 @@ import (
 	"time"
 
 	"cloud.google.com/go/auth"
+	"cloud.google.com/go/auth/credentials"
 	bq "cloud.google.com/go/bigquery"
+	"github.com/googleapis/gax-go/v2/apierror"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configopaque"
+	"go.opentelemetry.io/collector/consumer/consumererror"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
@@ -68,6 +72,12 @@ func TestClassifyDestinationPrepareErrorFilesystemAndCredentialConfig(t *testing
 		Type string `json:"type"`
 	}{})
 	require.ErrorAs(t, err, &rawTypeErr)
+
+	parsed404APIErr, ok := apierror.ParseError(&googleapi.Error{
+		Code:    stdhttp.StatusNotFound,
+		Message: "Not found: Table tenant-a-proj:otel_a.spans_a",
+	}, false)
+	require.True(t, ok, "apierror.ParseError should parse 404 googleapi.Error")
 
 	tests := []struct {
 		name      string
@@ -136,6 +146,235 @@ func TestClassifyDestinationPrepareErrorFilesystemAndCredentialConfig(t *testing
 				Path: "/etc/otel/bq-sa.json",
 				Err:  os.ErrDeadlineExceeded,
 			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_emfile_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  syscall.EMFILE,
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_enfile_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  syscall.ENFILE,
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_eintr_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "read",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  syscall.EINTR,
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_eagain_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "read",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  syscall.EAGAIN,
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_ewouldblock_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "read",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  syscall.EWOULDBLOCK,
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_eio_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "read",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  syscall.EIO,
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_etimedout_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "read",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  syscall.ETIMEDOUT,
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_enomem_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  syscall.ENOMEM,
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_enobufs_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "read",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  syscall.ENOBUFS,
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_ebusy_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  syscall.EBUSY,
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_estale_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "read",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  syscall.ESTALE,
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_file_changed_while_opening_stays_retryable_unavailable",
+			err: fmt.Errorf("reading credentials file: %w", &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  errors.New("file changed while opening"),
+			}),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "url_error_wrapped_fs_path_error_emfile_stays_retryable_unavailable",
+			err: &url.Error{
+				Op:  "Post",
+				URL: "https://oauth2.googleapis.com/token",
+				Err: fmt.Errorf("reading credentials file: %w", &fs.PathError{
+					Op:   "open",
+					Path: "/etc/otel/bq-sa.json",
+					Err:  syscall.EMFILE,
+				}),
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_wrapped_syscall_error_emfile_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  os.NewSyscallError("open", syscall.EMFILE),
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_eperm_permanent_auth",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  syscall.EPERM,
+			},
+			wantPerm:  true,
+			wantLabel: bqi.LabelAuth,
+		},
+		{
+			name: "fs_path_error_eisdir_permanent_auth",
+			err: &fs.PathError{
+				Op:   "read",
+				Path: "/etc/otel/creds-dir",
+				Err:  syscall.EISDIR,
+			},
+			wantPerm:  true,
+			wantLabel: bqi.LabelAuth,
+		},
+		{
+			name: "fs_path_error_enotdir_permanent_auth",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/file/creds.json",
+				Err:  syscall.ENOTDIR,
+			},
+			wantPerm:  true,
+			wantLabel: bqi.LabelAuth,
+		},
+		{
+			name:      "http_err_scheme_mismatch_direct_permanent_auth",
+			err:       stdhttp.ErrSchemeMismatch,
+			wantPerm:  true,
+			wantLabel: bqi.LabelAuth,
+		},
+		{
+			name: "http_err_scheme_mismatch_url_wrapped_permanent_auth",
+			err: &url.Error{
+				Op:  "Post",
+				URL: "https://127.0.0.1:8080/token",
+				Err: stdhttp.ErrSchemeMismatch,
+			},
+			wantPerm:  true,
+			wantLabel: bqi.LabelAuth,
+		},
+		{
+			name:      "impersonate_http_404_permanent_auth",
+			err:       errors.New(`impersonate: status code 404: {"error":{"code":404,"message":"Not found"}}`),
+			wantPerm:  true,
+			wantLabel: bqi.LabelAuth,
+		},
+		{
+			name:      "credentials_http_404_permanent_auth",
+			err:       errors.New(`credentials: status code 404: {"error":"not_found"}`),
+			wantPerm:  true,
+			wantLabel: bqi.LabelAuth,
+		},
+		{
+			name:      "bigquery_rest_googleapi_404_stays_invalid_stream",
+			err:       &googleapi.Error{Code: stdhttp.StatusNotFound, Message: "Not found: Table tenant-a-proj:otel_a.spans_a"},
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidStream,
+		},
+		{
+			name:      "bigquery_rest_apierror_404_stays_invalid_stream",
+			err:       parsed404APIErr,
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidStream,
+		},
+		{
+			name: "joined_googleapi_and_auth_404_stays_invalid_stream",
+			err: errors.Join(
+				&googleapi.Error{Code: stdhttp.StatusNotFound, Message: "Not found: Table tenant-a-proj:otel_a.spans_a"},
+				&auth.Error{Response: &stdhttp.Response{StatusCode: stdhttp.StatusNotFound}},
+			),
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidStream,
+		},
+		{
+			name:      "bare_transient_path_errno_emfile_stays_retryable_unavailable",
+			err:       fmt.Errorf("opening descriptor: %w", syscall.EMFILE),
 			wantPerm:  false,
 			wantLabel: bqi.LabelUnavailable,
 		},
@@ -212,6 +451,195 @@ func TestClassifyDestinationPrepareErrorFilesystemAndCredentialConfig(t *testing
 			wantLabel: bqi.LabelConnection,
 		},
 		{
+			name:      "transient_socket_errno_econnrefused_stays_retryable_connection",
+			err:       fmt.Errorf("socket dial: %w", syscall.ECONNREFUSED),
+			wantPerm:  false,
+			wantLabel: bqi.LabelConnection,
+		},
+		{
+			name:      "transient_socket_errno_econnreset_stays_retryable_connection",
+			err:       fmt.Errorf("socket read: %w", syscall.ECONNRESET),
+			wantPerm:  false,
+			wantLabel: bqi.LabelConnection,
+		},
+		{
+			name: "errors_join_context_canceled_and_url_wrapped_auth_403_stays_retryable",
+			err: errors.Join(
+				context.Canceled,
+				&url.Error{
+					Op:  "Post",
+					URL: "https://oauth2.googleapis.com/token",
+					Err: &auth.Error{Response: &stdhttp.Response{StatusCode: stdhttp.StatusForbidden}},
+				},
+			),
+			wantPerm:  false,
+			wantLabel: bqi.LabelCanceled,
+		},
+		{
+			name: "errors_join_context_deadline_and_url_wrapped_auth_403_stays_retryable",
+			err: errors.Join(
+				context.DeadlineExceeded,
+				&url.Error{
+					Op:  "Post",
+					URL: "https://oauth2.googleapis.com/token",
+					Err: &auth.Error{Response: &stdhttp.Response{StatusCode: stdhttp.StatusForbidden}},
+				},
+			),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "errors_join_unexpected_eof_and_url_wrapped_auth_403_stays_retryable",
+			err: errors.Join(
+				io.ErrUnexpectedEOF,
+				&url.Error{
+					Op:  "Post",
+					URL: "https://oauth2.googleapis.com/token",
+					Err: &auth.Error{Response: &stdhttp.Response{StatusCode: stdhttp.StatusForbidden}},
+				},
+			),
+			wantPerm:  false,
+			wantLabel: bqi.LabelConnection,
+		},
+		{
+			name: "errors_join_bq_backend_error_and_url_wrapped_auth_403_stays_retryable",
+			err: errors.Join(
+				&bq.Error{Reason: "backendError", Message: "temporary backend error"},
+				&url.Error{
+					Op:  "Post",
+					URL: "https://oauth2.googleapis.com/token",
+					Err: &auth.Error{Response: &stdhttp.Response{StatusCode: stdhttp.StatusForbidden}},
+				},
+			),
+			wantPerm:  false,
+			wantLabel: bqi.LabelInternal,
+		},
+		{
+			name: "errors_join_fs_path_enoent_and_url_wrapped_dial_error_permanent_auth",
+			err: errors.Join(
+				&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: syscall.ENOENT},
+				&url.Error{
+					Op:  "Get",
+					URL: "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/d",
+					Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+				},
+			),
+			wantPerm:  true,
+			wantLabel: bqi.LabelAuth,
+		},
+		{
+			name: "oauth2_400_temporarily_unavailable_stays_retryable_unavailable",
+			err: &oauth2.RetrieveError{
+				Response:  &stdhttp.Response{StatusCode: stdhttp.StatusBadRequest},
+				ErrorCode: "temporarily_unavailable",
+				Body:      []byte(`{"error":"temporarily_unavailable"}`),
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "oauth2_400_slow_down_stays_retryable_quota",
+			err: &oauth2.RetrieveError{
+				Response:  &stdhttp.Response{StatusCode: stdhttp.StatusBadRequest},
+				ErrorCode: "slow_down",
+				Body:      []byte(`{"error":"slow_down"}`),
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name: "oauth2_400_server_error_stays_retryable_unavailable",
+			err: &oauth2.RetrieveError{
+				Response:  &stdhttp.Response{StatusCode: stdhttp.StatusBadRequest},
+				ErrorCode: "server_error",
+				Body:      []byte(`{"error":"server_error"}`),
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "auth_error_400_temporarily_unavailable_body_stays_retryable_unavailable",
+			err: &auth.Error{
+				Response: &stdhttp.Response{StatusCode: stdhttp.StatusBadRequest},
+				Body:     []byte(`{"error":"temporarily_unavailable"}`),
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "auth_error_400_slow_down_body_stays_retryable_quota",
+			err: &auth.Error{
+				Response: &stdhttp.Response{StatusCode: stdhttp.StatusBadRequest},
+				Body:     []byte(`{"error":"slow_down"}`),
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name:      "credentials_400_temporarily_unavailable_stays_retryable_unavailable",
+			err:       errors.New(`credentials: status code 400: {"error":"temporarily_unavailable","error_description":"try again"}`),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name:      "credentials_400_slow_down_stays_retryable_quota",
+			err:       errors.New(`credentials: status code 400: {"error":"slow_down"}`),
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name:      "credentials_400_server_error_stays_retryable_unavailable",
+			err:       errors.New(`credentials: status code 400: {"error":"server_error"}`),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name:      "credentials_400_invalid_grant_remains_permanent",
+			err:       errors.New(`credentials: status code 400: {"error":"invalid_grant"}`),
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidArgument,
+		},
+		{
+			name: "oauth2_400_invalid_client_remains_permanent",
+			err: &oauth2.RetrieveError{
+				Response:  &stdhttp.Response{StatusCode: stdhttp.StatusBadRequest},
+				ErrorCode: "invalid_client",
+				Body:      []byte(`{"error":"invalid_client"}`),
+			},
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidArgument,
+		},
+		{
+			name:      "table_name_universe_domain_logs_with_transient_json_error_stays_retryable",
+			err:       fmt.Errorf("reading destination table metadata for tenant-a-proj.otel_a.universe_domain_logs: %w", rawSyntaxErr),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnknown,
+		},
+		{
+			name:      "table_name_gdch_service_account_audit_with_transient_json_error_stays_retryable",
+			err:       fmt.Errorf("reading destination table metadata for tenant-a-proj.otel_a.gdch_service_account_audit: %w", rawSyntaxErr),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnknown,
+		},
+		{
+			name:      "loading_credentials_file_generic_transient_error_stays_retryable",
+			err:       fmt.Errorf("loading credentials file %q: upstream transient backend timeout", "/etc/otel/bq-sa.json"),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnknown,
+		},
+		{
+			name:      "credentials_503_quoting_impersonate_403_stays_retryable_unavailable",
+			err:       errors.New(`credentials: status code 503: upstream proxy said "impersonate: status code 403: denied"`),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name:      "pipeline_compute_received_403_rows_not_metadata_error",
+			err:       errors.New("pipeline compute: Received 403 rows from upstream"),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnknown,
+		},
+		{
 			name:      "non_transient_bare_errno_enoent_not_connection",
 			err:       fmt.Errorf("unexpected syscall error: %w", syscall.ENOENT),
 			wantPerm:  false,
@@ -258,6 +686,7 @@ func TestClassifyDestinationPrepareErrorAuthOAuthAndMetadataHTTPCodes(t *testing
 		{code: stdhttp.StatusBadRequest, wantPerm: true, wantLabel: bqi.LabelInvalidArgument},
 		{code: stdhttp.StatusUnauthorized, wantPerm: false, wantLabel: bqi.LabelAuth},
 		{code: stdhttp.StatusForbidden, wantPerm: true, wantLabel: bqi.LabelPermission},
+		{code: stdhttp.StatusNotFound, wantPerm: true, wantLabel: bqi.LabelAuth},
 		{code: stdhttp.StatusTooManyRequests, wantPerm: false, wantLabel: bqi.LabelQuota},
 		{code: stdhttp.StatusInternalServerError, wantPerm: false, wantLabel: bqi.LabelInternal},
 		{code: stdhttp.StatusNotImplemented, wantPerm: true, wantLabel: bqi.LabelInvalidArgument},
@@ -567,6 +996,159 @@ func TestDynamicRoutingPrepareErrorsDestNegCacheLatching(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("transient_fs_path_error_emfile_does_not_poison_destNegCache_and_recovers_on_next_batch", func(t *testing.T) {
+		origAdmin := newDestinationAdmin
+		t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+		exp := newExporter(t, nil)
+		router := exp.router.(*fakeSignalRouter)
+		validMD, _, mdErr := exp.destinationMetadata()
+		require.NoError(t, mdErr)
+
+		var adminCalls atomic.Int32
+		newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+			if adminCalls.Add(1) == 1 {
+				return nil, fmt.Errorf("reading credentials file: %w", &fs.PathError{
+					Op:   "open",
+					Path: "/etc/otel/bq-sa.json",
+					Err:  syscall.EMFILE,
+				})
+			}
+			return &routingFakeAdmin{
+				key: project + "." + dataset,
+				onTableMetadata: func(string) (*bq.TableMetadata, error) {
+					return validMD, nil
+				},
+			}, nil
+		}
+
+		err1 := exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
+		require.Error(t, err1)
+		assert.False(t, consumererror.IsPermanent(err1), "transient EMFILE must remain retryable and not drop batch: %v", err1)
+		perm, label := classifyDestinationPrepareError(err1)
+		assert.False(t, perm, "EMFILE prepare error must not be permanent: %v", err1)
+		assert.Equal(t, bqi.LabelUnavailable, label)
+
+		exp.destReadyMu.Lock()
+		_, cached := exp.destNegCache[dest]
+		exp.destReadyMu.Unlock()
+		require.False(t, cached, "transient EMFILE must not poison destNegCache")
+
+		require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 2)))
+		assert.Equal(t, int32(2), adminCalls.Load(), "next batch must retry destination preparation and succeed")
+
+		exp.destReadyMu.Lock()
+		ready := exp.destReady[dest]
+		exp.destReadyMu.Unlock()
+		assert.True(t, ready)
+
+		assert.Equal(t, 1, router.batchCount(dest), "recovered batch must append rows")
+		assert.Equal(t, 1, router.rowCount(dest), "recovered batch must deliver 1 span row")
+	})
+
+	t.Run("directory_and_oversized_credentials_file_latch_destNegCache", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(t *testing.T, path string)
+		}{
+			{
+				name: "directory_path",
+				mutate: func(t *testing.T, path string) {
+					t.Helper()
+					require.NoError(t, os.Remove(path))
+					require.NoError(t, os.Mkdir(path, 0o700))
+				},
+			},
+			{
+				name: "oversized_file",
+				mutate: func(t *testing.T, path string) {
+					t.Helper()
+					require.NoError(t, os.WriteFile(path, bytes.Repeat([]byte{' '}, maxCredentialsFileBytes+1), 0o600))
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				credPath := filepath.Join(t.TempDir(), "creds.json")
+				require.NoError(t, os.WriteFile(credPath, []byte(`{"type":"service_account"}`), 0o600))
+
+				origAdmin := newDestinationAdmin
+				t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+				var adminCalls atomic.Int32
+				newDestinationAdmin = func(context.Context, string, string, ...option.ClientOption) (destinationAdmin, error) {
+					adminCalls.Add(1)
+					return &routingFakeAdmin{key: dest.Project + "." + dest.Dataset}, nil
+				}
+
+				exp := newExporter(t, func(cfg *Config) {
+					cfg.Credentials.JSON = ""
+					cfg.Credentials.File = credPath
+				})
+				tc.mutate(t, credPath)
+
+				err1 := exp.ensureRoutedDestination(context.Background(), dest)
+				require.Error(t, err1)
+				perm, label := classifyDestinationPrepareError(err1)
+				assert.True(t, perm, "%s must classify permanent: %v", tc.name, err1)
+				assert.Equal(t, bqi.LabelAuth, label)
+				assert.Zero(t, adminCalls.Load())
+
+				exp.destReadyMu.Lock()
+				_, cached := exp.destNegCache[dest]
+				exp.destReadyMu.Unlock()
+				require.True(t, cached, "%s must populate destNegCache", tc.name)
+			})
+		}
+	})
+
+	t.Run("table_names_containing_credential_keywords_do_not_poison_destNegCache_on_transient_error", func(t *testing.T) {
+		var rawSyntaxErr *json.SyntaxError
+		require.ErrorAs(t, json.Unmarshal([]byte("<html>502 Bad Gateway</html>"), new(map[string]any)), &rawSyntaxErr)
+
+		for _, tableName := range []string{"universe_domain_logs", "gdch_service_account_audit"} {
+			t.Run(tableName, func(t *testing.T) {
+				tableDest := bqi.DestinationKey{
+					Project: "tenant-a-proj",
+					Dataset: "otel_a",
+					Table:   tableName,
+				}
+				origAdmin := newDestinationAdmin
+				t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+				exp := newExporter(t, nil)
+				validMD, _, mdErr := exp.destinationMetadata()
+				require.NoError(t, mdErr)
+
+				var metaCalls atomic.Int32
+				newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+					return &routingFakeAdmin{
+						key: project + "." + dataset,
+						onTableMetadata: func(string) (*bq.TableMetadata, error) {
+							if metaCalls.Add(1) == 1 {
+								return nil, rawSyntaxErr
+							}
+							return validMD, nil
+						},
+					}, nil
+				}
+
+				err1 := exp.ensureRoutedDestination(context.Background(), tableDest)
+				require.Error(t, err1)
+				perm, label := classifyDestinationPrepareError(err1)
+				assert.False(t, perm, "table %s with transient JSON error must stay retryable: %v", tableName, err1)
+				assert.Equal(t, bqi.LabelUnknown, label)
+
+				exp.destReadyMu.Lock()
+				_, cached := exp.destNegCache[tableDest]
+				exp.destReadyMu.Unlock()
+				require.False(t, cached, "table %s must not poison destNegCache", tableName)
+
+				require.NoError(t, exp.ensureRoutedDestination(context.Background(), tableDest))
+				assert.Equal(t, int32(2), metaCalls.Load())
+			})
+		}
+	})
 }
 
 func TestIsPermissionDeniedReadExcludesAuthCarriers(t *testing.T) {
@@ -660,6 +1242,16 @@ func TestIsPermissionDeniedReadExcludesAuthCarriers(t *testing.T) {
 			},
 			want: false,
 		},
+		{
+			name: "grpc_per_rpc_creds_unauthenticated_wrapping_impersonate_403_does_not_defer",
+			err:  status.Errorf(codes.Unauthenticated, "transport: per-RPC creds failed due to error: %v", "impersonate: status code 403: "+iamDeniedBody),
+			want: false,
+		},
+		{
+			name: "grpc_per_rpc_creds_unauthenticated_wrapping_credentials_403_does_not_defer",
+			err:  status.Errorf(codes.Unauthenticated, "transport: per-RPC creds failed due to error: %v", "credentials: status code 403: "+iamDeniedBody),
+			want: false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -667,6 +1259,13 @@ func TestIsPermissionDeniedReadExcludesAuthCarriers(t *testing.T) {
 			assert.Equal(t, tc.want, isPermissionDeniedRead(tc.err))
 		})
 	}
+
+	t.Run("grpc_per_rpc_creds_auth_403_is_auth_token_carrier", func(t *testing.T) {
+		err := status.Errorf(codes.Unauthenticated, "transport: per-RPC creds failed due to error: %v", "impersonate: status code 403: denied")
+		assert.True(t, isAuthTokenCarrierError(err))
+		assert.False(t, isPermissionDeniedRead(err))
+		assert.False(t, isAuthTokenCarrierError(status.Error(codes.PermissionDenied, "impersonate: status code 403: quoted in BQ error")))
+	})
 }
 
 func TestDynamicRoutingPrepareAuthToken403VsBigQueryReadOnly403(t *testing.T) {
@@ -719,6 +1318,10 @@ func TestDynamicRoutingPrepareAuthToken403VsBigQueryReadOnly403(t *testing.T) {
 		{
 			name: "credentials_status_code_403",
 			err:  errors.New(`credentials: status code 403: {"error":{"code":403,"status":"PERMISSION_DENIED"}}`),
+		},
+		{
+			name: "grpc_per_rpc_creds_unauthenticated_wrapping_impersonate_403",
+			err:  status.Errorf(codes.Unauthenticated, "transport: per-RPC creds failed due to error: %v", `impersonate: status code 403: {"error":{"code":403,"status":"PERMISSION_DENIED"}}`),
 		},
 	}
 
@@ -1161,5 +1764,610 @@ func TestDynamicRoutingPrepareRealAuthEndpointsEndToEnd(t *testing.T) {
 		ready := exp.destReady[dest]
 		exp.destReadyMu.Unlock()
 		assert.True(t, ready)
+	})
+
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		body        string
+		wantPerm    bool
+		wantLabel   string
+	}{
+		{
+			name:        "sts_form_urlencoded_400_temporarily_unavailable_recovers",
+			contentType: "application/x-www-form-urlencoded",
+			body:        "error=temporarily_unavailable&error_description=transient+upstream+blip",
+			wantPerm:    false,
+			wantLabel:   bqi.LabelUnavailable,
+		},
+		{
+			name:        "sts_text_plain_400_slow_down_recovers",
+			contentType: "text/plain; charset=utf-8",
+			body:        "error=slow_down&error_description=back+off",
+			wantPerm:    false,
+			wantLabel:   bqi.LabelQuota,
+		},
+		{
+			name:        "sts_form_urlencoded_400_server_error_recovers",
+			contentType: "application/x-www-form-urlencoded; charset=utf-8",
+			body:        "error=server_error&error_description=upstream+error",
+			wantPerm:    false,
+			wantLabel:   bqi.LabelUnavailable,
+		},
+		{
+			name:        "sts_form_urlencoded_400_invalid_grant_latches_destNegCache",
+			contentType: "application/x-www-form-urlencoded",
+			body:        "error=invalid_grant&error_description=revoked",
+			wantPerm:    true,
+			wantLabel:   bqi.LabelInvalidArgument,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stsHits, bqHits atomic.Int32
+			stsSrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, _ *stdhttp.Request) {
+				if stsHits.Add(1) == 1 || tc.wantPerm {
+					w.Header().Set("Content-Type", tc.contentType)
+					w.WriteHeader(stdhttp.StatusBadRequest)
+					_, _ = w.Write([]byte(tc.body))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"sts-ok","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`))
+			}))
+			t.Cleanup(stsSrv.Close)
+			bqSrv := newBQServer(t, &bqHits)
+
+			subjectPath := filepath.Join(t.TempDir(), "subject-token")
+			writePrivateFile(t, subjectPath, []byte("subject"))
+			credJSON := fmt.Sprintf(`{
+				"type": "external_account",
+				"audience": "test-audience",
+				"subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+				"token_url": %q,
+				"credential_source": {"file": %q}
+			}`, stsSrv.URL, subjectPath)
+
+			exp := newRoutedExporter(t, bqSrv.URL, false, func(cfg *Config) {
+				cfg.Credentials.JSON = configopaque.String(credJSON)
+			})
+
+			err1 := exp.ensureRoutedDestination(context.Background(), dest)
+			require.Error(t, err1)
+			perm, label := classifyDestinationPrepareError(err1)
+			assert.Equal(t, tc.wantPerm, perm, "unexpected permanence for %s: %v", tc.name, err1)
+			assert.Equal(t, tc.wantLabel, label, "unexpected label for %s: %v", tc.name, err1)
+			assert.Zero(t, bqHits.Load())
+
+			exp.destReadyMu.Lock()
+			_, cached := exp.destNegCache[dest]
+			exp.destReadyMu.Unlock()
+			assert.Equal(t, tc.wantPerm, cached, "destNegCache mismatch for %s", tc.name)
+
+			if !tc.wantPerm {
+				require.NoError(t, exp.ensureRoutedDestination(context.Background(), dest))
+				assert.Equal(t, int32(2), stsHits.Load())
+				assert.Equal(t, int32(2), bqHits.Load())
+			}
+		})
+	}
+
+	t.Run("authorized_user_form_urlencoded_400_temporarily_unavailable_recovers", func(t *testing.T) {
+		var tokHits atomic.Int32
+		tokSrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, _ *stdhttp.Request) {
+			if tokHits.Add(1) == 1 {
+				w.Header().Set("Content-Type", "application/x-www-form-urlencoded")
+				w.WriteHeader(stdhttp.StatusBadRequest)
+				_, _ = w.Write([]byte("error=temporarily_unavailable&error_description=try+again"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"au-ok","token_type":"Bearer","expires_in":3600}`))
+		}))
+		t.Cleanup(tokSrv.Close)
+
+		credJSON := `{
+			"type": "authorized_user",
+			"client_id": "test-client-id",
+			"client_secret": "test-client-secret",
+			"refresh_token": "test-refresh-token"
+		}`
+		creds, err := credentials.NewCredentialsFromJSON(credentials.AuthorizedUser, []byte(credJSON), &credentials.DetectOptions{
+			TokenURL: tokSrv.URL,
+			Client:   tokSrv.Client(),
+		})
+		require.NoError(t, err)
+
+		origAdmin := newDestinationAdmin
+		t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+		exp := newRoutedExporter(t, "http://127.0.0.1:1", false, nil)
+		validMD, _, mdErr := exp.destinationMetadata()
+		require.NoError(t, mdErr)
+
+		newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+			return &routingFakeAdmin{
+				key: project + "." + dataset,
+				onDatasetMetadata: func(ctx context.Context) (*bq.DatasetMetadata, error) {
+					if _, tokErr := creds.Token(ctx); tokErr != nil {
+						return nil, tokErr
+					}
+					return &bq.DatasetMetadata{Location: "US"}, nil
+				},
+				onTableMetadata: func(string) (*bq.TableMetadata, error) {
+					return validMD, nil
+				},
+			}, nil
+		}
+
+		err1 := exp.ensureRoutedDestination(context.Background(), dest)
+		require.Error(t, err1)
+		perm, label := classifyDestinationPrepareError(err1)
+		assert.False(t, perm, "authorized_user form-urlencoded temporarily_unavailable must stay retryable: %v", err1)
+		assert.Equal(t, bqi.LabelUnavailable, label)
+		verdict := bqi.ClassifyClientError(err1)
+		assert.Equal(t, bqi.Retryable, verdict.Class)
+		assert.Equal(t, bqi.LabelUnavailable, verdict.Label)
+
+		exp.destReadyMu.Lock()
+		_, cached := exp.destNegCache[dest]
+		exp.destReadyMu.Unlock()
+		assert.False(t, cached, "authorized_user transient 400 must not poison destNegCache")
+
+		require.NoError(t, exp.ensureRoutedDestination(context.Background(), dest))
+		assert.Equal(t, int32(2), tokHits.Load())
+	})
+
+	t.Run("credential_url_parse_errors_latch_destNegCache_end_to_end", func(t *testing.T) {
+		subjectPath := filepath.Join(t.TempDir(), "subject-token")
+		writePrivateFile(t, subjectPath, []byte("subject"))
+
+		type urlParsePayload struct {
+			name    string
+			body    func(sourceSTSURL string) string
+			wantSub string
+		}
+		payloads := []urlParsePayload{
+			{
+				name: "external_account_bad_token_url",
+				body: func(string) string {
+					return fmt.Sprintf(`{
+						"type": "external_account",
+						"audience": "test-audience",
+						"subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+						"token_url": "://bad-token-url",
+						"credential_source": {"file": %q}
+					}`, subjectPath)
+				},
+				wantSub: `parse "://bad-token-url"`,
+			},
+			{
+				name: "external_account_bad_credential_source_url",
+				body: func(sourceSTSURL string) string {
+					return fmt.Sprintf(`{
+						"type": "external_account",
+						"audience": "test-audience",
+						"subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+						"token_url": %q,
+						"credential_source": {"url": "://bad-source-url"}
+					}`, sourceSTSURL)
+				},
+				wantSub: `parse "://bad-source-url"`,
+			},
+			{
+				name: "external_account_authorized_user_bad_token_url",
+				body: func(string) string {
+					return `{
+						"type": "external_account_authorized_user",
+						"audience": "test-audience",
+						"refresh_token": "test-refresh",
+						"token_url": "://bad-eaau-url",
+						"client_id": "test-client",
+						"client_secret": "test-secret"
+					}`
+				},
+				wantSub: `parse "://bad-eaau-url"`,
+			},
+			{
+				name: "impersonated_service_account_bad_impersonation_url",
+				body: func(sourceSTSURL string) string {
+					return fmt.Sprintf(`{
+						"type": "impersonated_service_account",
+						"service_account_impersonation_url": "://bad-imp-url",
+						"source_credentials": {
+							"type": "external_account",
+							"audience": "test-audience",
+							"subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+							"token_url": %q,
+							"credential_source": {"file": %q}
+						}
+					}`, sourceSTSURL, subjectPath)
+				},
+				wantSub: `parse "://bad-imp-url"`,
+			},
+		}
+
+		modes := []string{"rotated_file", "lazy_adc", "inline_json"}
+		for _, mode := range modes {
+			for _, tc := range payloads {
+				t.Run(mode+"_"+tc.name, func(t *testing.T) {
+					var sourceHits, bqHits atomic.Int32
+					sourceSrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, _ *stdhttp.Request) {
+						sourceHits.Add(1)
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{"access_token":"source-token","token_type":"Bearer","expires_in":3600}`))
+					}))
+					t.Cleanup(sourceSrv.Close)
+					bqSrv := newBQServer(t, &bqHits)
+					credJSON := tc.body(sourceSrv.URL)
+
+					var credPath string
+					var exp *tracesExporter
+					switch mode {
+					case "rotated_file":
+						credPath = filepath.Join(t.TempDir(), "creds.json")
+						writePrivateFile(t, credPath, []byte(`{"type":"service_account"}`))
+						exp = newRoutedExporter(t, bqSrv.URL, false, func(cfg *Config) {
+							cfg.Credentials.File = credPath
+						})
+						writePrivateFile(t, credPath, []byte(credJSON))
+					case "lazy_adc":
+						credPath = filepath.Join(t.TempDir(), "adc.json")
+						writePrivateFile(t, credPath, []byte(credJSON))
+						t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credPath)
+						exp = newRoutedExporter(t, bqSrv.URL, false, func(cfg *Config) {
+							cfg.Quarantine.Enabled = false
+						})
+					case "inline_json":
+						exp = newRoutedExporter(t, bqSrv.URL, false, func(cfg *Config) {
+							cfg.Credentials.JSON = configopaque.String(credJSON)
+						})
+					}
+
+					err1 := exp.ensureRoutedDestination(context.Background(), dest)
+					require.Error(t, err1)
+					assert.Contains(t, err1.Error(), tc.wantSub)
+					perm, label := classifyDestinationPrepareError(err1)
+					assert.True(t, perm, "%s %s must classify permanent: %v", mode, tc.name, err1)
+					assert.Equal(t, bqi.LabelAuth, label)
+					assert.Equal(t, bqi.Verdict{Class: bqi.Permanent, Owner: bqi.OwnerExporter, Label: bqi.LabelAuth}, bqi.ClassifyClientError(err1))
+					assert.Zero(t, bqHits.Load(), "must not reach BigQuery when credential URL parse fails")
+
+					exp.destReadyMu.Lock()
+					_, cached := exp.destNegCache[dest]
+					deferred := exp.destDeferred[dest]
+					exp.destReadyMu.Unlock()
+					require.True(t, cached, "%s %s must latch destNegCache", mode, tc.name)
+					assert.False(t, deferred, "%s %s must not defer", mode, tc.name)
+
+					hitsBeforeSecond := sourceHits.Load()
+					err2 := exp.ensureRoutedDestination(context.Background(), dest)
+					require.Error(t, err2)
+					assert.Equal(t, hitsBeforeSecond, sourceHits.Load(), "second call must hit destNegCache without re-invoking token minting")
+					assert.Zero(t, bqHits.Load(), "second call must hit destNegCache without reaching BigQuery")
+				})
+			}
+		}
+	})
+}
+
+type stubRoutingNetErr struct {
+	timeout bool
+}
+
+func (e stubRoutingNetErr) Error() string   { return "stub routing net error" }
+func (e stubRoutingNetErr) Timeout() bool   { return e.timeout }
+func (e stubRoutingNetErr) Temporary() bool { return true }
+
+func TestClassifyDestinationPrepareErrorStructuredGuardsAndRotations(t *testing.T) {
+	t.Run("structured_api_and_grpc_errors_ignore_embedded_auth_text", func(t *testing.T) {
+		bqQuotaMsg := `Access Denied: credentials: status code 403: {"error":{"status":"RESOURCE_EXHAUSTED"}}`
+		apiErr403, ok := apierror.FromError(&googleapi.Error{Code: stdhttp.StatusForbidden, Message: "credentials: status code 403: denied"})
+		require.True(t, ok)
+
+		cases := []struct {
+			name            string
+			err             error
+			wantPerm        bool
+			wantLabel       string
+			wantAuthCarrier bool
+			wantPermRead    bool
+		}{
+			{
+				name:            "grpc_unavailable_quoting_credentials_403_stays_retryable_unavailable",
+				err:             status.Error(codes.Unavailable, "upstream rpc failed: credentials: status code 403: denied"),
+				wantPerm:        false,
+				wantLabel:       bqi.LabelUnavailable,
+				wantAuthCarrier: false,
+				wantPermRead:    false,
+			},
+			{
+				name:            "bq_error_ptr_unknown_reason_quoting_credentials_403_stays_retryable_unknown",
+				err:             &bq.Error{Reason: "customUnknown", Message: "credentials: status code 403: denied"},
+				wantPerm:        false,
+				wantLabel:       bqi.LabelUnknown,
+				wantAuthCarrier: false,
+				wantPermRead:    false,
+			},
+			{
+				name:            "bq_error_val_unknown_reason_quoting_credentials_403_stays_retryable_unknown",
+				err:             bq.Error{Reason: "customUnknown", Message: "credentials: status code 403: denied"},
+				wantPerm:        false,
+				wantLabel:       bqi.LabelUnknown,
+				wantAuthCarrier: false,
+				wantPermRead:    false,
+			},
+			{
+				name:            "googleapi_403_quoting_auth_quota_body_stays_permanent_permission",
+				err:             &googleapi.Error{Code: stdhttp.StatusForbidden, Message: bqQuotaMsg},
+				wantPerm:        true,
+				wantLabel:       bqi.LabelPermission,
+				wantAuthCarrier: false,
+				wantPermRead:    true,
+			},
+			{
+				name:            "apierror_403_quoting_credentials_403_not_auth_carrier",
+				err:             apiErr403,
+				wantPerm:        true,
+				wantLabel:       bqi.LabelPermission,
+				wantAuthCarrier: false,
+				wantPermRead:    true,
+			},
+			{
+				name:            "grpc_permission_denied_quoting_credentials_403_not_auth_carrier",
+				err:             status.Error(codes.PermissionDenied, "credentials: status code 403: denied"),
+				wantPerm:        true,
+				wantLabel:       bqi.LabelPermission,
+				wantAuthCarrier: false,
+				wantPermRead:    true,
+			},
+			{
+				name:            "googleapi_403_rateLimitExceeded_joined_with_url_error_stays_retryable_quota",
+				err:             errors.Join(&googleapi.Error{Code: stdhttp.StatusForbidden, Errors: []googleapi.ErrorItem{{Reason: "rateLimitExceeded"}}}, &url.Error{Op: "Get", URL: "https://bigquery.googleapis.com", Err: errors.New("wrapped")}),
+				wantPerm:        false,
+				wantLabel:       bqi.LabelQuota,
+				wantAuthCarrier: false,
+				wantPermRead:    false,
+			},
+			{
+				name:            "outer_credentials_503_quoting_metadata_403_stays_retryable_unavailable",
+				err:             errors.New("credentials: status code 503: upstream metadata: compute: Received 403 `Forbidden`"),
+				wantPerm:        false,
+				wantLabel:       bqi.LabelUnavailable,
+				wantAuthCarrier: true,
+				wantPermRead:    false,
+			},
+			{
+				name:            "outer_metadata_503_quoting_impersonate_403_stays_retryable_unavailable",
+				err:             errors.New("compute: Received 503 `impersonate: status code 403: denied`"),
+				wantPerm:        false,
+				wantLabel:       bqi.LabelUnavailable,
+				wantAuthCarrier: true,
+				wantPermRead:    false,
+			},
+			{
+				name:            "outer_metadata_403_quoting_impersonate_quota_json_stays_permanent_permission",
+				err:             errors.New("compute: Received 403 `upstream: impersonate: status code 403: {\"error\":{\"status\":\"RESOURCE_EXHAUSTED\"}}`"),
+				wantPerm:        true,
+				wantLabel:       bqi.LabelPermission,
+				wantAuthCarrier: true,
+				wantPermRead:    false,
+			},
+			{
+				name:            "outer_metadata_400_quoting_credentials_slow_down_stays_permanent_invalid_argument",
+				err:             errors.New("compute: Received 400 `upstream: credentials: status code 400: {\"error\":\"slow_down\"}`"),
+				wantPerm:        true,
+				wantLabel:       bqi.LabelInvalidArgument,
+				wantAuthCarrier: true,
+				wantPermRead:    false,
+			},
+			{
+				name:            "bq_error_ptr_unknown_reason_quoting_cred_config_msg_stays_retryable_unknown",
+				err:             &bq.Error{Reason: "customUnknown", Message: "Query failed: unknown credential type: custom"},
+				wantPerm:        false,
+				wantLabel:       bqi.LabelUnknown,
+				wantAuthCarrier: false,
+				wantPermRead:    false,
+			},
+			{
+				name:            "bq_error_val_unknown_reason_quoting_cred_config_msg_stays_retryable_unknown",
+				err:             bq.Error{Reason: "customUnknown", Message: "Query failed: unknown credential type: custom"},
+				wantPerm:        false,
+				wantLabel:       bqi.LabelUnknown,
+				wantAuthCarrier: false,
+				wantPermRead:    false,
+			},
+			{
+				name:            "grpc_unknown_quoting_cred_config_msg_stays_retryable_unknown",
+				err:             status.Error(codes.Unknown, "upstream error: unknown credential type: custom"),
+				wantPerm:        false,
+				wantLabel:       bqi.LabelUnknown,
+				wantAuthCarrier: false,
+				wantPermRead:    false,
+			},
+			{
+				name:            "bq_error_ptr_joined_with_cred_url_parse_stays_retryable_unknown",
+				err:             errors.Join(&bq.Error{Reason: "customUnknown", Message: "server failure"}, fmt.Errorf("credentials: failed to properly build http request: %w", &url.Error{Op: "parse", URL: "://bad", Err: errors.New("missing protocol scheme")})),
+				wantPerm:        false,
+				wantLabel:       bqi.LabelUnknown,
+				wantAuthCarrier: false,
+				wantPermRead:    false,
+			},
+			{
+				name:            "credentials_403_quota_body_quoting_impersonate_403_stays_retryable_quota",
+				err:             errors.New(`credentials: status code 403: {"error":{"code":403,"status":"RESOURCE_EXHAUSTED","message":"impersonate: status code 403: quota"}}`),
+				wantPerm:        false,
+				wantLabel:       bqi.LabelQuota,
+				wantAuthCarrier: true,
+				wantPermRead:    false,
+			},
+			{
+				name:            "joined_custom_net_timeout_and_enoent_stays_retryable_connection",
+				err:             errors.Join(stubRoutingNetErr{timeout: true}, syscall.ENOENT),
+				wantPerm:        false,
+				wantLabel:       bqi.LabelConnection,
+				wantAuthCarrier: false,
+				wantPermRead:    false,
+			},
+			{
+				name:            "joined_enoent_and_custom_net_timeout_stays_retryable_connection",
+				err:             errors.Join(syscall.ENOENT, stubRoutingNetErr{timeout: true}),
+				wantPerm:        false,
+				wantLabel:       bqi.LabelConnection,
+				wantAuthCarrier: false,
+				wantPermRead:    false,
+			},
+			{
+				name:            "non_timeout_custom_net_error_stays_retryable_connection",
+				err:             stubRoutingNetErr{timeout: false},
+				wantPerm:        false,
+				wantLabel:       bqi.LabelConnection,
+				wantAuthCarrier: false,
+				wantPermRead:    false,
+			},
+			{
+				name:            "auth_temp_fallback_when_earlier_carrier_has_non_error_status",
+				err:             errors.Join(&oauth2.RetrieveError{Response: &stdhttp.Response{StatusCode: stdhttp.StatusOK}}, &auth.Error{Response: &stdhttp.Response{StatusCode: stdhttp.StatusServiceUnavailable}}),
+				wantPerm:        false,
+				wantLabel:       bqi.LabelUnavailable,
+				wantAuthCarrier: true,
+				wantPermRead:    false,
+			},
+			{
+				name:            "permanent_credential_config_gdch_format_version",
+				err:             errors.New(`loading credentials file "/etc/gdch.json": credentials: unsupported gdch_service_account format "2"`),
+				wantPerm:        true,
+				wantLabel:       bqi.LabelAuth,
+				wantAuthCarrier: false,
+				wantPermRead:    false,
+			},
+			{
+				name:            "permanent_credential_config_impersonated_missing_source",
+				err:             errors.New("missing 'source_credentials' field or 'service_account_impersonation_url' in credentials"),
+				wantPerm:        true,
+				wantLabel:       bqi.LabelAuth,
+				wantAuthCarrier: false,
+				wantPermRead:    false,
+			},
+			{
+				name:            "permanent_credential_config_mtls_universe_domain",
+				err:             errors.New(`mTLS client certificate is not supported for universe domain "apis-tpclp.goog"`),
+				wantPerm:        true,
+				wantLabel:       bqi.LabelAuth,
+				wantAuthCarrier: false,
+				wantPermRead:    false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				perm, label := classifyDestinationPrepareError(tc.err)
+				assert.Equal(t, tc.wantPerm, perm)
+				assert.Equal(t, tc.wantLabel, label)
+				assert.Equal(t, tc.wantAuthCarrier, isAuthTokenCarrierError(tc.err))
+				assert.Equal(t, tc.wantPermRead, isPermissionDeniedRead(tc.err))
+			})
+		}
+	})
+
+	t.Run("rotated_credentials_file_and_lazy_adc_permanent_validation_errors_latch_destNegCache", func(t *testing.T) {
+		dest := bqi.DestinationKey{
+			Project: "tenant-a-proj",
+			Dataset: "otel_a",
+			Table:   "spans_a",
+		}
+		rotatedCases := []struct {
+			name string
+			body string
+		}{
+			{name: "impersonated_service_account_missing_source", body: `{"type":"impersonated_service_account"}`},
+			{name: "authorized_user_missing_fields", body: `{"type":"authorized_user"}`},
+			{name: "external_account_missing_fields", body: `{"type":"external_account"}`},
+			{name: "external_account_authorized_user_missing_fields", body: `{"type":"external_account_authorized_user"}`},
+			{
+				name: "external_account_workforce_pool_user_project_non_workforce",
+				body: `{"type":"external_account","audience":"//iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/my-pool/providers/my-provider","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":"https://sts.googleapis.com/v1/token","workforce_pool_user_project":"123456789","credential_source":{"file":"/tmp/token"}}`,
+			},
+		}
+		for _, tc := range rotatedCases {
+			t.Run("rotated_"+tc.name, func(t *testing.T) {
+				credPath := filepath.Join(t.TempDir(), "creds.json")
+				require.NoError(t, os.WriteFile(credPath, []byte(`{"type":"service_account"}`), 0o600))
+
+				cfg := routingTestConfig(false, false)
+				cfg.Credentials.JSON = ""
+				cfg.Credentials.File = credPath
+				require.NoError(t, cfg.Validate())
+
+				exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+				require.NoError(t, err)
+				enc, err := protoenc.New(exp.schema)
+				require.NoError(t, err)
+				exp.enc = enc
+				exp.router = newFakeSignalRouter()
+				exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+				t.Cleanup(func() {
+					exp.lifetimeCancel()
+					exp.destPrepareWG.Wait()
+				})
+
+				require.NoError(t, os.WriteFile(credPath, []byte(tc.body), 0o600))
+
+				err1 := exp.ensureRoutedDestination(context.Background(), dest)
+				require.Error(t, err1)
+				perm, label := classifyDestinationPrepareError(err1)
+				assert.True(t, perm, "rotated %s must classify permanent: %v", tc.name, err1)
+				assert.Equal(t, bqi.LabelAuth, label)
+				assert.Equal(t, bqi.Verdict{Class: bqi.Permanent, Owner: bqi.OwnerExporter, Label: bqi.LabelAuth}, bqi.ClassifyClientError(err1))
+
+				exp.destReadyMu.Lock()
+				_, cached := exp.destNegCache[dest]
+				exp.destReadyMu.Unlock()
+				assert.True(t, cached, "rotated %s must latch destNegCache", tc.name)
+			})
+		}
+
+		lazyADCCases := []struct {
+			name string
+			body string
+		}{
+			{name: "impersonated_service_account_missing_source", body: `{"type":"impersonated_service_account"}`},
+			{name: "external_account_string_credential_source", body: `{"type":"external_account","credential_source":"bad"}`},
+		}
+		for _, tc := range lazyADCCases {
+			t.Run("lazy_adc_"+tc.name, func(t *testing.T) {
+				adcPath := filepath.Join(t.TempDir(), "adc.json")
+				require.NoError(t, os.WriteFile(adcPath, []byte(tc.body), 0o600))
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+
+				cfg := routingTestConfig(false, false)
+				cfg.Credentials.JSON = ""
+				cfg.Credentials.File = ""
+				cfg.Quarantine.Enabled = false
+				require.NoError(t, cfg.Validate())
+
+				exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+				require.NoError(t, err)
+				enc, err := protoenc.New(exp.schema)
+				require.NoError(t, err)
+				exp.enc = enc
+				exp.router = newFakeSignalRouter()
+				exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+				t.Cleanup(func() {
+					exp.lifetimeCancel()
+					exp.destPrepareWG.Wait()
+				})
+
+				err1 := exp.ensureRoutedDestination(context.Background(), dest)
+				require.Error(t, err1)
+				perm, label := classifyDestinationPrepareError(err1)
+				assert.True(t, perm, "lazy ADC %s must classify permanent: %v", tc.name, err1)
+				assert.Equal(t, bqi.LabelAuth, label)
+
+				exp.destReadyMu.Lock()
+				_, cached := exp.destNegCache[dest]
+				exp.destReadyMu.Unlock()
+				assert.True(t, cached, "lazy ADC %s must latch destNegCache", tc.name)
+			})
+		}
 	})
 }

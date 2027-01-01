@@ -11,8 +11,6 @@ import (
 	"io/fs"
 	"net"
 	stdhttp "net/http"
-	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -338,17 +336,6 @@ func wrapPermanentPrepareError(label string, err error) error {
 	return &permanentPrepareError{label: label, err: err}
 }
 
-func unwrapURLErrors(err error) error {
-	cur := err
-	for {
-		var urlErr *url.Error
-		if !errors.As(cur, &urlErr) || urlErr == nil || urlErr.Err == nil {
-			return cur
-		}
-		cur = urlErr.Err
-	}
-}
-
 func normalizeAPIReason(reason string) string {
 	r := strings.ToLower(strings.TrimSpace(reason))
 	r = strings.ReplaceAll(r, "_", "")
@@ -416,61 +403,57 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 		return true, bqi.LabelUnknown
 	}
 
-	// Unwrap *url.Error before checking filesystem or network errors so
-	// *url.Error-wrapped TLS verification, filesystem, or credential errors
-	// are not masked as transient connection errors.
-	inner := unwrapURLErrors(err)
-
-	if errors.Is(inner, context.Canceled) {
+	if errors.Is(err, context.Canceled) {
 		return false, bqi.LabelCanceled
 	}
-	if errors.Is(inner, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) {
 		return false, bqi.LabelUnavailable
 	}
-	if bqi.IsTLSCertVerificationError(inner) {
+	if bqi.IsTLSCertVerificationError(err) {
 		return true, bqi.LabelAuth
 	}
 	// Check *fs.PathError before network checks because local filesystem errors
 	// (such as ENOENT/EACCES on credential or CA files) wrap syscall.Errno,
 	// which satisfies net.Error.
 	var pathErr *fs.PathError
-	if errors.As(inner, &pathErr) && pathErr != nil {
-		if errors.Is(pathErr, os.ErrDeadlineExceeded) {
+	if errors.As(err, &pathErr) && pathErr != nil {
+		if bqi.IsTransientPathError(pathErr) {
 			return false, bqi.LabelUnavailable
 		}
 		return true, bqi.LabelAuth
 	}
-	if errors.Is(inner, io.EOF) || errors.Is(inner, io.ErrUnexpectedEOF) {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return false, bqi.LabelConnection
 	}
 	var dnsErr *net.DNSError
-	if errors.As(inner, &dnsErr) {
+	if errors.As(err, &dnsErr) {
 		return false, bqi.LabelConnection
 	}
 	var opErr *net.OpError
-	if errors.As(inner, &opErr) {
+	if errors.As(err, &opErr) {
 		return false, bqi.LabelConnection
 	}
 	var errno syscall.Errno
-	if errors.As(inner, &errno) {
+	if errors.As(err, &errno) {
 		if errno.Timeout() || bqi.IsTransientSocketErrno(errno) {
 			return false, bqi.LabelConnection
 		}
-	} else {
-		var netErr net.Error
-		if errors.As(inner, &netErr) {
-			return false, bqi.LabelConnection
+		if bqi.IsTransientPathErrno(errno) {
+			return false, bqi.LabelUnavailable
 		}
+	}
+	if bqi.HasNonURLNetError(err, false) {
+		return false, bqi.LabelConnection
 	}
 
 	var bqErrPtr *bq.Error
-	if errors.As(inner, &bqErrPtr) && bqErrPtr != nil {
+	if errors.As(err, &bqErrPtr) && bqErrPtr != nil {
 		if perm, lbl, ok := classifyBQReason(bqErrPtr.Reason); ok {
 			return perm, lbl
 		}
 	}
 	var bqErrVal bq.Error
-	if errors.As(inner, &bqErrVal) {
+	if errors.As(err, &bqErrVal) {
 		if perm, lbl, ok := classifyBQReason(bqErrVal.Reason); ok {
 			return perm, lbl
 		}
@@ -478,37 +461,22 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 
 	httpCode := 0
 	var googleErr *googleapi.Error
-	if errors.As(inner, &googleErr) && googleErr != nil {
-		httpCode = googleErr.Code
-	} else if errors.As(err, &googleErr) && googleErr != nil {
+	if errors.As(err, &googleErr) && googleErr != nil {
 		httpCode = googleErr.Code
 	}
-	authCode, authTemp := bqi.ExtractAuthHTTPStatus(inner)
-	if authCode == 0 || !authTemp {
-		outerCode, outerTemp := bqi.ExtractAuthHTTPStatus(err)
-		if authCode == 0 {
-			authCode = outerCode
-		}
-		authTemp = authTemp || outerTemp
-	}
+	authCode, authTemp := bqi.ExtractAuthHTTPStatus(err)
 	if httpCode == 0 {
 		httpCode = authCode
 	}
 	var grpcStatus *status.Status
 	grpcCode := codes.Unknown
-	if st, ok := status.FromError(inner); ok {
-		grpcStatus = st
-		grpcCode = st.Code()
-	} else if st, ok := status.FromError(err); ok {
+	if st, ok := status.FromError(err); ok {
 		grpcStatus = st
 		grpcCode = st.Code()
 	}
-	apiErr, hasAPIErr := bqi.ExtractAPIError(inner)
-	if !hasAPIErr {
-		apiErr, hasAPIErr = bqi.ExtractAPIError(err)
-	}
+	apiErr, hasAPIErr := bqi.ExtractAPIError(err)
 	if hasAPIErr {
-		if httpCode == 0 {
+		if httpCode == 0 && apiErr.HTTPCode() > 0 {
 			httpCode = apiErr.HTTPCode()
 		}
 		if grpcCode == codes.Unknown {
@@ -518,6 +486,8 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 			}
 		}
 	}
+
+	hasHTTPAPIErr := googleErr != nil || (hasAPIErr && apiErr.HTTPCode() > 0)
 
 	switch {
 	case httpCode >= stdhttp.StatusMultipleChoices && httpCode < stdhttp.StatusBadRequest:
@@ -539,11 +509,14 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 		return false, bqi.LabelAuth
 	case httpCode == stdhttp.StatusForbidden:
 		if bqi.HasRetryableQuotaDetail(googleErr, apiErr, grpcStatus) ||
-			(googleErr == nil && authCode == stdhttp.StatusForbidden && (bqi.HasRetryableAuthQuotaBody(inner) || bqi.HasRetryableAuthQuotaBody(err))) {
+			(googleErr == nil && authCode == stdhttp.StatusForbidden && bqi.HasRetryableAuthQuotaBody(err)) {
 			return false, bqi.LabelQuota
 		}
 		return true, bqi.LabelPermission
 	case httpCode == stdhttp.StatusNotFound:
+		if !hasHTTPAPIErr && authCode == stdhttp.StatusNotFound {
+			return true, bqi.LabelAuth
+		}
 		return true, bqi.LabelInvalidStream
 	case httpCode == stdhttp.StatusBadRequest:
 		if googleErr != nil {
@@ -556,6 +529,14 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 		if hasAPIErr {
 			if lbl, ok := isRetryableBQJobOrStorageReason(apiErr.Reason()); ok {
 				return false, lbl
+			}
+		}
+		if !hasHTTPAPIErr {
+			if lbl, ok := bqi.ClassifyTransientOAuthError(err); ok {
+				return false, lbl
+			}
+			if authTemp {
+				return false, bqi.LabelUnavailable
 			}
 		}
 		return true, bqi.LabelInvalidArgument
@@ -596,7 +577,7 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 		return true, bqi.LabelInvalidArgument
 	}
 
-	if bqi.IsPermanentCredentialConfigMessage(inner) || bqi.IsPermanentCredentialConfigMessage(err) {
+	if bqi.IsPermanentCredentialConfigMessage(err) || bqi.IsCredentialURLParseError(err) {
 		return true, bqi.LabelAuth
 	}
 	return false, bqi.LabelUnknown
@@ -611,35 +592,28 @@ func isAuthTokenCarrierError(err error) bool {
 	if err == nil {
 		return false
 	}
-	inner := unwrapURLErrors(err)
 	var googleErr *googleapi.Error
-	if (errors.As(inner, &googleErr) && googleErr != nil) ||
-		(errors.As(err, &googleErr) && googleErr != nil) {
+	if errors.As(err, &googleErr) && googleErr != nil {
 		return false
 	}
 	var bqErrPtr *bq.Error
-	if (errors.As(inner, &bqErrPtr) && bqErrPtr != nil) ||
-		(errors.As(err, &bqErrPtr) && bqErrPtr != nil) {
+	if errors.As(err, &bqErrPtr) && bqErrPtr != nil {
 		return false
 	}
 	var bqErrVal bq.Error
-	if errors.As(inner, &bqErrVal) || errors.As(err, &bqErrVal) {
+	if errors.As(err, &bqErrVal) {
 		return false
 	}
-	if _, ok := bqi.ExtractAPIError(inner); ok {
-		return false
+	if apiErr, ok := bqi.ExtractAPIError(err); ok {
+		if apiErr.HTTPCode() > 0 {
+			return false
+		}
+		if st := apiErr.GRPCStatus(); st != nil && st.Code() != codes.Unauthenticated {
+			return false
+		}
 	}
-	if _, ok := bqi.ExtractAPIError(err); ok {
+	if st, ok := status.FromError(err); ok && st.Code() != codes.Unauthenticated {
 		return false
-	}
-	if _, ok := status.FromError(inner); ok {
-		return false
-	}
-	if _, ok := status.FromError(err); ok {
-		return false
-	}
-	if code, temp := bqi.ExtractAuthHTTPStatus(inner); code != 0 || temp {
-		return true
 	}
 	code, temp := bqi.ExtractAuthHTTPStatus(err)
 	return code != 0 || temp

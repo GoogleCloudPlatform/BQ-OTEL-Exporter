@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -32,6 +33,12 @@ import (
 	"google.golang.org/protobuf/protoadapt"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
+
+type stubNetTimeoutErr struct{}
+
+func (stubNetTimeoutErr) Error() string   { return "stub network timeout" }
+func (stubNetTimeoutErr) Timeout() bool   { return true }
+func (stubNetTimeoutErr) Temporary() bool { return true }
 
 func mustStatusWithDetails(t *testing.T, c codes.Code, msg string, details ...protoadapt.MessageV1) error {
 	t.Helper()
@@ -572,6 +579,7 @@ func TestClassifyClientErrorGoogleHTTPCredentialsBounds(t *testing.T) {
 	}
 
 	t.Run("credentials_file_changed_while_opening", func(t *testing.T) {
+		wantRetryable := Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
 		path := filepath.Join(t.TempDir(), "rotated-adc.json")
 		fileChangedErr := fmt.Errorf("reading credentials file: %w", &fs.PathError{
 			Op:   "open",
@@ -594,8 +602,8 @@ func TestClassifyClientErrorGoogleHTTPCredentialsBounds(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got := ClassifyClientError(tc.err)
-				if got != want {
-					t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", tc.err, got, want)
+				if got != wantRetryable {
+					t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", tc.err, got, wantRetryable)
 				}
 				var pathErr *fs.PathError
 				if !errors.As(tc.err, &pathErr) || pathErr == nil || pathErr.Path != path {
@@ -640,6 +648,19 @@ func TestSharedErrorClassificationHelpers(t *testing.T) {
 		if code != http.StatusServiceUnavailable || temp {
 			t.Fatalf("ExtractAuthHTTPStatus(credentials 503) = (%d, %v), want (503, false)", code, temp)
 		}
+		// Earliest boundary-aligned prefix wins when an outer auth error quotes an inner one.
+		code, temp = ExtractAuthHTTPStatus(errors.New(`credentials: status code 503: upstream proxy said "impersonate: status code 403: denied"`))
+		if code != http.StatusServiceUnavailable || temp {
+			t.Fatalf("ExtractAuthHTTPStatus(outer credentials 503 quoting impersonate 403) = (%d, %v), want (503, false)", code, temp)
+		}
+		code, temp = ExtractAuthHTTPStatus(errors.New(`impersonate: status code 503: upstream said "credentials: status code 403: denied"`))
+		if code != http.StatusServiceUnavailable || temp {
+			t.Fatalf("ExtractAuthHTTPStatus(outer impersonate 503 quoting credentials 403) = (%d, %v), want (503, false)", code, temp)
+		}
+		code, temp = ExtractAuthHTTPStatus(errors.New("Get \"http://metadata.google.internal\": compute: Received 403 `Forbidden`"))
+		if code != http.StatusForbidden || temp {
+			t.Fatalf("ExtractAuthHTTPStatus(wrapped metadata 403) = (%d, %v), want (403, false)", code, temp)
+		}
 		// Malformed or boundary-violating text must not false-match.
 		for _, bad := range []string{
 			`my_credentials: status code 403: denied`,
@@ -650,6 +671,8 @@ func TestSharedErrorClassificationHelpers(t *testing.T) {
 			`credentials: status code 600: bad`,
 			`credentials: status code 999: bad`,
 			`credentials: status code abc: bad`,
+			`pipeline compute: Received 403 rows`,
+			"mycompute: Received 403 `Forbidden`",
 		} {
 			if c, tmp := ExtractAuthHTTPStatus(errors.New(bad)); c != 0 || tmp {
 				t.Errorf("ExtractAuthHTTPStatus(%q) = (%d, %v), want (0, false)", bad, c, tmp)
@@ -704,16 +727,27 @@ func TestSharedErrorClassificationHelpers(t *testing.T) {
 		}
 		for _, err := range []error{
 			errors.New(`parsing credentials file "/etc/creds.json": unexpected end of JSON input`),
-			errors.New(`loading credentials file "/etc/creds.json": bad key`),
-			errors.New(`loading credentials.json: bad key`),
+			errors.New(`loading credentials file "/etc/creds.json": credentials: could not parse key`),
+			errors.New(`loading credentials.json: credentials: could not parse key`),
+			errors.New(`gdch_service_account private_key must not be empty`),
+			errors.New(`the configured universe domain ("a") does not match the universe domain found in the credentials ("b")`),
+			errors.New(`credentials.universe_domain "bad/dom" must be a bare host domain`),
 			errors.New(`google: could not find default credentials`),
 		} {
 			if !IsPermanentCredentialConfigMessage(err) {
 				t.Errorf("IsPermanentCredentialConfigMessage(%v) = false, want true", err)
 			}
 		}
-		if IsPermanentCredentialConfigMessage(errors.New("invalid character '<' looking for beginning of value")) {
-			t.Fatal("bare JSON error message must not match IsPermanentCredentialConfigMessage")
+		for _, nonMatch := range []error{
+			errors.New("invalid character '<' looking for beginning of value"),
+			errors.New("reading destination table metadata for tenant-a-proj.otel_a.universe_domain_logs: invalid character '<'"),
+			errors.New("reading destination table metadata for tenant-a-proj.otel_a.gdch_service_account_audit: invalid character '<'"),
+			errors.New(`loading credentials file "/etc/creds.json": upstream transient backend timeout`),
+			errors.New(`loading credentials.json: upstream transient backend timeout`),
+		} {
+			if IsPermanentCredentialConfigMessage(nonMatch) {
+				t.Errorf("IsPermanentCredentialConfigMessage(%v) = true, want false", nonMatch)
+			}
 		}
 	})
 }
@@ -834,6 +868,546 @@ func TestClassifyClientErrorAuthImpersonateSTSAndOuterURLErrorWrapping(t *testin
 		})
 	}
 }
+
+func TestClassifyClientErrorTransientPathErrnosAndSchemeMismatch(t *testing.T) {
+	retryableUnavailable := Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
+	permanentAuth := Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
+
+	transientErrnos := []struct {
+		name  string
+		errno syscall.Errno
+	}{
+		{name: "EMFILE", errno: syscall.EMFILE},
+		{name: "ENFILE", errno: syscall.ENFILE},
+		{name: "EINTR", errno: syscall.EINTR},
+		{name: "EAGAIN", errno: syscall.EAGAIN},
+		{name: "EWOULDBLOCK", errno: syscall.EWOULDBLOCK},
+		{name: "EIO", errno: syscall.EIO},
+		{name: "ETIMEDOUT", errno: syscall.ETIMEDOUT},
+		{name: "ENOMEM", errno: syscall.ENOMEM},
+		{name: "ENOBUFS", errno: syscall.ENOBUFS},
+		{name: "EBUSY", errno: syscall.EBUSY},
+		{name: "ESTALE", errno: syscall.ESTALE},
+	}
+
+	for _, tc := range transientErrnos {
+		t.Run("path_error_"+tc.name+"_retryable", func(t *testing.T) {
+			if !IsTransientPathErrno(tc.errno) {
+				t.Fatalf("IsTransientPathErrno(%v) = false, want true", tc.errno)
+			}
+			err := &fs.PathError{Op: "open", Path: "/etc/otel/bq-sa.json", Err: tc.errno}
+			if got := ClassifyClientError(err); got != retryableUnavailable {
+				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", err, got, retryableUnavailable)
+			}
+			wrapped := &url.Error{
+				Op:  "Post",
+				URL: "https://oauth2.googleapis.com/token",
+				Err: fmt.Errorf("reading credentials file: %w", err),
+			}
+			if got := ClassifyClientError(wrapped); got != retryableUnavailable {
+				t.Fatalf("ClassifyClientError(wrapped %v) = %+v, want %+v", wrapped, got, retryableUnavailable)
+			}
+		})
+	}
+
+	t.Run("path_error_wrapped_syscall_error_emfile_retryable", func(t *testing.T) {
+		err := &fs.PathError{Op: "open", Path: "/etc/otel/bq-sa.json", Err: os.NewSyscallError("open", syscall.EMFILE)}
+		if got := ClassifyClientError(err); got != retryableUnavailable {
+			t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", err, got, retryableUnavailable)
+		}
+	})
+
+	t.Run("bare_emfile_retryable", func(t *testing.T) {
+		err := fmt.Errorf("opening socket: %w", syscall.EMFILE)
+		if got := ClassifyClientError(err); got != retryableUnavailable {
+			t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", err, got, retryableUnavailable)
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		errno syscall.Errno
+	}{
+		{name: "ENOENT", errno: syscall.ENOENT},
+		{name: "EACCES", errno: syscall.EACCES},
+		{name: "EPERM", errno: syscall.EPERM},
+		{name: "EISDIR", errno: syscall.EISDIR},
+		{name: "ENOTDIR", errno: syscall.ENOTDIR},
+	} {
+		t.Run("path_error_"+tc.name+"_permanent_auth", func(t *testing.T) {
+			if IsTransientPathErrno(tc.errno) {
+				t.Fatalf("IsTransientPathErrno(%v) = true, want false", tc.errno)
+			}
+			err := &fs.PathError{Op: "open", Path: "/etc/otel/bq-sa.json", Err: tc.errno}
+			if got := ClassifyClientError(err); got != permanentAuth {
+				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", err, got, permanentAuth)
+			}
+		})
+	}
+
+	t.Run("http_err_scheme_mismatch_permanent_auth", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "direct", err: http.ErrSchemeMismatch},
+			{
+				name: "url_wrapped",
+				err: &url.Error{
+					Op:  "Post",
+					URL: "https://127.0.0.1:8080/token",
+					Err: http.ErrSchemeMismatch,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if !IsTLSCertVerificationError(tc.err) {
+					t.Fatalf("IsTLSCertVerificationError(%v) = false, want true", tc.err)
+				}
+				if got := ClassifyClientError(tc.err); got != permanentAuth {
+					t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", tc.err, got, permanentAuth)
+				}
+			})
+		}
+	})
+
+	t.Run("errors_join_preserves_siblings_alongside_url_error", func(t *testing.T) {
+		cases := []struct {
+			name string
+			err  error
+			want Verdict
+		}{
+			{
+				name: "context_canceled_and_url_wrapped_auth_403",
+				err: errors.Join(
+					context.Canceled,
+					&url.Error{
+						Op:  "Post",
+						URL: "https://oauth2.googleapis.com/token",
+						Err: &auth.Error{Response: &http.Response{StatusCode: http.StatusForbidden}},
+					},
+				),
+				want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelCanceled},
+			},
+			{
+				name: "context_deadline_and_url_wrapped_auth_403",
+				err: errors.Join(
+					context.DeadlineExceeded,
+					&url.Error{
+						Op:  "Post",
+						URL: "https://oauth2.googleapis.com/token",
+						Err: &auth.Error{Response: &http.Response{StatusCode: http.StatusForbidden}},
+					},
+				),
+				want: retryableUnavailable,
+			},
+			{
+				name: "unexpected_eof_and_url_wrapped_auth_403",
+				err: errors.Join(
+					io.ErrUnexpectedEOF,
+					&url.Error{
+						Op:  "Post",
+						URL: "https://oauth2.googleapis.com/token",
+						Err: &auth.Error{Response: &http.Response{StatusCode: http.StatusForbidden}},
+					},
+				),
+				want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection},
+			},
+			{
+				name: "path_enoent_and_url_wrapped_dial_error_stays_permanent_auth",
+				err: errors.Join(
+					&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: syscall.ENOENT},
+					&url.Error{
+						Op:  "Get",
+						URL: "https://bigquery.googleapis.com",
+						Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+					},
+				),
+				want: permanentAuth,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := ClassifyClientError(tc.err); got != tc.want {
+					t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", tc.err, got, tc.want)
+				}
+			})
+		}
+
+		var nilOp *net.OpError
+		var nilURL *url.Error
+		if HasNonURLNetError(nilOp, true) || HasNonURLNetError(nilURL, false) {
+			t.Fatal("HasNonURLNetError on typed-nil pointers must return false")
+		}
+		joinedNetTimeout := errors.Join(
+			&url.Error{Op: "Post", URL: "https://oauth2.googleapis.com/token", Err: &auth.Error{Response: &http.Response{StatusCode: http.StatusForbidden}}},
+			stubNetTimeoutErr{},
+		)
+		if !HasNonURLNetError(joinedNetTimeout, true) {
+			t.Fatal("HasNonURLNetError must find net.Error sibling in errors.Join alongside *url.Error")
+		}
+		wantConn := Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
+		if got := ClassifyClientError(joinedNetTimeout); got != wantConn {
+			t.Fatalf("ClassifyClientError(joinedNetTimeout) = %+v, want %+v", got, wantConn)
+		}
+	})
+
+	t.Run("oauth2_transient_400_codes_retryable_and_permanent_400_preserved", func(t *testing.T) {
+		retryableQuota := Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota}
+		permanentInvalidArg := Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument}
+
+		cases := []struct {
+			name string
+			err  error
+			want Verdict
+		}{
+			{
+				name: "oauth2_400_temporarily_unavailable",
+				err: &oauth2.RetrieveError{
+					Response:  &http.Response{StatusCode: http.StatusBadRequest},
+					ErrorCode: "temporarily_unavailable",
+					Body:      []byte(`{"error":"temporarily_unavailable"}`),
+				},
+				want: retryableUnavailable,
+			},
+			{
+				name: "oauth2_400_slow_down",
+				err: &oauth2.RetrieveError{
+					Response:  &http.Response{StatusCode: http.StatusBadRequest},
+					ErrorCode: "slow_down",
+					Body:      []byte(`{"error":"slow_down"}`),
+				},
+				want: retryableQuota,
+			},
+			{
+				name: "oauth2_400_server_error",
+				err: &oauth2.RetrieveError{
+					Response:  &http.Response{StatusCode: http.StatusBadRequest},
+					ErrorCode: "server_error",
+					Body:      []byte(`{"error":"server_error"}`),
+				},
+				want: retryableUnavailable,
+			},
+			{
+				name: "auth_error_400_temporarily_unavailable_body",
+				err: &auth.Error{
+					Response: &http.Response{StatusCode: http.StatusBadRequest},
+					Body:     []byte(`{"error":"temporarily_unavailable"}`),
+				},
+				want: retryableUnavailable,
+			},
+			{
+				name: "credentials_400_slow_down",
+				err:  errors.New(`credentials: status code 400: {"error":"slow_down"}`),
+				want: retryableQuota,
+			},
+			{
+				name: "credentials_400_temporarily_unavailable",
+				err:  errors.New(`credentials: status code 400: {"error":"temporarily_unavailable"}`),
+				want: retryableUnavailable,
+			},
+			{
+				name: "credentials_400_server_error",
+				err:  errors.New(`credentials: status code 400: {"error":"server_error"}`),
+				want: retryableUnavailable,
+			},
+			{
+				name: "credentials_400_invalid_grant_permanent",
+				err:  errors.New(`credentials: status code 400: {"error":"invalid_grant"}`),
+				want: permanentInvalidArg,
+			},
+			{
+				name: "oauth2_400_invalid_client_permanent",
+				err: &oauth2.RetrieveError{
+					Response:  &http.Response{StatusCode: http.StatusBadRequest},
+					ErrorCode: "invalid_client",
+					Body:      []byte(`{"error":"invalid_client"}`),
+				},
+				want: permanentInvalidArg,
+			},
+			{
+				name: "outer_credentials_503_quoting_impersonate_403_retryable",
+				err:  errors.New(`credentials: status code 503: upstream proxy said "impersonate: status code 403: denied"`),
+				want: retryableUnavailable,
+			},
+			{
+				name: "loading_credentials_file_generic_transient_error_retryable",
+				err:  fmt.Errorf("loading credentials file %q: upstream transient backend timeout", "/etc/creds.json"),
+				want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnknown},
+			},
+			{
+				name: "oauth2_400_form_urlencoded_temporarily_unavailable",
+				err: &oauth2.RetrieveError{
+					Response: &http.Response{StatusCode: http.StatusBadRequest},
+					Body:     []byte("error=temporarily_unavailable&error_description=transient+blip"),
+				},
+				want: retryableUnavailable,
+			},
+			{
+				name: "oauth2_400_form_urlencoded_slow_down",
+				err: &oauth2.RetrieveError{
+					Response: &http.Response{StatusCode: http.StatusBadRequest},
+					Body:     []byte("error_description=wait&error=slow_down"),
+				},
+				want: retryableQuota,
+			},
+			{
+				name: "auth_error_400_form_urlencoded_temporarily_unavailable",
+				err: &auth.Error{
+					Response: &http.Response{StatusCode: http.StatusBadRequest},
+					Body:     []byte("error=temporarily_unavailable&error_description=try+again"),
+				},
+				want: retryableUnavailable,
+			},
+			{
+				name: "credentials_400_form_urlencoded_temporarily_unavailable",
+				err:  errors.New("credentials: status code 400: error=temporarily_unavailable&error_description=transient+upstream+blip"),
+				want: retryableUnavailable,
+			},
+			{
+				name: "credentials_400_form_urlencoded_slow_down",
+				err:  errors.New("credentials: status code 400: error=slow_down&error_description=back+off"),
+				want: retryableQuota,
+			},
+			{
+				name: "credentials_400_form_urlencoded_server_error",
+				err:  errors.New("credentials: status code 400: error=server_error"),
+				want: retryableUnavailable,
+			},
+			{
+				name: "credentials_400_form_urlencoded_invalid_grant_permanent",
+				err:  errors.New("credentials: status code 400: error=invalid_grant&error_description=revoked"),
+				want: permanentInvalidArg,
+			},
+			{
+				name: "credentials_400_html_mentioning_error_eq_permanent",
+				err:  errors.New("credentials: status code 400: <html>error=temporarily_unavailable</html>"),
+				want: permanentInvalidArg,
+			},
+			{
+				name: "credentials_400_prose_mentioning_error_eq_permanent",
+				err:  errors.New("credentials: status code 400: failed because error=temporarily_unavailable"),
+				want: permanentInvalidArg,
+			},
+			{
+				name: "grpc_unavailable_quoting_credentials_403_stays_retryable_unavailable",
+				err:  status.Error(codes.Unavailable, "upstream rpc failed: credentials: status code 403: denied"),
+				want: retryableUnavailable,
+			},
+			{
+				name: "grpc_per_rpc_creds_unauthenticated_wrapping_impersonate_403_permanent_permission",
+				err:  status.Errorf(codes.Unauthenticated, "transport: per-RPC creds failed due to error: %v", "impersonate: status code 403: denied"),
+				want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission},
+			},
+			{
+				name: "outer_credentials_503_quoting_metadata_403_stays_retryable_unavailable",
+				err:  errors.New("credentials: status code 503: upstream metadata error: compute: Received 403 `Forbidden`"),
+				want: retryableUnavailable,
+			},
+			{
+				name: "outer_metadata_503_quoting_impersonate_403_stays_retryable_unavailable",
+				err:  errors.New("compute: Received 503 `impersonate: status code 403: denied`"),
+				want: retryableUnavailable,
+			},
+			{
+				name: "outer_metadata_403_quoting_impersonate_quota_json_stays_permanent_permission",
+				err:  errors.New("compute: Received 403 `upstream: impersonate: status code 403: {\"error\":{\"status\":\"RESOURCE_EXHAUSTED\"}}`"),
+				want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission},
+			},
+			{
+				name: "outer_metadata_400_quoting_credentials_slow_down_stays_permanent_invalid_argument",
+				err:  errors.New("compute: Received 400 `upstream: credentials: status code 400: {\"error\":\"slow_down\"}`"),
+				want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument},
+			},
+			{
+				name: "grpc_unknown_quoting_permanent_cred_config_msg_stays_retryable_unknown",
+				err:  status.Error(codes.Unknown, "upstream error: unknown credential type: custom"),
+				want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnknown},
+			},
+			{
+				name: "credentials_403_quota_body_quoting_impersonate_403_retryable_quota",
+				err:  errors.New(`credentials: status code 403: {"error":{"code":403,"status":"RESOURCE_EXHAUSTED","message":"impersonate: status code 403: quota"}}`),
+				want: retryableQuota,
+			},
+			{
+				name: "joined_custom_net_timeout_and_non_transient_errno_retryable_connection",
+				err:  errors.Join(stubNetTimeoutErr{}, syscall.ENOENT),
+				want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection},
+			},
+			{
+				name: "joined_non_transient_errno_and_custom_net_timeout_retryable_connection",
+				err:  errors.Join(syscall.ENOENT, stubNetTimeoutErr{}),
+				want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := ClassifyClientError(tc.err); got != tc.want {
+					t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", tc.err, got, tc.want)
+				}
+			})
+		}
+
+		// Verify real cloud.google.com/go/auth threelegged.go auth: "<code>"
+		// formatting is classified even when Body is cleared.
+		tokSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/x-www-form-urlencoded")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("error=temporarily_unavailable&error_description=try+again"))
+		}))
+		t.Cleanup(tokSrv.Close)
+		creds, credErr := credentials.NewCredentialsFromJSON(credentials.AuthorizedUser, []byte(`{
+			"type": "authorized_user",
+			"client_id": "test-client",
+			"client_secret": "test-secret",
+			"refresh_token": "test-refresh"
+		}`), &credentials.DetectOptions{
+			TokenURL: tokSrv.URL,
+			Client:   tokSrv.Client(),
+		})
+		if credErr != nil {
+			t.Fatalf("NewCredentialsFromJSON: %v", credErr)
+		}
+		_, tokErr := creds.Token(context.Background())
+		var authErr *auth.Error
+		if !errors.As(tokErr, &authErr) || authErr == nil {
+			t.Fatalf("expected *auth.Error from authorized_user 400, got %T: %v", tokErr, tokErr)
+		}
+		authErr.Body = nil
+		if got := ClassifyClientError(authErr); got != retryableUnavailable {
+			t.Fatalf("ClassifyClientError(empty-body auth.Error %q) = %+v, want %+v", authErr.Error(), got, retryableUnavailable)
+		}
+	})
+
+	t.Run("permanent_credential_config_messages_and_url_parse_anchoring", func(t *testing.T) {
+		permanentMessages := []string{
+			`loading credentials file "/etc/gdch.json": credentials: unsupported gdch_service_account format "2"`,
+			"credentials: auth handler must be specified for this credential filetype",
+			"missing 'source_credentials' field or 'service_account_impersonation_url' in credentials",
+			"auth: refresh token must be provided",
+			"auth: client ID must be provided",
+			"auth: client secret must be provided",
+			"auth: token URL must be provided",
+			"auth: email must be provided",
+			"auth: private key must be provided",
+			"externalaccount: Audience must be set",
+			"externalaccount: Subject token type must be set",
+			"externalaccount: workforce_pool_user_project should not be set for non-workforce pool credentials",
+			"externalaccount: one of CredentialSource, SubjectTokenProvider, or AwsSecurityCredentialsProvider must be set",
+			"oauth2/google/externalaccount: Audience must be set",
+			"oauth2/google/externalaccount: Workforce pool user project should not be set for non-workforce pool credentials",
+			"oauth2/google/externalaccount: missing AccessKeyId credential",
+			"oauth2/google/externalaccount: missing `command` field \u2014 executable command must be provided",
+			"oauth2/google/externalaccount: unable to parse credential source",
+			"oauth2/google/externalaccount: executables need to be explicitly allowed (set GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES to '1') to run",
+			"credentials: invalid external_account_authorized_user configuration",
+			"credentials: invalid impersonation URL format: https://bad.example.com",
+			"credentials: unsupported filetype \"bad\"",
+			"credentials: both scopes and audience were provided",
+			"credentials: STSAudience must be set for the GDCH auth flows",
+			`unknown credential type: "custom"`,
+			`oauth2/google: Token should be created with fields to make it valid`,
+			`oauth2/google: The credentials do not contain the necessary fields need to refresh the access token.`,
+			`mTLS client certificate is not supported for universe domain "apis-tpclp.goog"`,
+			`mTLS is not supported for universe domain "apis-tpclp.goog"`,
+			`mTLS is not supported in any universe other than googleapis.com`,
+			`parsing credential_source JSON: invalid character 'x'`,
+			`missing 'certificate' field in credential_source`,
+			`parsing certificate JSON: invalid character 'x'`,
+			`json: cannot unmarshal string into Go struct field .credential_source of type struct { Certificate json.RawMessage }`,
+		}
+		for _, msg := range permanentMessages {
+			err := errors.New(msg)
+			if !IsPermanentCredentialConfigMessage(err) {
+				t.Errorf("IsPermanentCredentialConfigMessage(%q) = false, want true", msg)
+			}
+			if got := ClassifyClientError(err); got != permanentAuth {
+				t.Errorf("ClassifyClientError(%q) = %+v, want %+v", msg, got, permanentAuth)
+			}
+		}
+
+		benignMessages := []string{
+			"reading destination table metadata for p.d.universe_domain_logs: unexpected EOF",
+			"reading destination table metadata for p.d.gdch_service_account_audit: invalid character '<'",
+			"reading destination table metadata for p.d.externalaccount_events: transient timeout",
+			"reading destination table metadata for p.d.credentials_audit: backend glitch",
+			`loading credentials file "/etc/creds.json": upstream transient backend timeout`,
+		}
+		for _, msg := range benignMessages {
+			if IsPermanentCredentialConfigMessage(errors.New(msg)) {
+				t.Errorf("IsPermanentCredentialConfigMessage(%q) = true, want false", msg)
+			}
+		}
+
+		// Structured non-auth API/gRPC errors must not trigger credential
+		// config message scraping, while gRPC codes.Unauthenticated
+		// PerRPCCredentials failures remain exempted.
+		if IsPermanentCredentialConfigMessage(status.Error(codes.Unknown, "upstream error: unknown credential type: custom")) {
+			t.Errorf("IsPermanentCredentialConfigMessage(gRPC Unknown) = true, want false")
+		}
+		if IsPermanentCredentialConfigMessage(&googleapi.Error{Code: http.StatusInternalServerError, Message: "unknown credential type: custom"}) {
+			t.Errorf("IsPermanentCredentialConfigMessage(googleapi 500) = true, want false")
+		}
+		if !IsPermanentCredentialConfigMessage(status.Errorf(codes.Unauthenticated, "transport: per-RPC creds failed due to error: unknown credential type: %q", "bad")) {
+			t.Errorf("IsPermanentCredentialConfigMessage(gRPC Unauthenticated per-RPC creds) = false, want true")
+		}
+
+		parseErr := &url.Error{Op: "parse", URL: "://bad", Err: errors.New("missing protocol scheme")}
+		positiveParseErrors := []error{
+			fmt.Errorf("loading credentials JSON: %w", parseErr),
+			fmt.Errorf("credentials: unable to create impersonation request: %w", parseErr),
+			fmt.Errorf("impersonate: unable to create request: %w", parseErr),
+			fmt.Errorf("oauth2/google: unable to create impersonation request: %w", parseErr),
+			fmt.Errorf("oauth2/google: failed to properly build http request: %w", parseErr),
+			fmt.Errorf("auth: cannot fetch token: %w", parseErr),
+			fmt.Errorf("externalaccount: invalid token URL: %w", parseErr),
+			&url.Error{Op: "Get", URL: "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/d", Err: fmt.Errorf("credentials: failed to properly build http request: %w", parseErr)},
+			fmt.Errorf("reading destination dataset metadata for p.d: %w", &url.Error{Op: "Get", URL: "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/d", Err: fmt.Errorf("credentials: HTTP request for URL-sourced credential failed: %w", parseErr)}),
+			&url.Error{Op: "Post", URL: "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/d/tables", Err: fmt.Errorf("impersonate: unable to create request: %w", parseErr)},
+			errors.Join(errors.New("unrelated diagnostic"), &url.Error{Op: "Get", URL: "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/d", Err: fmt.Errorf("auth: cannot fetch token: %w", parseErr)}),
+		}
+		for _, err := range positiveParseErrors {
+			if !IsCredentialURLParseError(err) {
+				t.Errorf("IsCredentialURLParseError(%v) = false, want true", err)
+			}
+			if got := ClassifyClientError(err); got != permanentAuth {
+				t.Errorf("ClassifyClientError(%v) = %+v, want %+v", err, got, permanentAuth)
+			}
+		}
+
+		var typedNilURLErr *url.Error
+		spoofedParseErr := &url.Error{Op: "parse", URL: "://credentials: bad", Err: errors.New("missing protocol scheme")}
+		cyclic := &cyclicTestErr{}
+		cyclic.next = cyclic
+		negativeParseErrors := []error{
+			parseErr,
+			spoofedParseErr,
+			fmt.Errorf("reading destination table metadata for p.d.credentials_audit: %w", parseErr),
+			fmt.Errorf("reading destination table metadata for p.d.t: %w", spoofedParseErr),
+			fmt.Errorf("mycredentials: failed: %w", parseErr),
+			errors.Join(errors.New("credentials_audit lookup failed"), parseErr),
+			errors.Join(errors.New("credentials: unrelated warning"), parseErr),
+			errors.Join(errors.New("impersonate: unrelated warning"), &url.Error{Op: "Get", URL: "https://example.com", Err: parseErr}),
+			errors.Join(status.Error(codes.Unknown, "upstream failure"), fmt.Errorf("credentials: failed to properly build http request: %w", parseErr)),
+			typedNilURLErr,
+			fmt.Errorf("credentials: typed nil url error: %w", typedNilURLErr),
+			fmt.Errorf("credentials: cyclic error: %w", cyclic),
+			fmt.Errorf("impersonate: unable to create request: %w", &url.Error{Op: "Get", URL: "https://example.com", Err: errors.New("boom")}),
+		}
+		for _, err := range negativeParseErrors {
+			if IsCredentialURLParseError(err) {
+				t.Errorf("IsCredentialURLParseError(%v) = true, want false", err)
+			}
+		}
+	})
+}
+
+type cyclicTestErr struct {
+	next error
+}
+
+func (e *cyclicTestErr) Error() string { return "cyclic" }
+func (e *cyclicTestErr) Unwrap() error { return e.next }
 
 func contains(s, sub string) bool {
 	return len(s) >= len(sub) && (func() bool {
