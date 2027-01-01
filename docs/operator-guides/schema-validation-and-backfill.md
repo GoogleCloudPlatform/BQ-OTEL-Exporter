@@ -331,6 +331,11 @@ bq-otel-backfill \
   -redact-log-body
 ```
 
+The example pattern `'\b\d{4}\d{4}\d{4}\d{4}\b'` matches contiguous 16-digit
+numbers without hyphen/space separators or Luhn validation; add optional
+separators (for example `\b\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}\b`) if formatted
+numbers must also be matched.
+
 ### Backfill with Pseudonymization
 
 `bq-otel-backfill` has no flags for `redaction.pseudonymize_keys`,
