@@ -337,4 +337,146 @@ func TestFormatReadFileError(t *testing.T) {
 		assert.Equal(t, "reading "+target+": path is a directory", gotPrefixed.Error())
 		assert.ErrorIs(t, gotPrefixed, plain)
 	})
+
+	t.Run("typed_nil_path_error_does_not_panic", func(t *testing.T) {
+		t.Parallel()
+		var nilPathErr *fs.PathError
+		wrappedNil := fmt.Errorf("bounded read: %w", nilPathErr)
+
+		for _, tc := range []struct {
+			name   string
+			err    error
+			prefix string
+			want   string
+		}{
+			{name: "direct_no_prefix", err: nilPathErr, prefix: "", want: target + ": <nil>"},
+			{name: "direct_with_prefix", err: nilPathErr, prefix: "reading ", want: "reading " + target + ": <nil>"},
+			{name: "wrapped_no_prefix", err: wrappedNil, prefix: "", want: target + ": bounded read: <nil>"},
+			{name: "wrapped_with_prefix", err: wrappedNil, prefix: "reading ", want: "reading " + target + ": bounded read: <nil>"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var got error
+				require.NotPanics(t, func() {
+					got = FormatReadFileError(target, tc.prefix, tc.err)
+				})
+				require.Error(t, got)
+				assert.Equal(t, tc.want, got.Error())
+				var pe *fs.PathError
+				assert.ErrorAs(t, got, &pe)
+				assert.Nil(t, pe)
+			})
+		}
+	})
+
+	t.Run("joined_errors_walk_all_branches_for_matching_path_error", func(t *testing.T) {
+		t.Parallel()
+		matching := &fs.PathError{Op: "open", Path: target, Err: fs.ErrNotExist}
+		other := &fs.PathError{Op: "open", Path: "/tmp/other.txt", Err: fs.ErrPermission}
+		var nilPathErr *fs.PathError
+
+		t.Run("other_path_error_before_matching_path_error", func(t *testing.T) {
+			t.Parallel()
+			joined := errors.Join(other, matching)
+			for _, prefix := range []string{"", "reading "} {
+				got := FormatReadFileError(target, prefix, joined)
+				assert.Equal(t, joined, got)
+				assert.Equal(t, 1, strings.Count(got.Error(), target))
+				assert.NotContains(t, got.Error(), "reading ")
+				assert.ErrorIs(t, got, fs.ErrPermission)
+				assert.ErrorIs(t, got, fs.ErrNotExist)
+			}
+		})
+
+		t.Run("typed_nil_path_error_before_matching_path_error", func(t *testing.T) {
+			t.Parallel()
+			for _, tc := range []struct {
+				name       string
+				err        error
+				checkError bool
+			}{
+				{name: "direct_typed_nil", err: errors.Join(nilPathErr, matching), checkError: false},
+				{name: "wrapped_typed_nil", err: errors.Join(fmt.Errorf("bounded read: %w", nilPathErr), matching), checkError: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					for _, prefix := range []string{"", "reading "} {
+						var got error
+						require.NotPanics(t, func() {
+							got = FormatReadFileError(target, prefix, tc.err)
+						})
+						assert.Same(t, tc.err, got)
+						if tc.checkError {
+							assert.Equal(t, 1, strings.Count(got.Error(), target))
+							assert.NotContains(t, got.Error(), "reading ")
+						}
+					}
+				})
+			}
+		})
+
+		t.Run("only_mismatched_path_errors_wraps_with_path_and_prefix", func(t *testing.T) {
+			t.Parallel()
+			joined := errors.Join(other, &fs.PathError{Op: "stat", Path: "/tmp/another.txt", Err: fs.ErrNotExist})
+			got := FormatReadFileError(target, "reading ", joined)
+			assert.Equal(t, "reading "+target+": "+joined.Error(), got.Error())
+			assert.ErrorIs(t, got, fs.ErrPermission)
+			assert.ErrorIs(t, got, fs.ErrNotExist)
+		})
+
+		t.Run("nested_matching_path_error_inside_mismatched_path_error", func(t *testing.T) {
+			t.Parallel()
+			nested := &fs.PathError{Op: "read", Path: "/tmp/other.txt", Err: matching}
+			got := FormatReadFileError(target, "reading ", nested)
+			assert.Same(t, nested, got)
+			assert.Equal(t, 1, strings.Count(got.Error(), target))
+			assert.NotContains(t, got.Error(), "reading ")
+		})
+
+		t.Run("custom_as_wrapper_matching_and_typed_nil", func(t *testing.T) {
+			t.Parallel()
+			matchCustom := &customAsPathError{pathErr: matching}
+			gotMatch := FormatReadFileError(target, "reading ", matchCustom)
+			assert.Same(t, matchCustom, gotMatch)
+
+			nilCustom := &customAsPathError{pathErr: nilPathErr}
+			var gotNil error
+			require.NotPanics(t, func() {
+				gotNil = FormatReadFileError(target, "reading ", nilCustom)
+			})
+			assert.Equal(t, "reading "+target+": "+nilCustom.Error(), gotNil.Error())
+
+			nilCustomWithInnerMatch := &customAsPathError{pathErr: nilPathErr, inner: matching}
+			var gotInner error
+			require.NotPanics(t, func() {
+				gotInner = FormatReadFileError(target, "reading ", nilCustomWithInnerMatch)
+			})
+			assert.Same(t, nilCustomWithInnerMatch, gotInner)
+		})
+	})
+}
+
+type customAsPathError struct {
+	pathErr *fs.PathError
+	inner   error
+}
+
+func (e *customAsPathError) Error() string {
+	if e.pathErr != nil {
+		return "custom: " + e.pathErr.Error()
+	}
+	return "custom: <nil>"
+}
+
+func (e *customAsPathError) As(target any) bool {
+	pe, ok := target.(**fs.PathError)
+	if !ok {
+		return false
+	}
+	*pe = e.pathErr
+	return true
+}
+
+func (e *customAsPathError) Unwrap() error {
+	return e.inner
 }
