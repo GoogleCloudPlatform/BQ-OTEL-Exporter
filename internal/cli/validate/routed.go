@@ -67,7 +67,7 @@ func (c *Config) normalizeRoutedDestinations() error {
 	seenPhysical := make(map[physicalKey]physicalOwner, len(dests)*len(allSignals))
 	for i := range dests {
 		d := &dests[i]
-		if !routedProjectIDPattern.MatchString(d.Project) {
+		if !isValidRoutedProjectID(d.Project) {
 			return fmt.Errorf("routed destination[%d]: invalid BigQuery project ID %q", i, d.Project)
 		}
 		if !datasetIDPattern.MatchString(d.Dataset) {
@@ -198,7 +198,7 @@ type routedTarget struct {
 	firstTable map[Signal]string
 }
 
-func buildRoutedTargets(cfg Config) ([]*routedTarget, []string) {
+func buildRoutedTargets(cfg Config) ([]*routedTarget, []string, error) {
 	byKey := map[string]*routedTarget{}
 	var targets []*routedTarget
 	var routedLabels []string
@@ -245,35 +245,47 @@ func buildRoutedTargets(cfg Config) ([]*routedTarget, []string) {
 			switch sig {
 			case SignalTraces:
 				want := schema.SpansTableSchemaForContract(c)
+				wantLayout, err := destinationMetadataForContract(want, d.Project, d.Dataset, DefaultTracesTable, c)
+				if err != nil {
+					return nil, nil, err
+				}
 				target.tables = append(target.tables, &tableSpec{
 					label:      "traces table",
 					signal:     SignalTraces,
 					contract:   c,
 					id:         tblID,
 					want:       want,
-					wantLayout: mustDestinationMetadataForContract(want, d.Project, d.Dataset, DefaultTracesTable, c),
+					wantLayout: wantLayout,
 					ddl:        dummy.tableDDLRef("SpansDDL", spansDedup),
 				})
 			case SignalLogs:
 				want := schema.LogsTableSchemaForContract(c)
+				wantLayout, err := destinationMetadataForContract(want, d.Project, d.Dataset, DefaultLogsTable, c)
+				if err != nil {
+					return nil, nil, err
+				}
 				target.tables = append(target.tables, &tableSpec{
 					label:      "logs table",
 					signal:     SignalLogs,
 					contract:   c,
 					id:         tblID,
 					want:       want,
-					wantLayout: mustDestinationMetadataForContract(want, d.Project, d.Dataset, DefaultLogsTable, c),
+					wantLayout: wantLayout,
 					ddl:        dummy.tableDDLRef("LogsDDL", logsDedup),
 				})
 			case SignalMetrics:
 				want := schema.MetricsTableSchemaForContract(c)
+				wantLayout, err := destinationMetadataForContract(want, d.Project, d.Dataset, DefaultMetricsTable, c)
+				if err != nil {
+					return nil, nil, err
+				}
 				target.tables = append(target.tables, &tableSpec{
 					label:      "metrics table",
 					signal:     SignalMetrics,
 					contract:   c,
 					id:         tblID,
 					want:       want,
-					wantLayout: mustDestinationMetadataForContract(want, d.Project, d.Dataset, DefaultMetricsTable, c),
+					wantLayout: wantLayout,
 					ddl:        dummy.tableDDLRef("MetricsDDL", metricsDedup),
 				})
 			}
@@ -284,19 +296,23 @@ func buildRoutedTargets(cfg Config) ([]*routedTarget, []string) {
 		target := getTarget(cfg.Project, cfg.Dataset)
 		qKey := strings.ToLower(cfg.QuarantineTable)
 		if !target.seenTables[qKey] {
+			wantLayout, err := quarantineDestinationMetadataForContract(c)
+			if err != nil {
+				return nil, nil, err
+			}
 			target.seenTables[qKey] = true
 			target.tables = append(target.tables, &tableSpec{
 				label:      "quarantine table",
 				contract:   c,
 				id:         cfg.QuarantineTable,
 				want:       schema.QuarantineTableSchemaForContract(c),
-				wantLayout: mustQuarantineDestinationMetadataForContract(c),
+				wantLayout: wantLayout,
 				ddl:        dummy.quarantineDDLRef(),
 			})
 		}
 	}
 
-	return targets, routedLabels
+	return targets, routedLabels, nil
 }
 
 func targetKMSKeys(target *routedTarget, cfg Config, scopedCMEK bool) []string {
@@ -373,7 +389,10 @@ func remainingPendingTargets(
 }
 
 func runRouted(ctx context.Context, cfg Config) (*Report, error) {
-	targets, routedLabels := buildRoutedTargets(cfg)
+	targets, routedLabels, err := buildRoutedTargets(cfg)
+	if err != nil {
+		return nil, err
+	}
 
 	assignedKMSKeys := assignRoutedKMSKeys(targets, cfg)
 
