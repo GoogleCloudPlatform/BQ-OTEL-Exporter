@@ -797,6 +797,16 @@ func TestNewRejectsInvalidPseudonymization(t *testing.T) {
 			Config{BlockedKeys: []string{"user.ssn"}, PseudonymizeKeys: []string{"user.*"}, HMACKey: testHMACKey},
 			`pseudonymize_keys[0] "user.*" overlaps blocked key "user.ssn"`,
 		},
+		{
+			"equivalent multi-star glob",
+			Config{BlockedKeys: []string{"*secret*"}, PseudonymizeKeys: []string{"**secret*"}, HMACKey: testHMACKey},
+			`pseudonymize_keys[0] "**secret*" overlaps blocked key "*secret*"`,
+		},
+		{
+			"sub-glob wholly shadowed by blocked glob",
+			Config{BlockedKeys: DefaultBlockedKeys(), PseudonymizeKeys: []string{"session.*_token"}, HMACKey: testHMACKey},
+			`pseudonymize_keys[0] "session.*_token" overlaps blocked key "*token"`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -819,9 +829,14 @@ func TestNewRejectsInvalidPseudonymization(t *testing.T) {
 		// Globs that only might overlap stay legal; precedence decides at
 		// runtime, so the built-in list does not block common patterns.
 		"globs that can intersect": {BlockedKeys: DefaultBlockedKeys(), PseudonymizeKeys: []string{"user.*", "*.id"}, HMACKey: testHMACKey},
-		"pseudonymize keys alone":  {PseudonymizeKeys: []string{"user.id"}, HMACKey: testHMACKey, HMACKeyID: "k-2026_a"},
-		"exactly 16 bytes":         {PseudonymizeKeys: []string{"user.id"}, HMACKey: "sixteen-bytes-ok"},
-		"32 character key id":      {PseudonymizeKeys: []string{"user.id"}, HMACKey: testHMACKey, HMACKeyID: strings.Repeat("Z", 32)},
+		"broader pseudonymize glob than blocked glob": {
+			BlockedKeys:      []string{"user.*.email"},
+			PseudonymizeKeys: []string{"user.*"},
+			HMACKey:          testHMACKey,
+		},
+		"pseudonymize keys alone": {PseudonymizeKeys: []string{"user.id"}, HMACKey: testHMACKey, HMACKeyID: "k-2026_a"},
+		"exactly 16 bytes":        {PseudonymizeKeys: []string{"user.id"}, HMACKey: "sixteen-bytes-ok"},
+		"32 character key id":     {PseudonymizeKeys: []string{"user.id"}, HMACKey: testHMACKey, HMACKeyID: strings.Repeat("Z", 32)},
 		// Only the ends are checked for whitespace.
 		"key with inner whitespace": {PseudonymizeKeys: []string{"user.id"}, HMACKey: "inner space\tand tab ok"},
 	}
@@ -881,6 +896,16 @@ func TestKeyOverlap(t *testing.T) {
 		{"literal matched by blocked glob", []string{"*secret*"}, []string{"user.id", "user.secret_answer"}, 1, "*secret*", true},
 		{"blocked literal matched by glob", []string{"token", "user.phone"}, []string{"user.*"}, 0, "user.phone", true},
 		{"globs that can intersect", []string{"*secret*"}, []string{"user.*"}, 0, "", false},
+		{"equivalent multi-star pseudonymize glob", []string{"*secret*"}, []string{"**secret*"}, 0, "*secret*", true},
+		{"equivalent multi-star blocked glob", []string{"***token"}, []string{"*token"}, 0, "***token", true},
+		{"equivalent multi-star prefix glob", []string{"x-**"}, []string{"x-*"}, 0, "x-**", true},
+		{"sub-glob shadowed by suffix blocked glob", []string{"*token"}, []string{"session.*_token"}, 0, "*token", true},
+		{"sub-glob shadowed by infix blocked glob", []string{"*b*"}, []string{"a*b*c"}, 0, "*b*", true},
+		{"sub-glob shadowed by bookend blocked glob", []string{"a*c"}, []string{"a*b*c"}, 0, "a*c", true},
+		{"sub-glob shadowed by catch-all blocked glob", []string{"*"}, []string{"user.*"}, 0, "*", true},
+		{"sub-glob shadowed by prefix blocked glob", []string{"user.*"}, []string{"user.*.email"}, 0, "user.*", true},
+		{"broader pseudonymize glob than bookend blocked glob", []string{"a*b*c"}, []string{"a*c"}, 0, "", false},
+		{"broader pseudonymize glob than specific blocked glob", []string{"user.*.email"}, []string{"user.*"}, 0, "", false},
 		{"first pseudonymize entry wins", []string{"a", "b"}, []string{"b", "a"}, 0, "b", true},
 	}
 	for _, tc := range cases {

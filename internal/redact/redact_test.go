@@ -134,6 +134,37 @@ func TestWildcardMatch(t *testing.T) {
 	}
 }
 
+func TestNormalizeKeyCollapsesConsecutiveStars(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"  User.ID  ", "user.id"},
+		{"**token", "*token"},
+		{"x-***", "x-*"},
+		{"**secret***key**", "*secret*key*"},
+		{"****", "*"},
+	}
+	for _, tc := range cases {
+		if got := normalizeKey(tc.in); got != tc.want {
+			t.Errorf("normalizeKey(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	m, err := newKeyMatcher("blocked_keys", []string{"**token", "x-***", "**secret**"})
+	if err != nil {
+		t.Fatalf("newKeyMatcher: %v", err)
+	}
+	if len(m.suffixes) != 1 || m.suffixes[0] != "token" {
+		t.Errorf("suffixes = %v, want [token]", m.suffixes)
+	}
+	if len(m.prefixes) != 1 || m.prefixes[0] != "x-" {
+		t.Errorf("prefixes = %v, want [x-]", m.prefixes)
+	}
+	if len(m.globs) != 1 || m.globs[0] != "*secret*" {
+		t.Errorf("globs = %v, want [*secret*]", m.globs)
+	}
+}
+
 func TestRedactMapKeysValuesAndNesting(t *testing.T) {
 	r := defaultRedactor(t, `sk-live-[0-9a-f]+`, `(?i)bearer\s+\S+`)
 	m := pcommon.NewMap()
