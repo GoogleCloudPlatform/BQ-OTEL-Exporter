@@ -213,11 +213,18 @@ func formatTargetForError(u *url.URL) string {
 	return u.Scheme + "://" + u.Host
 }
 
+// hasUnparsedAtOutsideUserinfo reports whether u contains a literal '@' outside
+// userinfo. Inspecting EscapedPath/EscapedFragment rather than decoded Path and
+// Fragment accepts legitimately percent-encoded %40 while still rejecting
+// literal '@' (including mixed %40/@ inputs and non-canonical raw fields).
 func hasUnparsedAtOutsideUserinfo(u *url.URL) bool {
-	return strings.Contains(u.Path, "@") ||
+	if u == nil {
+		return false
+	}
+	return strings.Contains(u.EscapedPath(), "@") ||
 		strings.Contains(u.RawPath, "@") ||
 		strings.Contains(u.RawQuery, "@") ||
-		strings.Contains(u.Fragment, "@") ||
+		strings.Contains(u.EscapedFragment(), "@") ||
 		strings.Contains(u.RawFragment, "@")
 }
 

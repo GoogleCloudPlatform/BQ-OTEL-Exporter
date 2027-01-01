@@ -2350,6 +2350,24 @@ func TestMalformedURLDoesNotLeakCredentials(t *testing.T) {
 			forbidden: []string{"extra", "other"},
 		},
 		{
+			name:      "mixed_encoded_and_literal_at_in_path",
+			rawURL:    "http://probeuser:probesecret@127.0.0.1:13133/a%40b@c",
+			wantSub:   "unexpected '@' outside userinfo",
+			forbidden: []string{"a%40b", "@c"},
+		},
+		{
+			name:      "mixed_encoded_and_literal_at_in_query",
+			rawURL:    "http://probeuser:probesecret@127.0.0.1:13133/healthz?a=1%402&b=c@d",
+			wantSub:   "unexpected '@' outside userinfo",
+			forbidden: []string{"1%402", "c@d"},
+		},
+		{
+			name:      "mixed_encoded_and_literal_at_in_fragment",
+			rawURL:    "http://probeuser:probesecret@127.0.0.1:13133/healthz#f%401@2",
+			wantSub:   "unexpected '@' outside userinfo",
+			forbidden: []string{"f%401", "@2"},
+		},
+		{
 			name:      "omitted_scheme_with_username_and_numeric_password",
 			rawURL:    "probeuser:12345/remaining@127.0.0.1:13133/healthz",
 			wantSub:   "must be http or https",
@@ -2442,9 +2460,46 @@ func TestMalformedURLDoesNotLeakCredentials(t *testing.T) {
 		if !errors.Is(got, sentinel) {
 			t.Fatalf("sanitizeURLError(wrapped) = %v, want errors.Is(sentinel)", got)
 		}
+		var urlErr *url.Error
+		if errors.As(got, &urlErr) {
+			t.Errorf("sanitizeURLError(wrapped) retained *url.Error wrapper: %v", got)
+		}
 		for _, secret := range []string{"probeuser", "probesecret"} {
 			if strings.Contains(got.Error(), secret) {
 				t.Errorf("sanitizeURLError(wrapped) leaked %q: %q", secret, got.Error())
+			}
+		}
+
+		multiWrapped := fmt.Errorf("outer: %w", fmt.Errorf("mid: %w", &url.Error{
+			Op:  "Get",
+			URL: "http://user%40corp:secret%40pw@127.0.0.1:13133/p%401?tok=q%402#f%403",
+			Err: sentinel,
+		}))
+		gotMulti := sanitizeURLError(multiWrapped)
+		if !errors.Is(gotMulti, sentinel) {
+			t.Fatalf("sanitizeURLError(multiWrapped) = %v, want errors.Is(sentinel)", gotMulti)
+		}
+		if errors.As(gotMulti, &urlErr) {
+			t.Errorf("sanitizeURLError(multiWrapped) retained *url.Error wrapper: %v", gotMulti)
+		}
+		for _, secret := range []string{"user", "corp", "secret", "pw", "%40", "p%401", "tok", "q%402", "f%403"} {
+			if strings.Contains(gotMulti.Error(), secret) {
+				t.Errorf("sanitizeURLError(multiWrapped) leaked %q: %q", secret, gotMulti.Error())
+			}
+		}
+
+		wrappedEcho := fmt.Errorf("outer: %w", &url.Error{
+			Op:  "parse",
+			URL: "http://user%40corp:secret%40pw@127.0.0.1:badport/p%401",
+			Err: fmt.Errorf("invalid port %q after host", ":secret%40pw"),
+		})
+		gotEcho := sanitizeURLError(wrappedEcho)
+		if gotEcho == nil || gotEcho.Error() != "invalid port after host" {
+			t.Fatalf("sanitizeURLError(wrappedEcho) = %v, want %q", gotEcho, "invalid port after host")
+		}
+		for _, secret := range []string{"user", "corp", "secret", "pw", "%40", "badport"} {
+			if strings.Contains(gotEcho.Error(), secret) {
+				t.Errorf("sanitizeURLError(wrappedEcho) leaked %q: %q", secret, gotEcho.Error())
 			}
 		}
 	})
@@ -2798,6 +2853,301 @@ func TestProbeTargetErrorOmitsUserinfoPathQueryFragment(t *testing.T) {
 		for _, secret := range []string{"probeuser", "12345", "remaining", "loopback"} {
 			if strings.Contains(err.Error(), secret) {
 				t.Errorf("error leaked %q: %q", secret, err.Error())
+			}
+		}
+	})
+}
+
+func TestHasUnparsedAtOutsideUserinfo(t *testing.T) {
+	mustParse := func(t *testing.T, raw string) *url.URL {
+		t.Helper()
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", raw, err)
+		}
+		return u
+	}
+
+	cases := []struct {
+		name string
+		u    *url.URL
+		want bool
+	}{
+		{
+			name: "nil_url",
+			u:    nil,
+			want: false,
+		},
+		{
+			name: "percent_encoded_at_in_path",
+			u:    mustParse(t, "http://127.0.0.1:13133/health%40v1"),
+			want: false,
+		},
+		{
+			name: "percent_encoded_at_in_fragment",
+			u:    mustParse(t, "http://127.0.0.1:13133/#frag%401"),
+			want: false,
+		},
+		{
+			name: "percent_encoded_at_in_query",
+			u:    mustParse(t, "http://127.0.0.1:13133/healthz?email=user%40example.com"),
+			want: false,
+		},
+		{
+			name: "percent_encoded_at_in_userinfo_path_query_fragment",
+			u:    mustParse(t, "http://user%40corp:pass%40sec@127.0.0.1:13133/health%40v1?email=a%40b#frag%401"),
+			want: false,
+		},
+		{
+			name: "double_encoded_at_in_path_and_fragment",
+			u:    mustParse(t, "http://127.0.0.1:13133/health%2540v1#frag%25401"),
+			want: false,
+		},
+		{
+			name: "percent_encoded_at_with_other_escapes",
+			u:    mustParse(t, "http://127.0.0.1:13133/health%40v1%20ok#frag%401%20ok"),
+			want: false,
+		},
+		{
+			name: "literal_at_in_path",
+			u:    mustParse(t, "http://127.0.0.1:13133/health@v1"),
+			want: true,
+		},
+		{
+			name: "literal_at_in_fragment",
+			u:    mustParse(t, "http://127.0.0.1:13133/#frag@1"),
+			want: true,
+		},
+		{
+			name: "literal_at_in_query",
+			u:    mustParse(t, "http://127.0.0.1:13133/healthz?email=user@example.com"),
+			want: true,
+		},
+		{
+			name: "mixed_percent_encoded_and_literal_at_in_path",
+			u:    mustParse(t, "http://127.0.0.1:13133/a%40b@c"),
+			want: true,
+		},
+		{
+			name: "mixed_percent_encoded_and_literal_at_in_fragment",
+			u:    mustParse(t, "http://127.0.0.1:13133/#f%401@2"),
+			want: true,
+		},
+		{
+			name: "mixed_percent_encoded_and_literal_at_in_query",
+			u:    mustParse(t, "http://127.0.0.1:13133/healthz?a=1%402&b=c@d"),
+			want: true,
+		},
+		{
+			name: "struct_valid_rawpath_and_rawfragment_with_percent_encoded_at",
+			u: &url.URL{
+				Scheme:      "http",
+				Host:        "127.0.0.1:13133",
+				Path:        "/health@v1",
+				RawPath:     "/health%40v1",
+				Fragment:    "frag@1",
+				RawFragment: "frag%401",
+			},
+			want: false,
+		},
+		{
+			name: "struct_path_literal_at_with_empty_rawpath",
+			u: &url.URL{
+				Scheme: "http",
+				Host:   "127.0.0.1:13133",
+				Path:   "/health@v1",
+			},
+			want: true,
+		},
+		{
+			name: "struct_fragment_literal_at_with_empty_rawfragment",
+			u: &url.URL{
+				Scheme:   "http",
+				Host:     "127.0.0.1:13133",
+				Fragment: "frag@1",
+			},
+			want: true,
+		},
+		{
+			name: "struct_noncanonical_rawpath_with_literal_at",
+			u: &url.URL{
+				Scheme:  "http",
+				Host:    "127.0.0.1:13133",
+				Path:    "/clean",
+				RawPath: "/noncanon@path",
+			},
+			want: true,
+		},
+		{
+			name: "struct_noncanonical_rawfragment_with_literal_at",
+			u: &url.URL{
+				Scheme:      "http",
+				Host:        "127.0.0.1:13133",
+				Fragment:    "clean",
+				RawFragment: "noncanon@frag",
+			},
+			want: true,
+		},
+		{
+			name: "struct_invalid_rawpath_falls_back_to_escaped_path_with_at",
+			u: &url.URL{
+				Scheme:  "http",
+				Host:    "127.0.0.1:13133",
+				Path:    "/health@v1",
+				RawPath: "/bad%zz",
+			},
+			want: true,
+		},
+		{
+			name: "struct_invalid_rawfragment_falls_back_to_escaped_fragment_with_at",
+			u: &url.URL{
+				Scheme:      "http",
+				Host:        "127.0.0.1:13133",
+				Fragment:    "frag@1",
+				RawFragment: "bad%zz",
+			},
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasUnparsedAtOutsideUserinfo(tc.u); got != tc.want {
+				t.Errorf("hasUnparsedAtOutsideUserinfo(%#v) = %v, want %v", tc.u, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPercentEncodedAtAcceptedAndRedacted(t *testing.T) {
+	t.Run("validateTargetURL_accepts_percent_encoded_at", func(t *testing.T) {
+		validURLs := []string{
+			"http://127.0.0.1:13133/health%40v1",
+			"http://127.0.0.1:13133/#frag%401",
+			"http://127.0.0.1:13133/healthz?email=user%40example.com",
+			"http://user%40corp:pass%40sec@127.0.0.1:13133/health%40v1?email=a%40b#frag%401",
+		}
+		for _, raw := range validURLs {
+			u, err := validateTargetURL(raw)
+			if err != nil {
+				t.Errorf("validateTargetURL(%q) = %v, want nil", raw, err)
+				continue
+			}
+			if got := formatTargetForError(u); got != "http://127.0.0.1:13133" {
+				t.Errorf("formatTargetForError(%q) = %q, want %q", raw, got, "http://127.0.0.1:13133")
+			}
+		}
+	})
+
+	t.Run("healthy_probe_with_percent_encoded_userinfo_path_query_fragment_succeeds", func(t *testing.T) {
+		var sawEscapedPath, sawPath, sawQuery, sawUser, sawPass string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sawEscapedPath = r.URL.EscapedPath()
+			sawPath = r.URL.Path
+			sawQuery = r.URL.RawQuery
+			sawUser, sawPass, _ = r.BasicAuth()
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		parsed, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", srv.URL, err)
+		}
+		target := "http://user%40corp:pass%40sec@" + parsed.Host + "/health%40v1?email=a%40b#frag%401"
+		if err := probeWithOptions(context.Background(), probeOptions{
+			target:  target,
+			timeout: time.Second,
+		}); err != nil {
+			t.Fatalf("probeWithOptions(healthy percent-encoded %%40) = %v, want nil", err)
+		}
+		if sawEscapedPath != "/health%40v1" || sawPath != "/health@v1" || sawQuery != "email=a%40b" || sawUser != "user@corp" || sawPass != "pass@sec" {
+			t.Fatalf("server saw escapedPath=%q path=%q query=%q user=%q pass=%q", sawEscapedPath, sawPath, sawQuery, sawUser, sawPass)
+		}
+	})
+
+	forbidden := []string{
+		"user",
+		"corp",
+		"pass",
+		"sec",
+		"secretpath",
+		"%40",
+		"email",
+		"a%40b",
+		"frag",
+		"@",
+	}
+
+	t.Run("unhealthy_probe_with_percent_encoded_at_redacts_to_scheme_host", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(srv.Close)
+
+		parsed, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", srv.URL, err)
+		}
+		target := "http://user%40corp:pass%40sec@" + parsed.Host + "/secretpath%40v1?email=a%40b#frag%401"
+		want := "unhealthy status 503 from http://" + parsed.Host
+
+		err = probeWithOptions(context.Background(), probeOptions{
+			target:  target,
+			timeout: time.Second,
+		})
+		if err == nil {
+			t.Fatal("probeWithOptions(unhealthy percent-encoded %40) = nil, want error")
+		}
+		if err.Error() != want {
+			t.Errorf("probeWithOptions(unhealthy) = %q, want %q", err.Error(), want)
+		}
+		for _, secret := range forbidden {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("probeWithOptions(unhealthy) leaked %q: %q", secret, err.Error())
+			}
+		}
+
+		var stderr bytes.Buffer
+		code := run(context.Background(), []string{target}, mapGetenv(nil), &stderr)
+		if code != 1 {
+			t.Fatalf("run(unhealthy) = %d (stderr=%q), want 1", code, stderr.String())
+		}
+		out := stderr.String()
+		if !strings.Contains(out, want) {
+			t.Errorf("run(unhealthy) stderr = %q, want substring %q", out, want)
+		}
+		for _, secret := range forbidden {
+			if strings.Contains(out, secret) {
+				t.Errorf("run(unhealthy) stderr leaked %q: %q", secret, out)
+			}
+		}
+	})
+
+	t.Run("dial_error_with_percent_encoded_at_redacts_to_scheme_host", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		closedAddr := ln.Addr().String()
+		_ = ln.Close()
+
+		target := "http://user%40corp:pass%40sec@" + closedAddr + "/secretpath%40v1?email=a%40b#frag%401"
+		wantPrefix := "probing http://" + closedAddr + ":"
+
+		err = probeWithOptions(context.Background(), probeOptions{
+			target:  target,
+			timeout: time.Second,
+		})
+		if err == nil {
+			t.Fatal("probeWithOptions(closed port percent-encoded %40) = nil, want error")
+		}
+		if !strings.HasPrefix(err.Error(), wantPrefix) {
+			t.Errorf("probeWithOptions(closed port) = %q, want prefix %q", err.Error(), wantPrefix)
+		}
+		for _, secret := range forbidden {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("probeWithOptions(closed port) leaked %q: %q", secret, err.Error())
 			}
 		}
 	})
