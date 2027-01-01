@@ -27,9 +27,11 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"google.golang.org/api/option"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	statuspb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -474,6 +476,112 @@ func TestReplayPoisonPillBatchBisection(t *testing.T) {
 			mu.Unlock()
 			if !slices.Equal(got, names) {
 				t.Errorf("delivered = %v, want %v", got, names)
+			}
+		})
+
+		t.Run("HTTP 400 http.MaxBytesReader bisects without backoff and preserves checkpoint on oversized single record", func(t *testing.T) {
+			var (
+				maxBytes   atomic.Int64
+				tooLargeCt atomic.Int64
+				mu         sync.Mutex
+				delivered  []string
+			)
+			maxBytes.Store(450)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.Body = http.MaxBytesReader(w, r.Body, maxBytes.Load())
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					tooLargeCt.Add(1)
+					raw, _ := proto.Marshal(&statuspb.Status{Code: 3, Message: err.Error()})
+					w.Header().Set("Content-Type", otlpProtobufContentType)
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write(raw)
+					return
+				}
+				req := ptraceotlp.NewExportRequest()
+				if err := req.UnmarshalProto(body); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				delivered = append(delivered, extractSpanNames(req.Traces())...)
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			sink, err := NewOTLPHTTPSink(srv.URL, OTLPHTTPSinkOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sink.Close()
+
+			var sleepCalls atomic.Int64
+			sink.sleep = func(_ context.Context, _ time.Duration) error {
+				sleepCalls.Add(1)
+				return nil
+			}
+
+			// Multi-record batch exceeding http.MaxBytesReader bisects with zero backoff and zero failures.
+			paddedNames := make([]string, 8)
+			for i := range paddedNames {
+				paddedNames[i] = fmt.Sprintf("mb-%d-%s", i, strings.Repeat("p", 80))
+			}
+			sum, err := Replay(context.Background(), strings.NewReader(buildNamedSpanRecordsJSONL(t, paddedNames)), sink, Options{BatchSize: 8})
+			if err != nil || sum.ReplayedSpans != 8 || sum.FailedExport != 0 {
+				t.Fatalf("Replay(MaxBytesReader HTTP 400 bisect) = (%+v, %v), want 8 replayed and 0 failed", sum, err)
+			}
+			if tooLargeCt.Load() == 0 {
+				t.Fatal("tooLargeCt = 0, want >= 1 HTTP 400 MaxBytesReader rejection before bisection")
+			}
+			if sleepCalls.Load() != 0 {
+				t.Fatalf("sleepCalls = %d, want 0 (HTTP 400 MaxBytesReader must bisect without backoff)", sleepCalls.Load())
+			}
+			mu.Lock()
+			gotBisect := slices.Clone(delivered)
+			delivered = nil
+			mu.Unlock()
+			if !slices.Equal(gotBisect, paddedNames) {
+				t.Fatalf("bisect delivered = %v, want %v", gotBisect, paddedNames)
+			}
+
+			// BatchSize=2 with [small, huge] delivers small, stops on huge without advancing checkpoint past huge,
+			// and recovers huge once the collector limit is raised.
+			mixedNames := []string{
+				"small-0",
+				"huge-1-" + strings.Repeat("h", 1024),
+			}
+			mixedInput := buildNamedSpanRecordsJSONL(t, mixedNames)
+			ckpt := filepath.Join(t.TempDir(), "maxbytes-400-bisect.ckpt")
+			opts := Options{
+				BatchSize:  2,
+				Checkpoint: &CheckpointConfig{Path: ckpt, Source: "file:maxbytes-400-bisect"},
+			}
+			sum1, err1 := Replay(context.Background(), strings.NewReader(mixedInput), sink, opts)
+			if err1 == nil || !strings.Contains(err1.Error(), otlpHTTPRequestBodyTooLargeMessage) {
+				t.Fatalf("run 1 = (%+v, %v), want HTTP 400 max-bytes stop on huge-1", sum1, err1)
+			}
+			if sum1.ReplayedSpans != 1 || sum1.FailedExport != 1 {
+				t.Fatalf("run 1 sum = %+v, want ReplayedSpans=1 FailedExport=1", sum1)
+			}
+			if st := readCheckpointFile(t, ckpt); st.Next != 1 || st.Handled != 1 {
+				t.Fatalf("run 1 checkpoint = %+v, want Next=1 Handled=1 (must not advance past huge-1)", st)
+			}
+
+			maxBytes.Store(64 * 1024)
+			sum2, err2 := Replay(context.Background(), strings.NewReader(mixedInput), sink, opts)
+			if err2 != nil {
+				t.Fatalf("run 2 failed: %v (sum=%+v)", err2, sum2)
+			}
+			if sum2.SkippedCheckpointed != 1 || sum2.ReplayedSpans != 1 || sum2.FailedExport != 0 {
+				t.Fatalf("run 2 sum = %+v, want SkippedCheckpointed=1 ReplayedSpans=1 FailedExport=0", sum2)
+			}
+			mu.Lock()
+			gotMixed := slices.Clone(delivered)
+			mu.Unlock()
+			if !slices.Equal(gotMixed, mixedNames) {
+				t.Fatalf("delivered = %v, want %v (no data loss and no duplicates)", gotMixed, mixedNames)
 			}
 		})
 	})
@@ -1165,4 +1273,340 @@ func TestReplayBigQueryBatchCoalescingAndCheckpointMonotonicity(t *testing.T) {
 	if err2 != nil || sum2.TotalRead != 0 {
 		t.Fatalf("resumed ReplayBigQuery = (%+v, %v), want clean 0-row resume", sum2, err2)
 	}
+}
+
+func TestOTLPHTTPSinkHTTP400StructuredAndTruncatedBodies(t *testing.T) {
+	pbWithEmptyMsgAndSpoofedDetails, err := status.New(codes.InvalidArgument, "").WithDetails(&errdetails.BadRequest{
+		FieldViolations: []*errdetails.BadRequest_FieldViolation{{
+			Field:       "body",
+			Description: "echoed log: http: request body too large",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("status.WithDetails: %v", err)
+	}
+	pbEmptyMsgSpoofedBytes, err := proto.Marshal(pbWithEmptyMsgAndSpoofedDetails.Proto())
+	if err != nil {
+		t.Fatalf("proto.Marshal: %v", err)
+	}
+
+	oversized400JSON := []byte(`{"details":"` + strings.Repeat("x", otlpMaxResponseBytes+64) + `","message":"http: request body too large"}`)
+
+	cases := []struct {
+		name           string
+		contentType    string
+		body           []byte
+		wantPermanent  bool
+		wantSplittable bool
+		wantErrSubstr  string
+	}{
+		{
+			name:           "json non-message details spoofing remains permanent",
+			contentType:    "application/json",
+			body:           []byte(`{"code":3,"message":"invalid trace_id","details":["echoed attribute: http: request body too large"]}`),
+			wantPermanent:  true,
+			wantSplittable: false,
+		},
+		{
+			name:           "json empty message with details spoofing remains permanent",
+			contentType:    "application/json",
+			body:           []byte(`{"code":3,"message":"","details":["echoed attribute: http: request body too large"]}`),
+			wantPermanent:  true,
+			wantSplittable: false,
+		},
+		{
+			name:           "json nested error.details spoofing remains permanent",
+			contentType:    "application/json",
+			body:           []byte(`{"error":{"code":400,"message":"invalid","details":["http: request body too large"]}}`),
+			wantPermanent:  true,
+			wantSplittable: false,
+		},
+		{
+			name:           "json array remains permanent",
+			contentType:    "application/json",
+			body:           []byte(`["http: request body too large"]`),
+			wantPermanent:  true,
+			wantSplittable: false,
+		},
+		{
+			name:           "protobuf empty message with Details spoofing remains permanent",
+			contentType:    otlpProtobufContentType,
+			body:           pbEmptyMsgSpoofedBytes,
+			wantPermanent:  true,
+			wantSplittable: false,
+		},
+		{
+			name:           "json nested error.message with unicode escape is splittable",
+			contentType:    "application/json; charset=utf-8",
+			body:           []byte(`{"error":{"code":400,"message":"http\u003a request body too large"}}`),
+			wantPermanent:  false,
+			wantSplittable: true,
+		},
+		{
+			name:           "json flat error string with unicode escape is splittable",
+			contentType:    "application/json",
+			body:           []byte(`{"error":"http\u003a request body too large"}`),
+			wantPermanent:  false,
+			wantSplittable: true,
+		},
+		{
+			name:           "json top-level string is splittable",
+			contentType:    "application/json",
+			body:           []byte(`"http\u003a request body too large"`),
+			wantPermanent:  false,
+			wantSplittable: true,
+		},
+		{
+			name:           "application/problem+json detail is splittable",
+			contentType:    "application/problem+json; charset=utf-8",
+			body:           []byte(`{"type":"about:blank","title":"Bad Request","status":400,"detail":"http\u003a request body too large"}`),
+			wantPermanent:  false,
+			wantSplittable: true,
+		},
+		{
+			name:           "application/problem+json explicit non-matching message overrides detail",
+			contentType:    "application/problem+json",
+			body:           []byte(`{"title":"Bad Request","message":"invalid schema","detail":"echoed: http: request body too large"}`),
+			wantPermanent:  true,
+			wantSplittable: false,
+		},
+		{
+			name:           "plus-json media type nested error.message is splittable",
+			contentType:    "application/vnd.api+json",
+			body:           []byte(`{"error":{"code":400,"message":"http\u003a request body too large"}}`),
+			wantPermanent:  false,
+			wantSplittable: true,
+		},
+		{
+			name:           "plain-text body stamped with json content-type falls back to splittable",
+			contentType:    "application/json",
+			body:           []byte("http: request body too large\n"),
+			wantPermanent:  false,
+			wantSplittable: true,
+		},
+		{
+			name:           "plain-text body stamped with protobuf content-type falls back to splittable",
+			contentType:    otlpProtobufContentType,
+			body:           []byte("http: request body too large\n"),
+			wantPermanent:  false,
+			wantSplittable: true,
+		},
+		{
+			name:           "oversized 400 body exceeding 1 MiB fails closed as non-permanent",
+			contentType:    "application/json",
+			body:           oversized400JSON,
+			wantPermanent:  false,
+			wantSplittable: false,
+			wantErrSubstr:  "exceeds 1048576 bytes",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				_, _ = io.Copy(io.Discard, r.Body)
+				if tc.contentType != "" {
+					w.Header().Set("Content-Type", tc.contentType)
+				}
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write(tc.body)
+			}))
+			defer srv.Close()
+
+			sink, err := NewOTLPHTTPSink(srv.URL, OTLPHTTPSinkOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sink.Close()
+
+			err = sink.ExportLogs(context.Background(), plog.NewLogs())
+			if err == nil {
+				t.Fatal("ExportLogs succeeded, want HTTP 400 error")
+			}
+			if got := isPermanent(err); got != tc.wantPermanent {
+				t.Fatalf("isPermanent(%v) = %v, want %v", err, got, tc.wantPermanent)
+			}
+			if got := isSplittableBatch(err); got != tc.wantSplittable {
+				t.Fatalf("isSplittableBatch(%v) = %v, want %v", err, got, tc.wantSplittable)
+			}
+			if tc.wantErrSubstr != "" && !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Fatalf("err = %q, want substring %q", err.Error(), tc.wantErrSubstr)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("calls = %d, want 1 (no transport retry backoff)", got)
+			}
+		})
+	}
+
+	t.Run("oversized_400_body_preserves_checkpoint_and_recovers", func(t *testing.T) {
+		input := buildNamedSpanRecordsJSONL(t, []string{"oversize-400-body-0"})
+		var (
+			failOversize atomic.Bool
+			mu           sync.Mutex
+			delivered    []string
+		)
+		failOversize.Store(true)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			plain, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if failOversize.Load() {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write(oversized400JSON)
+				return
+			}
+			req := ptraceotlp.NewExportRequest()
+			if err := req.UnmarshalProto(plain); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			delivered = append(delivered, extractSpanNames(req.Traces())...)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		sink, err := NewOTLPHTTPSink(srv.URL, OTLPHTTPSinkOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sink.Close()
+
+		ckpt := filepath.Join(t.TempDir(), "oversized-400.ckpt")
+		opts := Options{
+			BatchSize:  DefaultBatchSize,
+			Checkpoint: &CheckpointConfig{Path: ckpt, Source: "file:oversized-400"},
+		}
+		sum1, err1 := Replay(context.Background(), strings.NewReader(input), sink, opts)
+		if err1 == nil || !strings.Contains(err1.Error(), "exceeds 1048576 bytes") {
+			t.Fatalf("run 1 = (%+v, %v), want oversized 400 non-permanent error", sum1, err1)
+		}
+		if sum1.ReplayedSpans != 0 || sum1.FailedExport != 1 {
+			t.Fatalf("run 1 sum = %+v, want ReplayedSpans=0 FailedExport=1", sum1)
+		}
+		if _, statErr := os.Stat(ckpt); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("run 1 wrote checkpoint %q (statErr=%v), want untouched", ckpt, statErr)
+		}
+
+		failOversize.Store(false)
+		sum2, err2 := Replay(context.Background(), strings.NewReader(input), sink, opts)
+		if err2 != nil {
+			t.Fatalf("run 2 failed: %v (sum=%+v)", err2, sum2)
+		}
+		if sum2.ReplayedSpans != 1 || sum2.SkippedCheckpointed != 0 || sum2.FailedExport != 0 {
+			t.Fatalf("run 2 sum = %+v, want ReplayedSpans=1 SkippedCheckpointed=0 FailedExport=0", sum2)
+		}
+		mu.Lock()
+		got := slices.Clone(delivered)
+		mu.Unlock()
+		if !slices.Equal(got, []string{"oversize-400-body-0"}) {
+			t.Fatalf("delivered = %v, want [oversize-400-body-0]", got)
+		}
+	})
+
+	t.Run("mid_body_read_error_on_400_fails_closed_and_preserves_checkpoint", func(t *testing.T) {
+		input := buildNamedSpanRecordsJSONL(t, []string{"truncated-read-400-0"})
+		var (
+			failRead  atomic.Bool
+			calls     atomic.Int32
+			mu        sync.Mutex
+			delivered []string
+		)
+		failRead.Store(true)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			plain, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if failRead.Load() {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+					return
+				}
+				conn, buf, err := hj.Hijack()
+				if err != nil {
+					return
+				}
+				_, _ = buf.WriteString("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 256\r\nConnection: close\r\n\r\n{\"code\":3,\"message\":\"")
+				_ = buf.Flush()
+				_ = conn.Close()
+				return
+			}
+			req := ptraceotlp.NewExportRequest()
+			if err := req.UnmarshalProto(plain); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			delivered = append(delivered, extractSpanNames(req.Traces())...)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		sink, err := NewOTLPHTTPSink(srv.URL, OTLPHTTPSinkOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sink.Close()
+
+		directErr := sink.ExportLogs(context.Background(), plog.NewLogs())
+		if directErr == nil {
+			t.Fatal("ExportLogs succeeded, want mid-body read error")
+		}
+		if isPermanent(directErr) {
+			t.Fatalf("isPermanent(%v) = true, want false on truncated HTTP 400 body read", directErr)
+		}
+		if isSplittableBatch(directErr) {
+			t.Fatalf("isSplittableBatch(%v) = true, want false on truncated HTTP 400 body read", directErr)
+		}
+		if !strings.Contains(directErr.Error(), "reading 400 Bad Request response body") {
+			t.Fatalf("directErr = %q, want reading 400 response body context", directErr.Error())
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("direct calls = %d, want 1", got)
+		}
+
+		ckpt := filepath.Join(t.TempDir(), "truncated-read-400.ckpt")
+		opts := Options{
+			BatchSize:  DefaultBatchSize,
+			Checkpoint: &CheckpointConfig{Path: ckpt, Source: "file:truncated-read-400"},
+		}
+		sum1, err1 := Replay(context.Background(), strings.NewReader(input), sink, opts)
+		if err1 == nil || !strings.Contains(err1.Error(), "reading 400 Bad Request response body") {
+			t.Fatalf("run 1 = (%+v, %v), want HTTP 400 body read error", sum1, err1)
+		}
+		if sum1.ReplayedSpans != 0 || sum1.FailedExport != 1 {
+			t.Fatalf("run 1 sum = %+v, want ReplayedSpans=0 FailedExport=1", sum1)
+		}
+		if _, statErr := os.Stat(ckpt); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("run 1 wrote checkpoint %q (statErr=%v), want untouched", ckpt, statErr)
+		}
+
+		failRead.Store(false)
+		sum2, err2 := Replay(context.Background(), strings.NewReader(input), sink, opts)
+		if err2 != nil {
+			t.Fatalf("run 2 failed: %v (sum=%+v)", err2, sum2)
+		}
+		if sum2.ReplayedSpans != 1 || sum2.SkippedCheckpointed != 0 || sum2.FailedExport != 0 {
+			t.Fatalf("run 2 sum = %+v, want ReplayedSpans=1 SkippedCheckpointed=0 FailedExport=0", sum2)
+		}
+		mu.Lock()
+		got := slices.Clone(delivered)
+		mu.Unlock()
+		if !slices.Equal(got, []string{"truncated-read-400-0"}) {
+			t.Fatalf("delivered = %v, want [truncated-read-400-0]", got)
+		}
+	})
 }
