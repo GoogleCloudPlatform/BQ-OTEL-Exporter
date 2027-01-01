@@ -1,3 +1,4 @@
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "networkPolicy" "value" .Values.networkPolicy) -}}
 {{- $np := .Values.networkPolicy | default dict -}}
 {{- $npEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "networkPolicy.enabled" "block" $np "key" "enabled" "default" false)) "true" -}}
 {{- if $npEnabled }}
