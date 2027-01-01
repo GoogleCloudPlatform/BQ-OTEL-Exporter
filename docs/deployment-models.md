@@ -53,8 +53,11 @@ loopback address so only the pod's application can reach it.
 **Best for:** Single-node Kubernetes, development, and applications with
 strict data-locality requirements.
 
-**Template:** `deploy/helm/bigquery-otel-collector/` with `replicaCount: 1`
-or as a DaemonSet.
+**Template:** `deploy/helm/bigquery-otel-collector/` renders a `Deployment`
+(default, for example with `replicaCount: 1`) or a `StatefulSet` (when
+`persistentQueue.enabled: true`). Running a per-pod sidecar or node-local
+`DaemonSet` requires a custom manifest or the upstream
+`opentelemetry-collector` chart wrapping the `otelcol-bq` image.
 
 ## Model B: Collector Gateway / DaemonSet
 
@@ -72,7 +75,11 @@ telemetry to the Service, which load-balances across Collector instances.
 
 **Best for:** Production multi-node clusters, centralized telemetry pipelines.
 
-**Template:** `deploy/helm/bigquery-otel-collector/` with `replicaCount: N`.
+**Template:** `deploy/helm/bigquery-otel-collector/` deploys the gateway as a
+`Deployment` (default, with `replicaCount: N`) or a `StatefulSet` (when
+`persistentQueue.enabled: true`). Running a node-local `DaemonSet` requires a
+custom manifest or the upstream `opentelemetry-collector` chart wrapping the
+`otelcol-bq` image.
 
 ## Model C: Cloud Run
 

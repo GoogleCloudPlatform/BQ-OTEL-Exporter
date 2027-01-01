@@ -3,11 +3,13 @@
 {{- $healthPort := include "bigquery-otel-collector.healthCheckPort" . -}}
 {{- $grpcPort := include "bigquery-otel-collector.grpcPort" . -}}
 {{- $httpPort := include "bigquery-otel-collector.httpPort" . -}}
+{{- $_ := include "bigquery-otel-collector.assertMapOrNil" (dict "name" "persistentQueue" "value" .Values.persistentQueue) -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
+{{- $persistentQueueEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "persistentQueue.enabled" "block" $persistentQueue "key" "enabled" "default" false)) "true" -}}
 {{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
 {{- $metricsPort := include "bigquery-otel-collector.metricsPort" . -}}
 {{- $stsServiceName := "" -}}
-{{- if $persistentQueue.enabled -}}
+{{- if $persistentQueueEnabled -}}
 {{- $stsServiceName = include "bigquery-otel-collector.statefulSetServiceName" . -}}
 {{- end -}}
 apiVersion: v1
@@ -45,7 +47,7 @@ spec:
       targetPort: health
       protocol: TCP
     {{- end }}
-{{- if and $persistentQueue.enabled (ne $stsServiceName .Release.Name) }}
+{{- if and $persistentQueueEnabled (ne $stsServiceName .Release.Name) }}
 ---
 apiVersion: v1
 kind: Service

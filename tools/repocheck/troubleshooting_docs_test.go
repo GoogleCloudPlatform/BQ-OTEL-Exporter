@@ -5094,8 +5094,8 @@ func TestTroubleshootingOffloadEligibilityClauseBoundaries(t *testing.T) {
 
 	t.Run("value_size_trailing_sentence_with_only_when_passes", func(t *testing.T) {
 		mutDoc := strings.Replace(baseDoc,
-			"truncation applies only to `raw_payload` in `otel_quarantine`).",
-			"truncation applies only to `raw_payload` in `otel_quarantine`). Offload applies only when `offload.enabled` is true.", 1)
+			"(`is_truncated = true`).",
+			"(`is_truncated = true`). Offload applies only when `offload.enabled` is true.", 1)
 		require.NotEqual(t, baseDoc, mutDoc)
 		require.Empty(t, troubleshootingOffloadEligibilityProblems(troubleshootingDocRelPath, mutDoc))
 	})

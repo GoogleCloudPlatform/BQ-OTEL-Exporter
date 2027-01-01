@@ -5,17 +5,17 @@ package bigqueryexporter // import "github.com/GoogleCloudPlatform/BQ-OTEL-Expor
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	stdhttp "net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -309,6 +309,12 @@ type transientPrepareError struct {
 
 func (e *transientPrepareError) Error() string { return e.err.Error() }
 func (e *transientPrepareError) Unwrap() error { return e.err }
+func (e *transientPrepareError) RewrapSplitBranch(branch error) error {
+	if e == nil {
+		return branch
+	}
+	return &transientPrepareError{label: e.label, err: branch}
+}
 
 func wrapTransientPrepareError(label string, err error) error {
 	if err == nil {
@@ -329,44 +335,18 @@ type permanentPrepareError struct {
 
 func (e *permanentPrepareError) Error() string { return e.err.Error() }
 func (e *permanentPrepareError) Unwrap() error { return e.err }
+func (e *permanentPrepareError) RewrapSplitBranch(branch error) error {
+	if e == nil {
+		return branch
+	}
+	return &permanentPrepareError{label: e.label, err: branch}
+}
 
 func wrapPermanentPrepareError(label string, err error) error {
 	if err == nil {
 		return nil
 	}
 	return &permanentPrepareError{label: label, err: err}
-}
-
-func unwrapURLErrors(err error) error {
-	cur := err
-	for {
-		var urlErr *url.Error
-		if !errors.As(cur, &urlErr) || urlErr == nil || urlErr.Err == nil {
-			return cur
-		}
-		cur = urlErr.Err
-	}
-}
-
-func isTLSCertVerificationError(err error) bool {
-	var (
-		certVerifyErr *tls.CertificateVerificationError
-		unknownAuth   x509.UnknownAuthorityError
-		certInvalid   x509.CertificateInvalidError
-		hostErr       x509.HostnameError
-		sysRootsErr   x509.SystemRootsError
-		insecureAlg   x509.InsecureAlgorithmError
-		constraintErr x509.ConstraintViolationError
-		unhandledExt  x509.UnhandledCriticalExtension
-	)
-	return errors.As(err, &certVerifyErr) ||
-		errors.As(err, &unknownAuth) ||
-		errors.As(err, &certInvalid) ||
-		errors.As(err, &hostErr) ||
-		errors.As(err, &sysRootsErr) ||
-		errors.As(err, &insecureAlg) ||
-		errors.As(err, &constraintErr) ||
-		errors.As(err, &unhandledExt)
 }
 
 func normalizeAPIReason(reason string) string {
@@ -410,23 +390,53 @@ func classifyBQReason(reason string) (permanent bool, label string, matched bool
 	}
 }
 
-func isPermanentCredentialConfigError(err error) bool {
-	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "gdch_service_account") ||
-		strings.Contains(lower, "does not match the universe domain") ||
-		strings.Contains(lower, "universe_domain") ||
-		strings.Contains(lower, "unsupported credentials type") ||
-		strings.Contains(lower, "missing 'type' field in credentials") ||
-		strings.Contains(lower, "parsing credentials json") ||
-		strings.Contains(lower, "has unsupported type")
-}
-
 // classifyDestinationPrepareError splits lazy destination preparation failures
 // into permanent (non-retryable, negative-cached, quarantined) vs transient
 // (retryable, counted under exporter_bigquery_retries). Unknown errors default
 // to retryable so unrecognized transient failures never poison destNegCache or
-// drop tenant data.
+// drop tenant data. Joined multi-error trees use strict transient dominance:
+// they classify permanent only when every non-nil branch is permanent.
 func classifyDestinationPrepareError(err error) (permanent bool, label string) {
+	if err == nil {
+		return false, ""
+	}
+	branches := bqi.SplitJoinedErrors(err)
+	if len(branches) == 0 {
+		return false, bqi.LabelUnknown
+	}
+	if len(branches) == 1 {
+		return classifySingleDestinationPrepareError(branches[0])
+	}
+	var (
+		retryableLabel string
+		hasRetryable   bool
+		permLabel      string
+		hasPerm        bool
+	)
+	for _, branch := range branches {
+		perm, lbl := classifySingleDestinationPrepareError(branch)
+		if !perm {
+			if !hasRetryable || (retryableLabel == bqi.LabelUnknown && lbl != bqi.LabelUnknown) {
+				retryableLabel = lbl
+				hasRetryable = true
+			}
+			continue
+		}
+		if !hasPerm {
+			permLabel = lbl
+			hasPerm = true
+		}
+	}
+	if hasRetryable {
+		return false, retryableLabel
+	}
+	if hasPerm {
+		return true, permLabel
+	}
+	return false, bqi.LabelUnknown
+}
+
+func classifySingleDestinationPrepareError(err error) (permanent bool, label string) {
 	if err == nil {
 		return false, ""
 	}
@@ -447,36 +457,57 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 		return true, bqi.LabelUnknown
 	}
 
-	// Unwrap *url.Error before checking net.Error so *url.Error-wrapped TLS
-	// verification failures or lazy credential/universe-domain mismatches are
-	// not masked as transient connection errors.
-	inner := unwrapURLErrors(err)
-
-	if errors.Is(inner, context.Canceled) {
+	if errors.Is(err, context.Canceled) {
 		return false, bqi.LabelCanceled
 	}
-	if errors.Is(inner, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) {
 		return false, bqi.LabelUnavailable
 	}
-	if isTLSCertVerificationError(inner) {
+	if bqi.IsTLSCertVerificationError(err) {
 		return true, bqi.LabelAuth
 	}
-	if errors.Is(inner, io.EOF) || errors.Is(inner, io.ErrUnexpectedEOF) {
+	// Check *fs.PathError before network checks because local filesystem errors
+	// (such as ENOENT/EACCES on credential or CA files) wrap syscall.Errno,
+	// which satisfies net.Error.
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) && pathErr != nil {
+		if bqi.IsTransientPathError(pathErr) {
+			return false, bqi.LabelUnavailable
+		}
+		return true, bqi.LabelAuth
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return false, bqi.LabelConnection
 	}
-	var netErr net.Error
-	if errors.As(inner, &netErr) {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return false, bqi.LabelConnection
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return false, bqi.LabelConnection
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		if errno.Timeout() || bqi.IsTransientSocketErrno(errno) {
+			return false, bqi.LabelConnection
+		}
+		if bqi.IsTransientPathErrno(errno) {
+			return false, bqi.LabelUnavailable
+		}
+	}
+	if bqi.HasNonURLNetError(err, false) {
 		return false, bqi.LabelConnection
 	}
 
 	var bqErrPtr *bq.Error
-	if errors.As(inner, &bqErrPtr) && bqErrPtr != nil {
+	if errors.As(err, &bqErrPtr) && bqErrPtr != nil {
 		if perm, lbl, ok := classifyBQReason(bqErrPtr.Reason); ok {
 			return perm, lbl
 		}
 	}
 	var bqErrVal bq.Error
-	if errors.As(inner, &bqErrVal) {
+	if errors.As(err, &bqErrVal) {
 		if perm, lbl, ok := classifyBQReason(bqErrVal.Reason); ok {
 			return perm, lbl
 		}
@@ -484,24 +515,18 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 
 	httpCode := 0
 	var googleErr *googleapi.Error
-	if errors.As(inner, &googleErr) && googleErr != nil {
+	if errors.As(err, &googleErr) && googleErr != nil {
 		httpCode = googleErr.Code
 	}
 	var grpcStatus *status.Status
 	grpcCode := codes.Unknown
-	if st, ok := status.FromError(inner); ok {
-		grpcStatus = st
-		grpcCode = st.Code()
-	} else if st, ok := status.FromError(err); ok {
+	if st, ok := status.FromError(err); ok {
 		grpcStatus = st
 		grpcCode = st.Code()
 	}
-	apiErr, hasAPIErr := bqi.ExtractAPIError(inner)
-	if !hasAPIErr {
-		apiErr, hasAPIErr = bqi.ExtractAPIError(err)
-	}
+	apiErr, hasAPIErr := bqi.ExtractAPIError(err)
 	if hasAPIErr {
-		if httpCode == 0 {
+		if httpCode == 0 && apiErr.HTTPCode() > 0 {
 			httpCode = apiErr.HTTPCode()
 		}
 		if grpcCode == codes.Unknown {
@@ -510,6 +535,12 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 				grpcCode = st.Code()
 			}
 		}
+	}
+
+	hasHTTPAPIErr := googleErr != nil || (hasAPIErr && apiErr.HTTPCode() > 0)
+	authCode, authTemp := bqi.ExtractAuthHTTPStatus(err)
+	if httpCode == 0 {
+		httpCode = authCode
 	}
 
 	switch {
@@ -531,11 +562,15 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 		// destNegCache.
 		return false, bqi.LabelAuth
 	case httpCode == stdhttp.StatusForbidden:
-		if bqi.HasRetryableQuotaDetail(googleErr, apiErr, grpcStatus) {
+		if bqi.HasRetryableQuotaDetail(googleErr, apiErr, grpcStatus) ||
+			(!hasHTTPAPIErr && authCode == stdhttp.StatusForbidden && bqi.HasRetryableAuthQuotaBody(err)) {
 			return false, bqi.LabelQuota
 		}
 		return true, bqi.LabelPermission
 	case httpCode == stdhttp.StatusNotFound:
+		if !hasHTTPAPIErr && authCode == stdhttp.StatusNotFound {
+			return true, bqi.LabelAuth
+		}
 		return true, bqi.LabelInvalidStream
 	case httpCode == stdhttp.StatusBadRequest:
 		if googleErr != nil {
@@ -550,6 +585,14 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 				return false, lbl
 			}
 		}
+		if !hasHTTPAPIErr {
+			if lbl, ok := bqi.ClassifyTransientOAuthError(err); ok {
+				return false, lbl
+			}
+			if authTemp {
+				return false, bqi.LabelUnavailable
+			}
+		}
 		return true, bqi.LabelInvalidArgument
 	case httpCode == stdhttp.StatusNotImplemented:
 		return true, bqi.LabelInvalidArgument
@@ -560,6 +603,9 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 	case httpCode >= 500:
 		return false, bqi.LabelInternal
 	}
+	if authTemp {
+		return false, bqi.LabelUnavailable
+	}
 
 	switch grpcCode {
 	case codes.ResourceExhausted:
@@ -569,6 +615,9 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 	case codes.Internal, codes.Aborted:
 		return false, bqi.LabelInternal
 	case codes.Unauthenticated:
+		if bqi.IsPermanentCredentialConfigMessage(err) || bqi.IsCredentialURLParseError(err) {
+			return true, bqi.LabelAuth
+		}
 		// Runtime preparation RPCs treat Unauthenticated as retryable (matching
 		// bqi.Classify) so cached bearer-token refresh recovers cleanly.
 		return false, bqi.LabelAuth
@@ -585,10 +634,58 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 		return true, bqi.LabelInvalidArgument
 	}
 
-	if isPermanentCredentialConfigError(inner) {
+	if bqi.IsPermanentCredentialConfigMessage(err) || bqi.IsCredentialURLParseError(err) {
 		return true, bqi.LabelAuth
 	}
 	return false, bqi.LabelUnknown
+}
+
+// isAuthTokenCarrierError reports whether err originated from an auth/token
+// exchange failure (OAuth2, IAM impersonation, STS/WIF, or GCE metadata) rather
+// than a BigQuery API response. Write-only metadata read deferral applies only
+// to BigQuery API permission denials; a token-minting HTTP 403 prevents Storage
+// Write appends as well and must fail fast instead of deferring.
+func isAuthTokenCarrierError(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, branch := range bqi.SplitJoinedErrors(err) {
+		if isSingleAuthTokenCarrierError(branch) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSingleAuthTokenCarrierError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var googleErr *googleapi.Error
+	if errors.As(err, &googleErr) && googleErr != nil {
+		return false
+	}
+	var bqErrPtr *bq.Error
+	if errors.As(err, &bqErrPtr) && bqErrPtr != nil {
+		return false
+	}
+	var bqErrVal bq.Error
+	if errors.As(err, &bqErrVal) {
+		return false
+	}
+	if apiErr, ok := bqi.ExtractAPIError(err); ok {
+		if apiErr.HTTPCode() > 0 {
+			return false
+		}
+		if st := apiErr.GRPCStatus(); st != nil && st.Code() != codes.Unauthenticated {
+			return false
+		}
+	}
+	if st, ok := status.FromError(err); ok && st.Code() != codes.Unauthenticated {
+		return false
+	}
+	code, temp := bqi.ExtractAuthHTTPStatus(err)
+	return code != 0 || temp
 }
 
 func (e *signalExporter) prepareSemaphoreLocked() chan struct{} {
@@ -783,24 +880,34 @@ func (e *signalExporter) prepareRoutedDestination(ctx context.Context, dest bqi.
 
 	metadataOpts, err := reconciler.metadataClientOptions(clientCtx)
 	if err != nil {
-		return false, false, err
+		return false, false, wrapPermanentPrepareJSONError(err, err)
 	}
 	admin, err := newDestinationAdmin(clientCtx, dest.Project, dest.Dataset, metadataOpts...)
 	if err != nil {
-		return false, false, fmt.Errorf("creating BigQuery metadata client for %s: %w", dest.TableID(), err)
+		wrapped := fmt.Errorf("creating BigQuery metadata client for %s: %w", dest.TableID(), err)
+		return false, false, wrapPermanentPrepareJSONError(err, wrapped)
 	}
 	if dest.Project == e.cfg.Project && dest.Dataset == e.cfg.Dataset {
 		setDestinationFallbackLocation(admin, e.cfg.Location)
 	}
 	validated, deferred, prepareErr := reconciler.prepareSignalDestinationWithOutcome(reconcilerCtx, withPerCallTimeout(admin, timeout), true)
 	closeErr := admin.Close()
-	if closeErr != nil {
-		if prepareErr != nil {
-			return false, false, errors.Join(prepareErr, fmt.Errorf("closing BigQuery metadata client for %s: %w", dest.TableID(), closeErr))
-		}
+	if closeErr != nil && e.logger != nil {
 		e.logger.Warn("closing BigQuery metadata client failed", zap.String("destination", dest.TableID()), zap.Error(closeErr))
 	}
 	return validated, deferred, prepareErr
+}
+
+func wrapPermanentPrepareJSONError(err, wrapped error) error {
+	var (
+		syntaxErr    *json.SyntaxError
+		unmarshalErr *json.UnmarshalTypeError
+	)
+	if (errors.As(err, &syntaxErr) || errors.As(err, &unmarshalErr)) &&
+		bqi.ClassifyClientError(err).Class == bqi.Permanent {
+		return wrapPermanentPrepareError(bqi.LabelAuth, wrapped)
+	}
+	return wrapped
 }
 
 func countMetricDataPoints(rm pmetric.ResourceMetrics) int {
