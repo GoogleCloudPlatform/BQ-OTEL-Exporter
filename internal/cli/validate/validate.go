@@ -41,10 +41,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unsafe"
 
 	"cloud.google.com/go/auth/credentials"
 	bq "cloud.google.com/go/bigquery"
@@ -406,12 +408,31 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	if len(cfg.RoutedDestinations) > 0 {
 		return runRouted(ctx, cfg)
 	}
+	preClientIncompleteReport := func(ctxErr error) (*Report, error) {
+		return buildReport(
+			cfg,
+			nil,
+			map[Category][]Check{},
+			ctxErr,
+			"",
+			nil,
+			slices.Contains(cfg.Checks, CategoryOffload),
+			hasNonOffloadChecks(cfg.Checks),
+			"",
+		), ctxErr
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return preClientIncompleteReport(ctxErr)
+	}
 	var client *bq.Client
 	if cfg.needsRESTClient() {
 		var closeClient func()
 		var err error
 		client, closeClient, err = newValidatorBQClient(ctx, cfg.Project, cfg.ClientOptions)
 		if err != nil {
+			if isCtxInterrupted(ctx, err) {
+				return preClientIncompleteReport(ctx.Err())
+			}
 			return nil, err
 		}
 		defer closeClient()
@@ -600,18 +621,306 @@ func (c *Config) checkDistinctTableNamesForSignals(signals []Signal) error {
 }
 
 type validator struct {
-	cfg                Config
-	client             *bq.Client
-	location           string
-	tables             []*tableSpec
-	checks             map[Category][]Check
-	datasetChecked     bool
-	datasetExists      bool
-	datasetNotFound    bool
-	dedupViewsOnly     bool
-	quarantineOnly     bool
-	jobsCreateCheck    func(context.Context) bool
-	autoCreateCRMCache map[string]*crmProbeCacheEntry
+	cfg                 Config
+	client              *bq.Client
+	location            string
+	tables              []*tableSpec
+	checks              map[Category][]Check
+	datasetChecked      bool
+	datasetExists       bool
+	datasetNotFound     bool
+	dedupViewsOnly      bool
+	quarantineOnly      bool
+	interrupted         bool
+	targetChecksSkipped bool
+	offloadSkipped      bool
+	offloadInterrupted  bool
+	jobsCreateCheck     func(context.Context) bool
+	autoCreateCRMCache  map[string]*crmProbeCacheEntry
+	cmekSACache         map[string]*cmekSACacheEntry
+}
+
+const (
+	maxErrInspectDepth = 64
+	maxErrInspectNodes = 1024
+)
+
+func makeAddressableReflectValue(v reflect.Value) reflect.Value {
+	if !v.IsValid() || v.CanAddr() || !v.CanInterface() {
+		return v
+	}
+	cp := reflect.New(v.Type()).Elem()
+	cp.Set(v)
+	return cp
+}
+
+func sameFuncValue(a, b reflect.Value) bool {
+	if a.IsNil() || b.IsNil() {
+		return a.IsNil() && b.IsNil()
+	}
+	if a.CanAddr() && b.CanAddr() &&
+		a.Type().Size() == unsafe.Sizeof(unsafe.Pointer(nil)) {
+		return *(*unsafe.Pointer)(a.Addr().UnsafePointer()) == *(*unsafe.Pointer)(b.Addr().UnsafePointer())
+	}
+	return false
+}
+
+func sameInterfaceWordPair(a, b reflect.Value) bool {
+	if !a.CanAddr() || !b.CanAddr() ||
+		a.Type().Size() != unsafe.Sizeof([2]unsafe.Pointer{}) {
+		return false
+	}
+	return *(*[2]unsafe.Pointer)(a.Addr().UnsafePointer()) == *(*[2]unsafe.Pointer)(b.Addr().UnsafePointer())
+}
+
+func sameReflectValue(a, b reflect.Value, depth int, budget *int) bool {
+	if depth >= maxErrInspectDepth || *budget <= 0 {
+		return false
+	}
+	*budget--
+	if !a.IsValid() || !b.IsValid() {
+		return a.IsValid() == b.IsValid()
+	}
+	if a.Type() != b.Type() {
+		return false
+	}
+	if a.Comparable() && b.Comparable() {
+		return a.Equal(b)
+	}
+	switch a.Kind() {
+	case reflect.Func:
+		return sameFuncValue(a, b)
+	case reflect.Slice:
+		if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+			return false
+		}
+		if a.Len() > 0 && a.Pointer() == b.Pointer() {
+			return true
+		}
+		for i := range a.Len() {
+			if !sameReflectValue(a.Index(i), b.Index(i), depth+1, budget) {
+				return false
+			}
+		}
+		return true
+	case reflect.Array:
+		for i := range a.Len() {
+			if !sameReflectValue(a.Index(i), b.Index(i), depth+1, budget) {
+				return false
+			}
+		}
+		return true
+	case reflect.Struct:
+		for i := range a.NumField() {
+			if !sameReflectValue(a.Field(i), b.Field(i), depth+1, budget) {
+				return false
+			}
+		}
+		return true
+	case reflect.Map:
+		if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+			return false
+		}
+		if a.Pointer() == b.Pointer() {
+			return true
+		}
+		iter := a.MapRange()
+		for iter.Next() {
+			bv := b.MapIndex(iter.Key())
+			if !bv.IsValid() {
+				return false
+			}
+			if !sameReflectValue(
+				makeAddressableReflectValue(iter.Value()),
+				makeAddressableReflectValue(bv),
+				depth+1,
+				budget,
+			) {
+				return false
+			}
+		}
+		return true
+	case reflect.Interface:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() && b.IsNil()
+		}
+		if sameInterfaceWordPair(a, b) {
+			return true
+		}
+		return sameReflectValue(
+			makeAddressableReflectValue(a.Elem()),
+			makeAddressableReflectValue(b.Elem()),
+			depth+1,
+			budget,
+		)
+	default:
+		return false
+	}
+}
+
+func isSameErrorNode(err, target error) bool {
+	if err == nil || target == nil {
+		return false
+	}
+	if reflect.TypeOf(err) != reflect.TypeOf(target) {
+		return false
+	}
+	va := reflect.ValueOf(err)
+	vb := reflect.ValueOf(target)
+	if va.Comparable() && vb.Comparable() {
+		return any(err) == any(target)
+	}
+	if sameInterfaceWordPair(reflect.ValueOf(&err).Elem(), reflect.ValueOf(&target).Elem()) {
+		return true
+	}
+	budget := maxErrInspectNodes
+	return sameReflectValue(makeAddressableReflectValue(va), makeAddressableReflectValue(vb), 0, &budget)
+}
+
+func safeErrorIs(x interface{ Is(error) bool }, target error) (matched bool) {
+	defer func() {
+		if recover() != nil {
+			matched = false
+		}
+	}()
+	return x.Is(target)
+}
+
+func matchesErrorTarget(err, target error, depth int, budget *int) bool {
+	if err == nil || target == nil || depth >= maxErrInspectDepth || *budget <= 0 {
+		return false
+	}
+	*budget--
+	if isSameErrorNode(err, target) {
+		return true
+	}
+	if x, ok := err.(interface{ Is(error) bool }); ok && safeErrorIs(x, target) {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, sub := range multi.Unwrap() {
+			if matchesErrorTarget(sub, target, depth+1, budget) {
+				return true
+			}
+		}
+		return false
+	}
+	return matchesErrorTarget(errors.Unwrap(err), target, depth+1, budget)
+}
+
+func matchesTarget(err, target error) bool {
+	budget := maxErrInspectNodes
+	return matchesErrorTarget(err, target, 0, &budget)
+}
+
+func boundedGRPCStatusCode(err error, depth int, budget *int) (codes.Code, bool) {
+	if err == nil || depth >= maxErrInspectDepth || *budget <= 0 {
+		return codes.OK, false
+	}
+	*budget--
+	if gs, ok := err.(interface{ GRPCStatus() *status.Status }); ok {
+		if s := gs.GRPCStatus(); s != nil {
+			return s.Code(), true
+		}
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, sub := range multi.Unwrap() {
+			if code, ok := boundedGRPCStatusCode(sub, depth+1, budget); ok {
+				return code, true
+			}
+		}
+		return codes.OK, false
+	}
+	return boundedGRPCStatusCode(errors.Unwrap(err), depth+1, budget)
+}
+
+func isStructuredProbeErrorNode(err error) bool {
+	switch e := any(err).(type) {
+	case *googleapi.Error:
+		return e != nil
+	case *probeHTTPError:
+		return e != nil
+	case *bq.Error:
+		return e != nil
+	default:
+		return false
+	}
+}
+
+// hasNonContextCause reports whether err carries an underlying structured API,
+// HTTP, BigQuery, gRPC, or transport/OS failure rather than being caused solely
+// by context cancellation or deadline expiration. When a client retries
+// persistent 5xx/429 responses or an unreachable endpoint (such as connection
+// refused) until the run deadline expires, the returned error matches
+// context.DeadlineExceeded via Is() while unwrapping to the underlying API or
+// network error; returning true ensures callers surface that cause instead of
+// masking it as a plain timeout.
+func hasNonContextCause(err, ctxCause error, depth int, budget *int) bool {
+	if err == nil || depth >= maxErrInspectDepth || *budget <= 0 {
+		return false
+	}
+	*budget--
+	if isSameErrorNode(err, ctxCause) {
+		return false
+	}
+	if isStructuredProbeErrorNode(err) {
+		return true
+	}
+	grpcCtxStatus := false
+	if gs, ok := err.(interface{ GRPCStatus() *status.Status }); ok {
+		if s := gs.GRPCStatus(); s != nil {
+			code := s.Code()
+			if code != codes.Canceled && code != codes.DeadlineExceeded {
+				return true
+			}
+			grpcCtxStatus = true
+		}
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		subs := multi.Unwrap()
+		if len(subs) > 0 {
+			for _, sub := range subs {
+				if sub != nil && hasNonContextCause(sub, ctxCause, depth+1, budget) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	if sub := errors.Unwrap(err); sub != nil {
+		return hasNonContextCause(sub, ctxCause, depth+1, budget)
+	}
+	if grpcCtxStatus {
+		return false
+	}
+	return !matchesTarget(err, context.Canceled) &&
+		!matchesTarget(err, context.DeadlineExceeded) &&
+		!matchesTarget(err, ctxCause)
+}
+
+// isCtxInterrupted reports whether err was caused solely by ctx ending rather
+// than a structured API/transport error response or a local per-probe timeout.
+func isCtxInterrupted(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() == nil {
+		return false
+	}
+	var ctxCause error
+	if cause := context.Cause(ctx); cause != nil &&
+		!isSameErrorNode(cause, context.Canceled) &&
+		!isSameErrorNode(cause, context.DeadlineExceeded) {
+		ctxCause = cause
+	}
+	budget := maxErrInspectNodes
+	if hasNonContextCause(err, ctxCause, 0, &budget) {
+		return false
+	}
+	if matchesTarget(err, context.Canceled) || matchesTarget(err, context.DeadlineExceeded) ||
+		matchesTarget(err, ctxCause) {
+		return true
+	}
+	grpcBudget := maxErrInspectNodes
+	code, ok := boundedGRPCStatusCode(err, 0, &grpcBudget)
+	return ok && (code == codes.Canceled || code == codes.DeadlineExceeded)
 }
 
 func mustDestinationMetadata(s *storagepb.TableSchema, project, dataset, table string) *bq.TableMetadata {
@@ -735,49 +1044,101 @@ func (c Config) needsRESTClient() bool {
 		slices.Contains(c.Checks, CategoryIAM)
 }
 
+func hasNonOffloadChecks(checks []Category) bool {
+	return slices.ContainsFunc(checks, func(c Category) bool { return c != CategoryOffload })
+}
+
+func firstNonOffloadCategory(checks []Category) Category {
+	for _, c := range checks {
+		if c != CategoryOffload {
+			return c
+		}
+	}
+	return checks[0]
+}
+
 func (v *validator) run(ctx context.Context) {
 	if ctx.Err() != nil {
+		v.targetChecksSkipped = hasNonOffloadChecks(v.cfg.Checks)
+		v.offloadSkipped = v.enabled(CategoryOffload)
 		return
 	}
 	if v.cfg.needsRESTClient() && v.checkDataset(ctx) {
-		tablesFetched := true
+		fetchedCount := 0
 		for _, t := range v.tables {
 			if ctx.Err() != nil {
-				tablesFetched = false
+				v.interrupted = true
 				break
 			}
 			t.md, t.err = v.client.Dataset(v.cfg.Dataset).Table(t.id).Metadata(ctx)
+			if isCtxInterrupted(ctx, t.err) {
+				v.interrupted = true
+				break
+			}
+			fetchedCount++
 		}
-		if tablesFetched {
-			if v.enabled(CategorySchema) {
-				for _, t := range v.tables {
-					v.checkTableSchema(t)
+		if v.enabled(CategorySchema) {
+			for _, t := range v.tables[:fetchedCount] {
+				v.checkTableSchema(t)
+			}
+		}
+		if fetchedCount == len(v.tables) {
+			if v.enabled(CategoryViews) {
+				if ctx.Err() != nil {
+					v.interrupted = true
+				} else {
+					v.checkViews(ctx)
 				}
 			}
-			if ctx.Err() == nil && v.enabled(CategoryViews) {
-				v.checkViews(ctx)
-			}
-			if ctx.Err() == nil && v.enabled(CategoryIAM) {
-				for _, t := range v.tables {
-					if ctx.Err() != nil {
-						break
+			if v.enabled(CategoryIAM) {
+				if ctx.Err() != nil {
+					v.interrupted = true
+				} else {
+					for _, t := range v.tables {
+						if ctx.Err() != nil {
+							v.interrupted = true
+							break
+						}
+						v.checkTablePermissions(ctx, t)
+						if v.interrupted {
+							break
+						}
 					}
-					v.checkTablePermissions(ctx, t)
 				}
 			}
 		}
 	}
-	if ctx.Err() == nil && v.enabled(CategoryStorageWrite) {
-		v.checkStorageWrite(ctx)
+	if v.enabled(CategoryStorageWrite) {
+		if ctx.Err() != nil {
+			v.interrupted = true
+		} else {
+			v.checkStorageWrite(ctx)
+		}
 	}
-	if ctx.Err() == nil && v.enabled(CategoryOffload) {
-		v.checkOffload(ctx)
+	if v.enabled(CategoryAutoCreate) {
+		if ctx.Err() != nil {
+			v.interrupted = true
+		} else {
+			v.checkAutoCreate(ctx)
+		}
 	}
-	if ctx.Err() == nil && v.enabled(CategoryCMEK) {
-		v.checkCMEK(ctx)
+	if v.enabled(CategoryCMEK) {
+		if ctx.Err() != nil {
+			v.interrupted = true
+		} else {
+			v.checkCMEK(ctx)
+		}
 	}
-	if ctx.Err() == nil && v.enabled(CategoryAutoCreate) {
-		v.checkAutoCreate(ctx)
+	if v.enabled(CategoryOffload) {
+		if ctx.Err() != nil {
+			v.offloadSkipped = true
+		} else {
+			v.checkOffload(ctx)
+			if v.interrupted {
+				v.offloadSkipped = true
+				v.offloadInterrupted = true
+			}
+		}
 	}
 }
 
@@ -785,9 +1146,17 @@ func (v *validator) run(ctx context.Context) {
 // view, and permission checks can go on. A missing dataset fails the report
 // whenever any REST check category (schema, views, or iam) runs.
 func (v *validator) checkDataset(ctx context.Context) bool {
-	v.datasetChecked = true
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return false
+	}
 	id := v.cfg.Project + "." + v.cfg.Dataset
 	md, err := v.client.Dataset(v.cfg.Dataset).Metadata(ctx)
+	if isCtxInterrupted(ctx, err) {
+		v.interrupted = true
+		return false
+	}
+	v.datasetChecked = true
 	e := describe(err)
 	switch {
 	case err == nil:
@@ -1091,7 +1460,17 @@ func (v *validator) checkViews(ctx context.Context) {
 	if v.jobsCreateCheck != nil {
 		checkJobs = v.jobsCreateCheck
 	}
-	jobsOK := len(applicable) > 0 && checkJobs(ctx)
+	jobsOK := false
+	if len(applicable) > 0 {
+		if ctx.Err() != nil {
+			v.interrupted = true
+			return
+		}
+		jobsOK = checkJobs(ctx)
+		if v.interrupted {
+			return
+		}
+	}
 	if len(applicable) > 0 && !jobsOK {
 		for _, target := range applicable {
 			cv := target.view
@@ -1104,12 +1483,26 @@ func (v *validator) checkViews(ctx context.Context) {
 			spansRequireFilter = requiresPartitionFilter(t.md)
 		}
 		for _, target := range applicable {
+			if ctx.Err() != nil {
+				v.interrupted = true
+				return
+			}
 			v.checkView(ctx, target, spansRequireFilter)
+			if v.interrupted {
+				return
+			}
 		}
 	}
 	if !v.dedupViewsOnly {
 		for _, tvf := range companionTVFs {
+			if ctx.Err() != nil {
+				v.interrupted = true
+				return
+			}
 			v.checkTVF(ctx, tvf, jobsOK)
+			if v.interrupted {
+				return
+			}
 		}
 	}
 }
@@ -1135,12 +1528,20 @@ func joinSignals(s []Signal) string {
 // checkJobsCreate dry-runs a trivial query, which needs only
 // bigquery.jobs.create, and reports whether the view dry runs can run.
 func (v *validator) checkJobsCreate(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return false
+	}
 	id := v.cfg.Project
 	_, err := v.dryRun(ctx, jobsCreateProbeSQL)
 	if err == nil {
 		v.add(Check{Category: CategoryIAM, Name: permJobsCreate, Resource: id, Status: StatusPass,
 			Detail: "dry-run query jobs are accepted"})
 		return true
+	}
+	if isCtxInterrupted(ctx, err) {
+		v.interrupted = true
+		return false
 	}
 	e := describe(err)
 	if e.code == http.StatusForbidden {
@@ -1164,6 +1565,10 @@ func (v *validator) checkView(ctx context.Context, target viewCheckTarget, spans
 	}
 	md, err := v.client.Dataset(v.cfg.Dataset).Table(cv.name).Metadata(ctx)
 	if err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return
+		}
 		e := describe(err)
 		switch {
 		case e.code == http.StatusNotFound && cv.unprunable && spansRequireFilter:
@@ -1184,9 +1589,17 @@ func (v *validator) checkView(ctx context.Context, target viewCheckTarget, spans
 		return
 	}
 
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return
+	}
 	bytes, err := v.dryRun(ctx, dryRunSQL(v.cfg.Project, v.cfg.Dataset, cv))
 	if err == nil {
 		add(StatusPass, fmt.Sprintf("dry run with a filter on %s compiles (estimated %d bytes)", cv.filterColumn, bytes), "")
+		return
+	}
+	if isCtxInterrupted(ctx, err) {
+		v.interrupted = true
 		return
 	}
 	e := describe(err)
@@ -1215,6 +1628,10 @@ func (v *validator) checkTVF(ctx context.Context, tvf companionTVF, jobsOK bool)
 	metadataForbidden := false
 	_, err := v.client.Dataset(v.cfg.Dataset).Routine(tvf.name).Metadata(ctx)
 	if err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return
+		}
 		e := describe(err)
 		switch e.code {
 		case http.StatusNotFound:
@@ -1237,9 +1654,17 @@ func (v *validator) checkTVF(ctx context.Context, tvf companionTVF, jobsOK bool)
 		add(StatusSkip, "not checked: dry runs need "+permJobsCreate+" (see the iam checks)", "")
 		return
 	}
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return
+	}
 	bytes, err := v.dryRun(ctx, dryRunTVFSQL(v.cfg.Project, v.cfg.Dataset, tvf))
 	if err == nil {
 		add(StatusPass, fmt.Sprintf("dry run compiles (estimated %d bytes)", bytes), "")
+		return
+	}
+	if isCtxInterrupted(ctx, err) {
+		v.interrupted = true
 		return
 	}
 	e := describe(err)
@@ -1304,6 +1729,10 @@ func (v *validator) checkTablePermissions(ctx context.Context, t *tableSpec) {
 	want := []string{permTablesGet, permTablesUpdateData}
 	granted, err := v.client.Dataset(v.cfg.Dataset).Table(t.id).IAM().TestPermissions(ctx, want)
 	if err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return
+		}
 		e := describe(err)
 		if e.code == http.StatusNotFound {
 			v.add(Check{Category: CategoryIAM, Name: name, Resource: id, Status: StatusFail,
@@ -1377,6 +1806,10 @@ func (v *validator) checkStorageWrite(ctx context.Context) {
 	defer cancel()
 	client, err := managedwriter.NewClient(probeCtx, v.cfg.Project, allOpts...)
 	if err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return
+		}
 		add(StatusFail, "could not create the Storage Write API client: "+err.Error(), unreachableRemediation(v.cfg.Project))
 		return
 	}
@@ -1385,6 +1818,10 @@ func (v *validator) checkStorageWrite(ctx context.Context) {
 		Name: streamName,
 		View: storagepb.WriteStreamView_BASIC,
 	})
+	if isCtxInterrupted(ctx, err) {
+		v.interrupted = true
+		return
+	}
 	switch code := status.Code(err); {
 	case err == nil:
 		add(StatusPass, fmt.Sprintf("GetWriteStream answered for %s (type %s, location %s)",
@@ -1402,7 +1839,11 @@ func (v *validator) checkStorageWrite(ctx context.Context) {
 }
 
 func (v *validator) report(ctxErr error) *Report {
-	return buildReport(v.cfg, nil, v.checks, ctxErr, "", nil, false)
+	interruptedTarget := ""
+	if v.interrupted && !v.offloadInterrupted {
+		interruptedTarget = v.cfg.Project + "." + v.cfg.Dataset
+	}
+	return buildReport(v.cfg, nil, v.checks, ctxErr, interruptedTarget, nil, v.offloadSkipped, v.targetChecksSkipped, "")
 }
 
 func buildReport(
@@ -1413,32 +1854,54 @@ func buildReport(
 	interruptedTarget string,
 	uncheckedTargets []string,
 	offloadSkipped bool,
+	targetChecksSkipped bool,
+	lastTarget string,
 ) *Report {
 	if ctxErr != nil {
-		cat := cfg.Checks[0]
+		cat := firstNonOffloadCategory(cfg.Checks)
 		resource := cfg.Project + "." + cfg.Dataset
+		targetChecksDone := len(uncheckedTargets) == 0 && interruptedTarget == "" && !targetChecksSkipped
+		if len(routedLabels) > 0 {
+			if targetChecksDone {
+				if lastTarget != "" {
+					resource = lastTarget
+				} else if cfg.SkipQuarantine {
+					resource = strings.Join(routedLabels, ", ")
+				}
+			} else {
+				switch {
+				case interruptedTarget != "":
+					resource = interruptedTarget
+				case len(uncheckedTargets) > 0:
+					resource = strings.Join(uncheckedTargets, ", ")
+				case lastTarget != "":
+					resource = lastTarget
+				default:
+					resource = strings.Join(routedLabels, ", ")
+				}
+			}
+		}
 		firstPart := fmt.Sprintf("validation did not finish (%v)", ctxErr)
 		if interruptedTarget != "" {
 			firstPart += " during " + interruptedTarget
-			if len(uncheckedTargets) == 0 && !offloadSkipped {
-				resource = interruptedTarget
-			}
 		}
 		detailParts := []string{firstPart}
 		if len(uncheckedTargets) > 0 {
-			if len(uncheckedTargets) == 1 && interruptedTarget == "" && !offloadSkipped {
-				resource = uncheckedTargets[0]
-			}
 			detailParts = append(detailParts, "unchecked destinations: "+strings.Join(uncheckedTargets, ", "))
 		}
 		if offloadSkipped {
-			if len(uncheckedTargets) == 0 && interruptedTarget == "" {
+			if targetChecksDone {
 				cat = CategoryOffload
 				if cfg.OffloadBucket != "" {
 					resource = cfg.OffloadBucket
 				}
 			}
 			detailParts = append(detailParts, "offload check skipped")
+		} else if targetChecksDone && slices.Contains(cfg.Checks, CategoryOffload) {
+			cat = CategoryOffload
+			if cfg.OffloadBucket != "" {
+				resource = cfg.OffloadBucket
+			}
 		}
 		allChecks[cat] = append(allChecks[cat], Check{
 			Category:    cat,

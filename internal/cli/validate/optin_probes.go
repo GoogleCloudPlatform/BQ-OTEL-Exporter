@@ -362,6 +362,10 @@ func describeProbeError(err error) apiError {
 }
 
 func (v *validator) checkOffload(ctx context.Context) {
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return
+	}
 	bucket := v.cfg.OffloadBucket
 	res := "gs://" + bucket
 	add := func(status Status, detail, remediation string) {
@@ -376,6 +380,10 @@ func (v *validator) checkOffload(ctx context.Context) {
 	}
 	hc, baseURL, cleanup, err := newProbeHTTPClient(ctx, []string{StorageScope}, v.cfg.StorageClientOptions, "storage", "/storage/v1")
 	if err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return
+		}
 		add(StatusFail, "could not create Cloud Storage HTTP client: "+err.Error(),
 			"Verify Cloud Storage credentials, universe domain, and -storage-endpoint configuration.")
 		return
@@ -389,6 +397,10 @@ func (v *validator) checkOffload(ctx context.Context) {
 	reqURL := fmt.Sprintf("%s/storage/v1/b/%s/iam/testPermissions?%s", baseURL, url.PathEscape(bucket), q.Encode())
 	granted, err := doIAMTestPermissions(ctx, hc, http.MethodGet, reqURL, defaultOffloadPermissions)
 	if err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return
+		}
 		e := describeProbeError(err)
 		switch e.code {
 		case http.StatusNotFound:
@@ -499,7 +511,16 @@ func (v *validator) fetchBigQueryServiceAccount(ctx context.Context) (string, er
 	return email, nil
 }
 
+type cmekSACacheEntry struct {
+	email string
+	err   error
+}
+
 func (v *validator) checkCMEK(ctx context.Context) {
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return
+	}
 	addKey := func(key string, status Status, detail, remediation string) {
 		v.add(Check{
 			Category:    CategoryCMEK,
@@ -511,8 +532,27 @@ func (v *validator) checkCMEK(ctx context.Context) {
 		})
 	}
 
-	bqServiceAccount, err := v.fetchBigQueryServiceAccount(ctx)
+	var (
+		bqServiceAccount string
+		err              error
+	)
+	if v.cmekSACache != nil {
+		if entry := v.cmekSACache[v.cfg.Project]; entry != nil {
+			bqServiceAccount, err = entry.email, entry.err
+		} else {
+			bqServiceAccount, err = v.fetchBigQueryServiceAccount(ctx)
+			if !isCtxInterrupted(ctx, err) {
+				v.cmekSACache[v.cfg.Project] = &cmekSACacheEntry{email: bqServiceAccount, err: err}
+			}
+		}
+	} else {
+		bqServiceAccount, err = v.fetchBigQueryServiceAccount(ctx)
+	}
 	if err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return
+		}
 		e := describeProbeError(err)
 		for _, key := range v.cfg.KMSKeys {
 			switch e.code {
@@ -533,8 +573,16 @@ func (v *validator) checkCMEK(ctx context.Context) {
 		return
 	}
 
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return
+	}
 	hc, baseURL, cleanup, err := newProbeHTTPClient(ctx, []string{CloudKMSScope}, v.cfg.KMSClientOptions, "cloudkms", "/v1")
 	if err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return
+		}
 		for _, key := range v.cfg.KMSKeys {
 			addKey(key, StatusFail, "could not create Cloud KMS HTTP client: "+err.Error(),
 				"Verify Cloud KMS credentials, universe domain, and network configuration.")
@@ -545,6 +593,10 @@ func (v *validator) checkCMEK(ctx context.Context) {
 
 	member := "serviceAccount:" + bqServiceAccount
 	for _, key := range v.cfg.KMSKeys {
+		if ctx.Err() != nil {
+			v.interrupted = true
+			return
+		}
 		escapedKey, err := escapeKMSKeyPath(key)
 		if err != nil {
 			addKey(key, StatusFail, err.Error(),
@@ -554,6 +606,10 @@ func (v *validator) checkCMEK(ctx context.Context) {
 		reqURL := fmt.Sprintf("%s/v1/%s:getIamPolicy?options.requestedPolicyVersion=3", baseURL, escapedKey)
 		var policy iamPolicyResponse
 		if err := doBoundedJSONRequest(ctx, hc, http.MethodGet, reqURL, nil, &policy); err != nil {
+			if isCtxInterrupted(ctx, err) {
+				v.interrupted = true
+				return
+			}
 			e := describeProbeError(err)
 			switch e.code {
 			case http.StatusNotFound:
@@ -657,6 +713,10 @@ func autoCreateWantPerms(cfgPerms []string, datasetNotFound, quarantineOnly, ded
 	return want
 }
 
+func hasAutoCreateWork(cfgPerms []string, quarantineOnly, dedupViewsOnly bool) bool {
+	return len(autoCreateWantPerms(cfgPerms, true, quarantineOnly, dedupViewsOnly)) > 0
+}
+
 type autoCreateTableCandidate struct {
 	spec      *tableSpec
 	metaErr   error
@@ -711,10 +771,18 @@ func (v *validator) resolveDatasetAndTablesForAutoCreate(ctx context.Context) (r
 		res.datasetNotFound = true
 		return res, cleanup
 	}
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return res, cleanup
+	}
 	client := v.client
 	if client == nil {
 		c, closeFn, err := newValidatorBQClient(ctx, v.cfg.Project, v.cfg.ClientOptions)
 		if err != nil {
+			if isCtxInterrupted(ctx, err) {
+				v.interrupted = true
+				return res, cleanup
+			}
 			res.clientErr = err
 			return res, cleanup
 		}
@@ -725,8 +793,16 @@ func (v *validator) resolveDatasetAndTablesForAutoCreate(ctx context.Context) (r
 			closeFn()
 		}
 	}
-	v.datasetChecked = true
+	if ctx.Err() != nil {
+		v.interrupted = true
+		return res, cleanup
+	}
 	if _, err := client.Dataset(v.cfg.Dataset).Metadata(ctx); err != nil {
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return res, cleanup
+		}
+		v.datasetChecked = true
 		code := describe(err).code
 		if code == http.StatusNotFound {
 			v.datasetNotFound = true
@@ -737,10 +813,19 @@ func (v *validator) resolveDatasetAndTablesForAutoCreate(ctx context.Context) (r
 			res.datasetErr = err
 		}
 	} else {
+		v.datasetChecked = true
 		v.datasetExists = true
 	}
 	for _, t := range v.tables {
+		if ctx.Err() != nil {
+			v.interrupted = true
+			return res, cleanup
+		}
 		md, err := client.Dataset(v.cfg.Dataset).Table(t.id).Metadata(ctx)
+		if isCtxInterrupted(ctx, err) {
+			v.interrupted = true
+			return res, cleanup
+		}
 		if err == nil && md != nil {
 			t.md = md
 		} else if err != nil {
@@ -763,9 +848,12 @@ type crmProbeCacheEntry struct {
 }
 
 func (v *validator) checkAutoCreate(ctx context.Context) {
+	if !hasAutoCreateWork(v.cfg.AutoCreatePermissions, v.quarantineOnly, v.dedupViewsOnly) {
+		return
+	}
 	resolved, closeBQ := v.resolveDatasetAndTablesForAutoCreate(ctx)
 	defer closeBQ()
-	if resolved.clientErr != nil {
+	if resolved.clientErr != nil && !isCtxInterrupted(ctx, resolved.clientErr) {
 		v.add(Check{
 			Category:    CategoryAutoCreate,
 			Name:        "auto-create metadata",
@@ -776,7 +864,7 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 		})
 		return
 	}
-	if resolved.datasetErr != nil {
+	if resolved.datasetErr != nil && !isCtxInterrupted(ctx, resolved.datasetErr) {
 		e := describe(resolved.datasetErr)
 		detail := "could not inspect dataset for auto-create permissions: " + e.message
 		remediation := ""
@@ -808,6 +896,49 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 		default:
 			projectPerms = append(projectPerms, p)
 		}
+	}
+
+	emittedMetaErr := make([]bool, len(tableCandidates))
+	emitTableMetaErr := func(idx int) bool {
+		if emittedMetaErr[idx] {
+			return false
+		}
+		cand := tableCandidates[idx]
+		if cand.metaErr == nil || isCtxInterrupted(ctx, cand.metaErr) {
+			return false
+		}
+		emittedMetaErr[idx] = true
+		e := describe(cand.metaErr)
+		detail := "could not inspect table for auto-create permissions: " + e.message
+		remediation := ""
+		if e.code == http.StatusUnauthorized {
+			detail = "credentials were rejected: " + e.message
+			remediation = unauthenticatedRemediation
+		}
+		v.add(Check{
+			Category:    CategoryAutoCreate,
+			Name:        "table auto-create permissions",
+			Resource:    v.qualify(cand.spec.id),
+			Status:      StatusFail,
+			Detail:      detail,
+			Remediation: remediation,
+		})
+		return true
+	}
+	emitPendingTableMetaErrors := func() {
+		if len(tablePerms) == 0 {
+			return
+		}
+		for idx, cand := range tableCandidates {
+			if len(tableAutoCreatePerms(cand.spec, tablePerms)) == 0 {
+				continue
+			}
+			emitTableMetaErr(idx)
+		}
+	}
+	if v.interrupted {
+		emitPendingTableMetaErrors()
+		return
 	}
 
 	isPrimaryTable := func(t *tableSpec) bool {
@@ -859,6 +990,11 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 			}
 		}
 		if !crmRan {
+			if ctx.Err() != nil {
+				v.interrupted = true
+				emitPendingTableMetaErrors()
+				return
+			}
 			crmRan = true
 			reqPerms := targetCRMWant
 			if cacheEntry != nil && len(cacheEntry.projectWant) > 0 {
@@ -866,11 +1002,21 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 			}
 			hc, baseURL, cleanup, err := newProbeHTTPClient(ctx, []string{CloudPlatformReadOnlyScope}, v.cfg.ResourceManagerClientOptions, "cloudresourcemanager", "/v1")
 			if err != nil {
+				if isCtxInterrupted(ctx, err) {
+					v.interrupted = true
+					emitPendingTableMetaErrors()
+					return
+				}
 				crmErr = err
 			} else {
 				defer cleanup()
 				reqURL := fmt.Sprintf("%s/v1/projects/%s:testIamPermissions", baseURL, url.PathEscape(v.cfg.Project))
 				crmGranted, crmErr = doIAMTestPermissions(ctx, hc, http.MethodPost, reqURL, reqPerms)
+				if isCtxInterrupted(ctx, crmErr) {
+					v.interrupted = true
+					emitPendingTableMetaErrors()
+					return
+				}
 			}
 			if cacheEntry != nil {
 				cacheEntry.ran = true
@@ -936,10 +1082,42 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 		}
 	}
 
+	// 3. Dataset-scoped creation permissions (bigquery.tables.create, bigquery.routines.*).
+	// Deferred once CRM completes so a completed CRM result (such as a 503) is
+	// still emitted if a subsequent table IAM probe is interrupted, while
+	// preserving project -> table -> dataset check ordering on normal exits.
+	if len(datasetCreatePerms) > 0 {
+		defer v.reportDatasetScopedAutoCreate("dataset auto-create permissions", datasetCreatePerms, crmRan, crmGranted, crmErr,
+			"via projects.testIamPermissions")
+	}
+
 	// 2. Table-scoped permissions (bigquery.tables.update, bigquery.tables.createIndex).
 	if len(tablePerms) > 0 {
 		emittedPrimaryTableCheck := false
+		remainingPrimaryCandidates := 0
 		for _, cand := range tableCandidates {
+			if len(tableAutoCreatePerms(cand.spec, tablePerms)) == 0 {
+				continue
+			}
+			if isPrimaryTable(cand.spec) {
+				remainingPrimaryCandidates++
+			}
+		}
+		ctxPhrase := "before a signal table exists"
+		if v.quarantineOnly {
+			ctxPhrase = "before a table exists"
+		}
+		// Deferred after dataset-scoped creation permissions so LIFO runs
+		// table before dataset (preserving project -> table -> dataset order)
+		// while still surfacing completed CRM results when a non-primary table
+		// IAM probe (such as quarantine) is interrupted.
+		defer func() {
+			if !emittedPrimaryTableCheck && remainingPrimaryCandidates == 0 {
+				v.reportDatasetScopedAutoCreate("table auto-create permissions", tablePerms, crmRan, crmGranted, crmErr,
+					ctxPhrase)
+			}
+		}()
+		for idx, cand := range tableCandidates {
 			perms := tableAutoCreatePerms(cand.spec, tablePerms)
 			if len(perms) == 0 {
 				continue
@@ -960,22 +1138,37 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 				})
 			}
 			if cand.metaErr != nil {
-				e := describe(cand.metaErr)
-				switch e.code {
-				case http.StatusUnauthorized:
-					addTbl(StatusFail, "credentials were rejected: "+e.message, unauthenticatedRemediation)
-				default:
-					addTbl(StatusFail, "could not inspect table for auto-create permissions: "+e.message, "")
+				if emitTableMetaErr(idx) && primary {
+					emittedPrimaryTableCheck = true
+				}
+				if primary {
+					remainingPrimaryCandidates--
 				}
 				continue
 			}
 			if v.client == nil {
+				if primary {
+					remainingPrimaryCandidates--
+				}
 				continue
+			}
+			if ctx.Err() != nil {
+				v.interrupted = true
+				emitPendingTableMetaErrors()
+				return
 			}
 			granted, err := v.client.Dataset(v.cfg.Dataset).Table(cand.spec.id).IAM().TestPermissions(ctx, perms)
 			if err != nil {
+				if isCtxInterrupted(ctx, err) {
+					v.interrupted = true
+					emitPendingTableMetaErrors()
+					return
+				}
 				e := describe(err)
 				if e.code == http.StatusNotFound {
+					if primary {
+						remainingPrimaryCandidates--
+					}
 					continue
 				}
 				switch e.code {
@@ -991,21 +1184,10 @@ func (v *validator) checkAutoCreate(ctx context.Context) {
 			} else {
 				addTbl(StatusPass, strings.Join(perms, ", ")+" granted", "")
 			}
-		}
-		if !emittedPrimaryTableCheck {
-			ctxPhrase := "before a signal table exists"
-			if v.quarantineOnly {
-				ctxPhrase = "before a table exists"
+			if primary {
+				remainingPrimaryCandidates--
 			}
-			v.reportDatasetScopedAutoCreate("table auto-create permissions", tablePerms, crmRan, crmGranted, crmErr,
-				ctxPhrase)
 		}
-	}
-
-	// 3. Dataset-scoped creation permissions (bigquery.tables.create, bigquery.routines.*).
-	if len(datasetCreatePerms) > 0 {
-		v.reportDatasetScopedAutoCreate("dataset auto-create permissions", datasetCreatePerms, crmRan, crmGranted, crmErr,
-			"via projects.testIamPermissions")
 	}
 }
 

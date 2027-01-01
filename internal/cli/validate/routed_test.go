@@ -2298,6 +2298,12 @@ func (t *cancelAfterCloseTransport) RoundTrip(r *http.Request) (*http.Response, 
 	return resp, nil
 }
 
+func (t *cancelAfterCloseTransport) CloseIdleConnections() {
+	if ci, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		ci.CloseIdleConnections()
+	}
+}
+
 func TestRunRoutedInterruptedMarksReportIncomplete(t *testing.T) {
 	const keyShared = "projects/shared-proj/locations/us/keyRings/r/cryptoKeys/k"
 
@@ -2576,6 +2582,202 @@ func TestRunRoutedInterruptedMarksReportIncomplete(t *testing.T) {
 		if conforms || !incomplete || failCount == 0 {
 			t.Fatalf("JSON report = (conforms=%v incomplete=%v fail=%d), want (false, true, >=1); checks=%+v",
 				conforms, incomplete, failCount, report.Checks)
+		}
+		var sawDetail bool
+		for _, c := range report.Checks {
+			if c.Name == "validation incomplete" && c.Status == StatusFail &&
+				strings.Contains(c.Detail, "during tenant-a.ds_a") &&
+				strings.Contains(c.Detail, "unchecked destinations: tenant-b.ds_b") {
+				sawDetail = true
+			}
+		}
+		if !sawDetail {
+			t.Errorf("missing expected during/unchecked detail in validation incomplete check: %+v", report.Checks)
+		}
+	})
+
+	t.Run("canceled_during_final_table_metadata_marks_interrupted_target", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/bigquery/v2/projects/tenant-a/datasets/ds_a" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"datasetReference": map[string]any{"projectId": "tenant-a", "datasetId": "ds_a"},
+					"location":         "US",
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		bqClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/bigquery/v2/projects/tenant-a/datasets/ds_a/tables/otel_spans" {
+					cancel()
+					return nil, context.Canceled
+				}
+				return bqSrv.Client().Transport.RoundTrip(r)
+			}),
+		}
+
+		report, err := Run(ctx, Config{
+			Project:        "host-proj",
+			Dataset:        "quarantine_ds",
+			SkipQuarantine: true,
+			Signals:        []Signal{SignalTraces},
+			Checks:         []Category{CategorySchema},
+			ClientOptions:  []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithHTTPClient(bqClient), option.WithoutAuthentication()},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+				{Alias: "b", Project: "tenant-b", Dataset: "ds_b"},
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		conforms, incomplete, failCount := decodeJSONReport(t, report)
+		if conforms || !incomplete || failCount != 1 {
+			t.Fatalf("JSON report = (conforms=%v incomplete=%v fail=%d), want (false, true, 1); checks=%+v",
+				conforms, incomplete, failCount, report.Checks)
+		}
+		var sawDetail bool
+		for _, c := range report.Checks {
+			if c.Status == StatusFail && c.Name != "validation incomplete" {
+				t.Errorf("unexpected spurious fail check: %+v", c)
+			}
+			if c.Name == "validation incomplete" &&
+				strings.Contains(c.Detail, "during tenant-a.ds_a") &&
+				strings.Contains(c.Detail, "unchecked destinations: tenant-b.ds_b") {
+				sawDetail = true
+			}
+		}
+		if !sawDetail {
+			t.Errorf("missing expected during/unchecked detail: %+v", report.Checks)
+		}
+	})
+
+	t.Run("canceled_during_single_routed_target_cmek_service_account_attributes_target", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var kmsCalls int
+		bqClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(r.URL.Path, "/projects/tenant-a/serviceAccount") {
+					cancel()
+					return nil, context.Canceled
+				}
+				return jsonHTTPResponse(http.StatusNotFound, map[string]any{"error": map[string]any{"code": 404, "message": "not found"}}), nil
+			}),
+		}
+		kmsClient := &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				kmsCalls++
+				return jsonHTTPResponse(http.StatusOK, map[string]any{}), nil
+			}),
+		}
+
+		report, err := Run(ctx, Config{
+			Project:          "host-proj",
+			Dataset:          "quarantine_ds",
+			SkipQuarantine:   true,
+			Signals:          []Signal{SignalLogs},
+			Checks:           []Category{CategoryCMEK},
+			KMSKeys:          []string{testKMSKey1, testKMSKey2},
+			ClientOptions:    []option.ClientOption{option.WithHTTPClient(bqClient), option.WithoutAuthentication()},
+			KMSClientOptions: []option.ClientOption{option.WithHTTPClient(kmsClient), option.WithoutAuthentication()},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if kmsCalls != 0 {
+			t.Errorf("kmsCalls = %d, want 0 after /serviceAccount cancel", kmsCalls)
+		}
+		conforms, incomplete, failCount := decodeJSONReport(t, report)
+		if conforms || !incomplete || failCount != 1 || len(report.Checks) != 1 {
+			t.Fatalf("JSON report = (conforms=%v incomplete=%v fail=%d len=%d), want (false, true, 1, 1); checks=%+v",
+				conforms, incomplete, failCount, len(report.Checks), report.Checks)
+		}
+		chk := report.Checks[0]
+		if chk.Name != "validation incomplete" || chk.Resource != "tenant-a.ds_a" || !strings.Contains(chk.Detail, "during tenant-a.ds_a") {
+			t.Errorf("check = %+v, want validation incomplete attributed to tenant-a.ds_a", chk)
+		}
+	})
+
+	t.Run("canceled_during_jobs_create_probe_does_not_cache_or_skip_views", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var viewCalls int
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/bigquery/v2/projects/tenant-a/datasets/ds_a":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"datasetReference": map[string]any{"projectId": "tenant-a", "datasetId": "ds_a"},
+					"location":         "US",
+				})
+			case "/bigquery/v2/projects/tenant-a/datasets/ds_a/tables/otel_logs":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"tableReference": map[string]any{"projectId": "tenant-a", "datasetId": "ds_a", "tableId": "otel_logs"},
+					"type":           "TABLE",
+				})
+			default:
+				viewCalls++
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(bqSrv.Close)
+
+		bqClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/bigquery/v2/projects/tenant-a/jobs" {
+					cancel()
+					return nil, context.Canceled
+				}
+				return bqSrv.Client().Transport.RoundTrip(r)
+			}),
+		}
+
+		report, err := Run(ctx, Config{
+			Project:        "host-proj",
+			Dataset:        "quarantine_ds",
+			SkipQuarantine: true,
+			Signals:        []Signal{SignalLogs},
+			Checks:         []Category{CategoryViews},
+			ClientOptions:  []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithHTTPClient(bqClient), option.WithoutAuthentication()},
+			RoutedDestinations: []RoutingDestination{
+				{Alias: "a", Project: "tenant-a", Dataset: "ds_a"},
+				{Alias: "b", Project: "tenant-a", Dataset: "ds_b"},
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if viewCalls != 0 {
+			t.Errorf("viewCalls = %d, want 0 after jobs.create cancel", viewCalls)
+		}
+		conforms, incomplete, failCount := decodeJSONReport(t, report)
+		if conforms || !incomplete || failCount != 1 || report.Summary.Skip != 0 {
+			t.Fatalf("JSON report = (conforms=%v incomplete=%v fail=%d skip=%d), want (false, true, 1, 0); checks=%+v",
+				conforms, incomplete, failCount, report.Summary.Skip, report.Checks)
+		}
+		var sawDetail bool
+		for _, c := range report.Checks {
+			if c.Name == "validation incomplete" &&
+				strings.Contains(c.Detail, "during tenant-a.ds_a") &&
+				strings.Contains(c.Detail, "unchecked destinations: tenant-a.ds_b") {
+				sawDetail = true
+			}
+		}
+		if !sawDetail {
+			t.Errorf("missing expected during/unchecked detail: %+v", report.Checks)
 		}
 	})
 

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1058,6 +1059,290 @@ func TestExporterSettingsOptInExtractors(t *testing.T) {
 		wantIdx := []string{permTablesCreate, permTablesUpdate, permTablesCreateIndex, permJobsCreate}
 		if !slices.Equal(gotIdx, wantIdx) {
 			t.Errorf("indexesOnly perms = %v, want %v", gotIdx, wantIdx)
+		}
+	})
+}
+
+func TestRunCMEKCanceledShortCircuits(t *testing.T) {
+	const testKMSKey3 = "projects/test-project/locations/us/keyRings/otel-ring/cryptoKeys/third-key"
+
+	t.Run("canceled_during_service_account", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var kmsCalls int
+		bqClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(r.URL.Path, "/serviceAccount") {
+					cancel()
+					return nil, context.Canceled
+				}
+				return jsonHTTPResponse(http.StatusNotFound, map[string]any{"error": map[string]any{"code": 404, "message": "not found"}}), nil
+			}),
+		}
+		kmsClient := &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				kmsCalls++
+				return jsonHTTPResponse(http.StatusOK, map[string]any{}), nil
+			}),
+		}
+
+		rep, err := Run(ctx, Config{
+			Project:          testProject,
+			Dataset:          testDataset,
+			Checks:           []Category{CategoryCMEK},
+			KMSKeys:          []string{testKMSKey1, testKMSKey2, testKMSKey3},
+			ClientOptions:    []option.ClientOption{option.WithHTTPClient(bqClient), option.WithoutAuthentication()},
+			KMSClientOptions: []option.ClientOption{option.WithHTTPClient(kmsClient), option.WithoutAuthentication()},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if kmsCalls != 0 {
+			t.Errorf("kmsCalls = %d, want 0", kmsCalls)
+		}
+		if rep == nil || rep.Conforms || !rep.Incomplete || rep.Summary.Fail != 1 || len(rep.Checks) != 1 {
+			t.Fatalf("report = (conforms=%v incomplete=%v fail=%d len=%d), want (false, true, 1, 1); checks=%+v",
+				rep.Conforms, rep.Incomplete, rep.Summary.Fail, len(rep.Checks), rep.Checks)
+		}
+	})
+
+	t.Run("canceled_on_first_key_skips_remaining_keys", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var kmsCalls int
+		bqClient := &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return jsonHTTPResponse(http.StatusOK, map[string]any{"email": testBQServiceAcct}), nil
+			}),
+		}
+		kmsClient := &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				kmsCalls++
+				cancel()
+				return nil, context.Canceled
+			}),
+		}
+
+		rep, err := Run(ctx, Config{
+			Project:          testProject,
+			Dataset:          testDataset,
+			Checks:           []Category{CategoryCMEK},
+			KMSKeys:          []string{testKMSKey1, testKMSKey2, testKMSKey3},
+			ClientOptions:    []option.ClientOption{option.WithHTTPClient(bqClient), option.WithoutAuthentication()},
+			KMSClientOptions: []option.ClientOption{option.WithHTTPClient(kmsClient), option.WithoutAuthentication()},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if kmsCalls != 1 {
+			t.Errorf("kmsCalls = %d, want 1", kmsCalls)
+		}
+		if rep == nil || rep.Conforms || !rep.Incomplete || rep.Summary.Fail != 1 || len(rep.Checks) != 1 {
+			t.Fatalf("report = (conforms=%v incomplete=%v fail=%d len=%d), want (false, true, 1, 1); checks=%+v",
+				rep.Conforms, rep.Incomplete, rep.Summary.Fail, len(rep.Checks), rep.Checks)
+		}
+	})
+
+	t.Run("canceled_after_first_key_skips_remaining_keys", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var kmsCalls int
+		bqClient := &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return jsonHTTPResponse(http.StatusOK, map[string]any{"email": testBQServiceAcct}), nil
+			}),
+		}
+		kmsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			kmsCalls++
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(iamPolicyResponse{
+				Bindings: []iamPolicyBinding{{Role: roleKMSEncrypterDecrypter, Members: []string{testBQServiceMember}}},
+			})
+		}))
+		t.Cleanup(kmsSrv.Close)
+
+		kmsClient := &http.Client{
+			Transport: &cancelAfterCloseTransport{
+				base:   kmsSrv.Client().Transport,
+				should: func(*http.Request) bool { return true },
+				cancel: cancel,
+			},
+		}
+
+		rep, err := Run(ctx, Config{
+			Project:          testProject,
+			Dataset:          testDataset,
+			Checks:           []Category{CategoryCMEK},
+			KMSKeys:          []string{testKMSKey1, testKMSKey2, testKMSKey3},
+			ClientOptions:    []option.ClientOption{option.WithHTTPClient(bqClient), option.WithoutAuthentication()},
+			KMSClientOptions: []option.ClientOption{option.WithEndpoint(kmsSrv.URL), option.WithHTTPClient(kmsClient), option.WithoutAuthentication()},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if kmsCalls != 1 {
+			t.Errorf("kmsCalls = %d, want 1", kmsCalls)
+		}
+		if rep == nil || rep.Conforms || !rep.Incomplete || rep.Summary.Pass != 1 || rep.Summary.Fail != 1 {
+			t.Fatalf("report = (conforms=%v incomplete=%v pass=%d fail=%d), want (false, true, 1, 1); checks=%+v",
+				rep.Conforms, rep.Incomplete, rep.Summary.Pass, rep.Summary.Fail, rep.Checks)
+		}
+	})
+}
+
+func TestRunAutoCreateCanceledShortCircuits(t *testing.T) {
+	t.Run("canceled_during_dataset_metadata", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var tableMetaCalls, tableIAMCalls, crmCalls int
+		bqClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.URL.Path == datasetPath:
+					cancel()
+					return nil, context.Canceled
+				case strings.HasSuffix(r.URL.Path, ":testIamPermissions"):
+					tableIAMCalls++
+				case strings.HasPrefix(r.URL.Path, tablesPath):
+					tableMetaCalls++
+				}
+				return jsonHTTPResponse(http.StatusNotFound, map[string]any{"error": map[string]any{"code": 404, "message": "not found"}}), nil
+			}),
+		}
+		crmClient := &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				crmCalls++
+				return jsonHTTPResponse(http.StatusOK, map[string]any{"permissions": []string{}}), nil
+			}),
+		}
+
+		rep, err := Run(ctx, Config{
+			Project:                      testProject,
+			Dataset:                      testDataset,
+			Checks:                       []Category{CategoryAutoCreate},
+			AutoCreatePermissions:        []string{permDatasetsCreate, permJobsCreate, permTablesCreate, permTablesUpdate, permTablesCreateIndex},
+			ClientOptions:                []option.ClientOption{option.WithHTTPClient(bqClient), option.WithoutAuthentication()},
+			ResourceManagerClientOptions: []option.ClientOption{option.WithHTTPClient(crmClient), option.WithoutAuthentication()},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if tableMetaCalls != 0 || tableIAMCalls != 0 || crmCalls != 0 {
+			t.Errorf("calls = (tableMeta=%d tableIAM=%d crm=%d), want (0, 0, 0)", tableMetaCalls, tableIAMCalls, crmCalls)
+		}
+		if rep == nil || rep.Conforms || !rep.Incomplete || rep.Summary.Fail != 1 || len(rep.Checks) != 1 {
+			t.Fatalf("report = (conforms=%v incomplete=%v fail=%d len=%d), want (false, true, 1, 1); checks=%+v",
+				rep.Conforms, rep.Incomplete, rep.Summary.Fail, len(rep.Checks), rep.Checks)
+		}
+	})
+
+	t.Run("canceled_during_crm_probe", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var tableIAMCalls int
+		bqClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.URL.Path == datasetPath:
+					return jsonHTTPResponse(http.StatusOK, map[string]any{
+						"datasetReference": map[string]any{"projectId": testProject, "datasetId": testDataset},
+						"location":         "US",
+					}), nil
+				case strings.HasSuffix(r.URL.Path, ":testIamPermissions"):
+					tableIAMCalls++
+					return jsonHTTPResponse(http.StatusOK, map[string]any{"permissions": []string{permTablesUpdate}}), nil
+				case strings.HasPrefix(r.URL.Path, tablesPath):
+					tbl := strings.TrimPrefix(r.URL.Path, tablesPath)
+					return jsonHTTPResponse(http.StatusOK, map[string]any{
+						"tableReference": map[string]any{"projectId": testProject, "datasetId": testDataset, "tableId": tbl},
+						"type":           "TABLE",
+					}), nil
+				default:
+					return jsonHTTPResponse(http.StatusNotFound, map[string]any{"error": map[string]any{"code": 404, "message": "not found"}}), nil
+				}
+			}),
+		}
+		crmClient := &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				cancel()
+				return nil, context.Canceled
+			}),
+		}
+
+		rep, err := Run(ctx, Config{
+			Project:                      testProject,
+			Dataset:                      testDataset,
+			Signals:                      []Signal{SignalTraces, SignalLogs},
+			SkipQuarantine:               true,
+			Checks:                       []Category{CategoryAutoCreate},
+			AutoCreatePermissions:        []string{permJobsCreate, permTablesCreate, permTablesUpdate},
+			ClientOptions:                []option.ClientOption{option.WithHTTPClient(bqClient), option.WithoutAuthentication()},
+			ResourceManagerClientOptions: []option.ClientOption{option.WithHTTPClient(crmClient), option.WithoutAuthentication()},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if tableIAMCalls != 0 {
+			t.Errorf("tableIAMCalls = %d, want 0 after CRM cancel", tableIAMCalls)
+		}
+		if rep == nil || rep.Conforms || !rep.Incomplete || rep.Summary.Fail != 1 || len(rep.Checks) != 1 {
+			t.Fatalf("report = (conforms=%v incomplete=%v fail=%d len=%d), want (false, true, 1, 1); checks=%+v",
+				rep.Conforms, rep.Incomplete, rep.Summary.Fail, len(rep.Checks), rep.Checks)
+		}
+	})
+
+	t.Run("canceled_mid_table_iam_loop", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var tableIAMCalls int
+		bqClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.URL.Path == datasetPath:
+					return jsonHTTPResponse(http.StatusOK, map[string]any{
+						"datasetReference": map[string]any{"projectId": testProject, "datasetId": testDataset},
+						"location":         "US",
+					}), nil
+				case strings.HasSuffix(r.URL.Path, ":testIamPermissions"):
+					tableIAMCalls++
+					cancel()
+					return nil, context.Canceled
+				case strings.HasPrefix(r.URL.Path, tablesPath):
+					tbl := strings.TrimPrefix(r.URL.Path, tablesPath)
+					return jsonHTTPResponse(http.StatusOK, map[string]any{
+						"tableReference": map[string]any{"projectId": testProject, "datasetId": testDataset, "tableId": tbl},
+						"type":           "TABLE",
+					}), nil
+				default:
+					return jsonHTTPResponse(http.StatusNotFound, map[string]any{"error": map[string]any{"code": 404, "message": "not found"}}), nil
+				}
+			}),
+		}
+
+		rep, err := Run(ctx, Config{
+			Project:               testProject,
+			Dataset:               testDataset,
+			Signals:               []Signal{SignalTraces, SignalLogs},
+			SkipQuarantine:        true,
+			Checks:                []Category{CategoryAutoCreate},
+			AutoCreatePermissions: []string{permTablesUpdate},
+			ClientOptions:         []option.ClientOption{option.WithHTTPClient(bqClient), option.WithoutAuthentication()},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if tableIAMCalls != 1 {
+			t.Errorf("tableIAMCalls = %d, want 1", tableIAMCalls)
+		}
+		if rep == nil || rep.Conforms || !rep.Incomplete || rep.Summary.Fail != 1 || len(rep.Checks) != 1 {
+			t.Fatalf("report = (conforms=%v incomplete=%v fail=%d len=%d), want (false, true, 1, 1); checks=%+v",
+				rep.Conforms, rep.Incomplete, rep.Summary.Fail, len(rep.Checks), rep.Checks)
 		}
 	})
 }
