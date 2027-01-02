@@ -35,13 +35,15 @@ func releaseIndex(t *testing.T) string {
 	var manifests []any
 	for _, arch := range []string{"arm64", "amd64"} { // Deliberately not sorted.
 		manifests = append(manifests, map[string]any{
-			"digest":   releaseChildDigests["linux/"+arch],
-			"platform": map[string]string{"os": "linux", "architecture": arch},
+			"mediaType": "application/vnd.oci.image.manifest.v1+json",
+			"digest":    releaseChildDigests["linux/"+arch],
+			"platform":  map[string]string{"os": "linux", "architecture": arch},
 		})
 	}
 	manifests = append(manifests, map[string]any{
-		"digest":   "sha256:" + strings.Repeat("d", 64),
-		"platform": map[string]string{"os": "unknown", "architecture": "unknown"},
+		"mediaType": "application/vnd.oci.image.manifest.v1+json",
+		"digest":    "sha256:" + strings.Repeat("d", 64),
+		"platform":  map[string]string{"os": "unknown", "architecture": "unknown"},
 	})
 	raw, err := json.Marshal(map[string]any{"manifests": manifests})
 	if err != nil {
@@ -55,7 +57,14 @@ func releaseIndex(t *testing.T) string {
 // moment it is attached/attested, so reusing the wrong file is observable.
 func replayContainerSBOM(t *testing.T, script, index string) error {
 	t.Helper()
+	_, err := replayContainerSBOMWithCommands(t, script, index)
+	return err
+}
+
+func replayContainerSBOMWithCommands(t *testing.T, script, index string) ([][]string, error) {
+	t.Helper()
 	dir := t.TempDir()
+	stageReleaseScripts(t, dir)
 	for _, name := range []string{"bin", "dist", "predicates"} {
 		if err := os.Mkdir(filepath.Join(dir, name), 0o700); err != nil {
 			t.Fatal(err)
@@ -102,17 +111,29 @@ cp "$file" "$RELEASE_TEST_DIR/predicates/${mode}-${subject##*@}.json"`,
 		"RELEASE_TEST_DIR="+dir,
 		"DIGEST=sha256:"+strings.Repeat("c", 64),
 	)
+	readCommands := func() ([][]string, error) {
+		raw, err := os.ReadFile(filepath.Join(dir, "commands"))
+		if err != nil {
+			return nil, err
+		}
+		trimmed := strings.TrimSuffix(string(raw), "\n")
+		if trimmed == "" {
+			return nil, nil
+		}
+		var cmds [][]string
+		for _, line := range strings.Split(trimmed, "\n") {
+			cmds = append(cmds, strings.Split(strings.TrimSuffix(line, "\t"), "\t"))
+		}
+		return cmds, nil
+	}
 	if output, err := cmd.CombinedOutput(); err != nil {
 		failIfBoundedCommandTimedOut(ctx, t, "SBOM script", err, output)
-		return fmt.Errorf("SBOM script failed: %w: %s", err, output)
+		got, _ := readCommands()
+		return got, fmt.Errorf("SBOM script failed: %w: %s", err, output)
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "commands"))
+	got, err := readCommands()
 	if err != nil {
-		return fmt.Errorf("SBOM script executed no release commands: %w", err)
-	}
-	var got [][]string
-	for _, line := range strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n") {
-		got = append(got, strings.Split(strings.TrimSuffix(line, "\t"), "\t"))
+		return nil, fmt.Errorf("SBOM script executed no release commands: %w", err)
 	}
 	want := [][]string{{"docker", "buildx", "imagetools", "inspect", releaseImage + "@sha256:" + strings.Repeat("c", 64), "--raw"}}
 	for _, platform := range []string{"linux/arm64", "linux/amd64"} {
@@ -126,17 +147,17 @@ cp "$file" "$RELEASE_TEST_DIR/predicates/${mode}-${subject##*@}.json"`,
 		for _, mode := range []string{"attach", "attest"} {
 			raw, err := os.ReadFile(filepath.Join(dir, "predicates", mode+"-"+digest+".json"))
 			if err != nil {
-				return fmt.Errorf("missing %s predicate for %s child: %w", mode, platform, err)
+				return got, fmt.Errorf("missing %s predicate for %s child: %w", mode, platform, err)
 			}
 			var inventory struct {
 				Source   string                  `json:"source"`
 				Packages []struct{ Name string } `json:"packages"`
 			}
 			if err := json.Unmarshal(raw, &inventory); err != nil {
-				return err
+				return got, err
 			}
 			if inventory.Source != "registry:"+subject || len(inventory.Packages) != 1 || inventory.Packages[0].Name != platform+"-package" {
-				return fmt.Errorf("%s predicate for %s describes another image: %s", mode, subject, raw)
+				return got, fmt.Errorf("%s predicate for %s describes another image: %s", mode, subject, raw)
 			}
 		}
 	}
@@ -150,9 +171,9 @@ cp "$file" "$RELEASE_TEST_DIR/predicates/${mode}-${subject##*@}.json"`,
 		return result
 	}
 	if !slices.Equal(canonical(got), canonical(want)) {
-		return fmt.Errorf("release commands = %q, want %q", got, want)
+		return got, fmt.Errorf("release commands = %q, want %q", got, want)
 	}
-	return nil
+	return got, nil
 }
 
 func TestReleaseContainerSBOMSubjects(t *testing.T) {
@@ -180,6 +201,91 @@ func TestReleaseContainerSBOMSubjects(t *testing.T) {
 	spaced := strings.ReplaceAll(strings.ReplaceAll(step.Run, "syft ", "syft   "), "cosign ", "cosign   ")
 	if err := replayContainerSBOM(t, spaced, releaseIndex(t)); err != nil {
 		t.Fatalf("equivalent shell whitespace rejected: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		extra []map[string]any
+	}{
+		{
+			name: "platformless_oci_11_in_toto_attestation",
+			extra: []map[string]any{
+				{
+					"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+					"artifactType": "application/vnd.in-toto+json",
+					"digest":       "sha256:" + strings.Repeat("1", 64),
+					"size":         512,
+					"annotations": map[string]string{
+						"vnd.docker.reference.type":   "attestation-manifest",
+						"vnd.docker.reference.digest": releaseChildDigests["linux/amd64"],
+					},
+				},
+			},
+		},
+		{
+			name: "platformless_oci_11_artifactType_only",
+			extra: []map[string]any{
+				{
+					"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+					"artifactType": "application/vnd.in-toto+json",
+					"digest":       "sha256:" + strings.Repeat("2", 64),
+				},
+			},
+		},
+		{
+			name: "buildx_unknown_attestation",
+			extra: []map[string]any{
+				{
+					"mediaType": "application/vnd.oci.image.manifest.v1+json",
+					"digest":    "sha256:" + strings.Repeat("3", 64),
+					"platform":  map[string]string{"os": "unknown", "architecture": "unknown"},
+				},
+			},
+		},
+	} {
+		t.Run("accepts_"+tc.name, func(t *testing.T) {
+			rawIndex := buildOCIImageIndex(t, append(standardReleasePlatformDescriptors(), tc.extra...)...)
+			if err := replayContainerSBOM(t, step.Run, rawIndex); err != nil {
+				t.Fatalf("%s rejected valid index: %v", tc.name, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+	}{
+		{
+			name: "malformed_platformless_without_attestation_metadata",
+			extra: map[string]any{
+				"mediaType": "application/vnd.oci.image.manifest.v1+json",
+				"digest":    "sha256:" + strings.Repeat("8", 64),
+			},
+		},
+		{
+			name: "platformless_ordinary_image_config_artifactType",
+			extra: map[string]any{
+				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+				"artifactType": "application/vnd.oci.image.config.v1+json",
+				"digest":       "sha256:" + strings.Repeat("9", 64),
+			},
+		},
+	} {
+		t.Run("rejects_"+tc.name, func(t *testing.T) {
+			rawIndex := buildOCIImageIndex(t, append(standardReleasePlatformDescriptors(), tc.extra)...)
+			cmds, err := replayContainerSBOMWithCommands(t, step.Run, rawIndex)
+			if err == nil {
+				t.Fatalf("%s unexpectedly succeeded", tc.name)
+			}
+			if !strings.Contains(err.Error(), "expected one image each for linux/amd64 and linux/arm64") {
+				t.Fatalf("%s err = %v, want platform validation error", tc.name, err)
+			}
+			for _, args := range cmds {
+				if len(args) > 0 && (args[0] == "syft" || args[0] == "cosign") {
+					t.Fatalf("%s ran %q after invalid OCI index; want zero syft/cosign invocations", tc.name, args)
+				}
+			}
+		})
 	}
 }
 

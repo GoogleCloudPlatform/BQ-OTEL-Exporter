@@ -51,8 +51,9 @@ func TestReleaseOCIIndexAcceptsAttestationAndArtifactDescriptors(t *testing.T) {
 	}
 
 	cases := []struct {
-		name  string
-		extra []map[string]any
+		name        string
+		descriptors []map[string]any
+		extra       []map[string]any
 	}{
 		{
 			name: "platformless_oci_11_attestation_with_artifactType_and_annotation",
@@ -63,7 +64,8 @@ func TestReleaseOCIIndexAcceptsAttestationAndArtifactDescriptors(t *testing.T) {
 					"digest":       "sha256:" + strings.Repeat("1", 64),
 					"size":         512,
 					"annotations": map[string]string{
-						"vnd.docker.reference.type": "attestation-manifest",
+						"vnd.docker.reference.type":   "attestation-manifest",
+						"vnd.docker.reference.digest": releaseChildDigests["linux/amd64"],
 					},
 				},
 			},
@@ -75,7 +77,8 @@ func TestReleaseOCIIndexAcceptsAttestationAndArtifactDescriptors(t *testing.T) {
 					"mediaType": "application/vnd.oci.image.manifest.v1+json",
 					"digest":    "sha256:" + strings.Repeat("2", 64),
 					"annotations": map[string]string{
-						"vnd.docker.reference.type": "attestation-manifest",
+						"vnd.docker.reference.type":   "attestation-manifest",
+						"vnd.docker.reference.digest": releaseChildDigests["linux/arm64"],
 					},
 				},
 			},
@@ -94,12 +97,9 @@ func TestReleaseOCIIndexAcceptsAttestationAndArtifactDescriptors(t *testing.T) {
 			name: "mixed_buildx_unknown_and_oci_oras_artifacts",
 			extra: []map[string]any{
 				{
-					"digest":   "sha256:" + strings.Repeat("4", 64),
-					"platform": map[string]string{"os": "unknown", "architecture": "unknown"},
-				},
-				{
-					"digest":   "sha256:" + strings.Repeat("5", 64),
-					"platform": map[string]string{"os": "unknown"},
+					"mediaType": "application/vnd.oci.image.manifest.v1+json",
+					"digest":    "sha256:" + strings.Repeat("4", 64),
+					"platform":  map[string]string{"os": "unknown", "architecture": "unknown"},
 				},
 				{
 					"mediaType": "application/vnd.oci.artifact.manifest.v1+json",
@@ -111,12 +111,31 @@ func TestReleaseOCIIndexAcceptsAttestationAndArtifactDescriptors(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "arm64_v8_variant_and_docker_manifest_v2",
+			descriptors: []map[string]any{
+				{
+					"mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+					"digest":    releaseChildDigests["linux/arm64"],
+					"platform":  map[string]string{"os": "linux", "architecture": "arm64", "variant": "v8"},
+				},
+				{
+					"mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+					"digest":    releaseChildDigests["linux/amd64"],
+					"platform":  map[string]string{"os": "linux", "architecture": "amd64"},
+				},
+			},
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			descriptors := append(standardReleasePlatformDescriptors(), tc.extra...)
+			base := tc.descriptors
+			if len(base) == 0 {
+				base = standardReleasePlatformDescriptors()
+			}
+			descriptors := slices.Concat(base, tc.extra)
 			rawIndex := buildOCIImageIndex(t, descriptors...)
 
 			rec := runWorkflowBashScript(t, reconcileStep.Run, exitGateReplayOpts{
@@ -165,18 +184,32 @@ func TestReleaseOCIIndexRejectsMalformedOrUnexpectedDescriptors(t *testing.T) {
 		"artifactType": "application/vnd.in-toto+json",
 		"digest":       "sha256:" + strings.Repeat("1", 64),
 		"annotations": map[string]string{
-			"vnd.docker.reference.type": "attestation-manifest",
+			"vnd.docker.reference.type":   "attestation-manifest",
+			"vnd.docker.reference.digest": releaseChildDigests["linux/amd64"],
 		},
 	}
+	validRawIndex := buildOCIImageIndex(t, standardReleasePlatformDescriptors()...)
 
 	cases := []struct {
 		name        string
+		useRawIndex bool
 		rawIndex    string
 		descriptors []map[string]any
 	}{
 		{
-			name:     "missing_manifests_array",
-			rawIndex: `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":null}`,
+			name:        "missing_manifests_array",
+			useRawIndex: true,
+			rawIndex:    `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":null}`,
+		},
+		{
+			name:        "empty_raw_index_input",
+			useRawIndex: true,
+			rawIndex:    "",
+		},
+		{
+			name:        "concatenated_multi_json_stream",
+			useRawIndex: true,
+			rawIndex:    validRawIndex + "\n" + validRawIndex,
 		},
 		{
 			name: "malformed_platformless_non_attestation_manifest",
@@ -198,6 +231,86 @@ func TestReleaseOCIIndexRejectsMalformedOrUnexpectedDescriptors(t *testing.T) {
 			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
 				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
 				"artifactType": "   ",
+				"digest":       "sha256:" + strings.Repeat("5", 64),
+			}),
+		},
+		{
+			name: "platformless_artifactType_trailing_whitespace",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+				"artifactType": "application/vnd.example+json trailing",
+				"digest":       "sha256:" + strings.Repeat("5", 64),
+			}),
+		},
+		{
+			name: "platformless_artifactType_extra_slash",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+				"artifactType": "application/vnd.example+json/extra",
+				"digest":       "sha256:" + strings.Repeat("5", 64),
+			}),
+		},
+		{
+			name: "platformless_artifactType_trailing_newline",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+				"artifactType": "application/vnd.example+json\n",
+				"digest":       "sha256:" + strings.Repeat("5", 64),
+			}),
+		},
+		{
+			name: "platformless_artifactType_embedded_newline",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+				"artifactType": "application/vnd.example+json\nextra",
+				"digest":       "sha256:" + strings.Repeat("5", 64),
+			}),
+		},
+		{
+			name: "platformless_artifactType_oci_image_config",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+				"artifactType": "application/vnd.oci.image.config.v1+json",
+				"digest":       "sha256:" + strings.Repeat("5", 64),
+			}),
+		},
+		{
+			name: "platformless_artifactType_docker_image_config",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+				"artifactType": "application/vnd.docker.container.image.v1+json",
+				"digest":       "sha256:" + strings.Repeat("5", 64),
+			}),
+		},
+		{
+			name: "platformless_artifactType_oci_image_manifest",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+				"artifactType": "application/vnd.oci.image.manifest.v1+json",
+				"digest":       "sha256:" + strings.Repeat("5", 64),
+			}),
+		},
+		{
+			name: "platformless_artifactType_oci_image_index",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+				"artifactType": "application/vnd.oci.image.index.v1+json",
+				"digest":       "sha256:" + strings.Repeat("5", 64),
+			}),
+		},
+		{
+			name: "platformless_artifactType_docker_manifest_v2",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+				"artifactType": "application/vnd.docker.distribution.manifest.v2+json",
+				"digest":       "sha256:" + strings.Repeat("5", 64),
+			}),
+		},
+		{
+			name: "platformless_artifactType_docker_manifest_list_v2",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+				"artifactType": "application/vnd.docker.distribution.manifest.list.v2+json",
 				"digest":       "sha256:" + strings.Repeat("5", 64),
 			}),
 		},
@@ -251,13 +364,211 @@ func TestReleaseOCIIndexRejectsMalformedOrUnexpectedDescriptors(t *testing.T) {
 				validAttestation,
 			},
 		},
+		{
+			name: "bogus_reference_type_alone",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType": "application/vnd.oci.image.manifest.v1+json",
+				"digest":    "sha256:" + strings.Repeat("2", 64),
+				"annotations": map[string]string{
+					"vnd.docker.reference.type":   "other-ref",
+					"vnd.docker.reference.digest": releaseChildDigests["linux/amd64"],
+				},
+			}),
+		},
+		{
+			name: "bogus_reference_type_with_valid_artifactType",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+				"artifactType": "application/vnd.in-toto+json",
+				"digest":       "sha256:" + strings.Repeat("2", 64),
+				"annotations": map[string]string{
+					"vnd.docker.reference.type":   "other-ref",
+					"vnd.docker.reference.digest": releaseChildDigests["linux/amd64"],
+				},
+			}),
+		},
+		{
+			name: "attestation_manifest_missing_reference_digest",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+				"artifactType": "application/vnd.in-toto+json",
+				"digest":       "sha256:" + strings.Repeat("2", 64),
+				"annotations": map[string]string{
+					"vnd.docker.reference.type": "attestation-manifest",
+				},
+			}),
+		},
+		{
+			name: "attestation_manifest_dangling_reference_digest",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+				"artifactType": "application/vnd.in-toto+json",
+				"digest":       "sha256:" + strings.Repeat("2", 64),
+				"annotations": map[string]string{
+					"vnd.docker.reference.type":   "attestation-manifest",
+					"vnd.docker.reference.digest": "sha256:" + strings.Repeat("9", 64),
+				},
+			}),
+		},
+		{
+			name: "skipped_non_artifact_media_type",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType":    "application/vnd.example.manifest.v1+json",
+				"artifactType": "application/vnd.in-toto+json",
+				"digest":       "sha256:" + strings.Repeat("3", 64),
+			}),
+		},
+		{
+			name: "skipped_invalid_digest",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType": "application/vnd.oci.image.manifest.v1+json",
+				"digest":    "sha256:bad",
+				"platform":  map[string]string{"os": "unknown", "architecture": "unknown"},
+			}),
+		},
+		{
+			name: "skipped_non_string_annotation_value",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+				"artifactType": "application/vnd.in-toto+json",
+				"digest":       "sha256:" + strings.Repeat("3", 64),
+				"annotations":  map[string]any{"custom": 123},
+			}),
+		},
+		{
+			name: "explicit_null_platform_with_valid_artifactType",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+				"artifactType": "application/vnd.in-toto+json",
+				"digest":       "sha256:" + strings.Repeat("3", 64),
+				"platform":     nil,
+			}),
+		},
+		{
+			name: "unknown_os_without_architecture",
+			descriptors: append(standardReleasePlatformDescriptors(), map[string]any{
+				"mediaType": "application/vnd.oci.image.manifest.v1+json",
+				"digest":    "sha256:" + strings.Repeat("5", 64),
+				"platform":  map[string]string{"os": "unknown"},
+			}),
+		},
+		{
+			name: "platform_bearing_amd64_artifactType",
+			descriptors: []map[string]any{
+				{
+					"mediaType": "application/vnd.oci.image.manifest.v1+json",
+					"digest":    releaseChildDigests["linux/arm64"],
+					"platform":  map[string]string{"os": "linux", "architecture": "arm64"},
+				},
+				{
+					"mediaType":    "application/vnd.oci.image.manifest.v1+json",
+					"artifactType": "application/vnd.in-toto+json",
+					"digest":       releaseChildDigests["linux/amd64"],
+					"platform":     map[string]string{"os": "linux", "architecture": "amd64"},
+				},
+			},
+		},
+		{
+			name: "platform_bearing_amd64_artifact_media_type",
+			descriptors: []map[string]any{
+				{
+					"mediaType": "application/vnd.oci.image.manifest.v1+json",
+					"digest":    releaseChildDigests["linux/arm64"],
+					"platform":  map[string]string{"os": "linux", "architecture": "arm64"},
+				},
+				{
+					"mediaType": "application/vnd.oci.artifact.manifest.v1+json",
+					"digest":    releaseChildDigests["linux/amd64"],
+					"platform":  map[string]string{"os": "linux", "architecture": "amd64"},
+				},
+			},
+		},
+		{
+			name: "platform_bearing_amd64_reference_type_annotation",
+			descriptors: []map[string]any{
+				{
+					"mediaType": "application/vnd.oci.image.manifest.v1+json",
+					"digest":    releaseChildDigests["linux/arm64"],
+					"platform":  map[string]string{"os": "linux", "architecture": "arm64"},
+				},
+				{
+					"mediaType": "application/vnd.oci.image.manifest.v1+json",
+					"digest":    releaseChildDigests["linux/amd64"],
+					"platform":  map[string]string{"os": "linux", "architecture": "amd64"},
+					"annotations": map[string]string{
+						"vnd.docker.reference.type":   "attestation-manifest",
+						"vnd.docker.reference.digest": releaseChildDigests["linux/arm64"],
+					},
+				},
+			},
+		},
+		{
+			name: "incompatible_amd64_variant",
+			descriptors: []map[string]any{
+				{
+					"mediaType": "application/vnd.oci.image.manifest.v1+json",
+					"digest":    releaseChildDigests["linux/arm64"],
+					"platform":  map[string]string{"os": "linux", "architecture": "arm64"},
+				},
+				{
+					"mediaType": "application/vnd.oci.image.manifest.v1+json",
+					"digest":    releaseChildDigests["linux/amd64"],
+					"platform":  map[string]string{"os": "linux", "architecture": "amd64", "variant": "v4"},
+				},
+			},
+		},
+		{
+			name: "incompatible_arm64_variant_v7",
+			descriptors: []map[string]any{
+				{
+					"mediaType": "application/vnd.oci.image.manifest.v1+json",
+					"digest":    releaseChildDigests["linux/arm64"],
+					"platform":  map[string]string{"os": "linux", "architecture": "arm64", "variant": "v7"},
+				},
+				{
+					"mediaType": "application/vnd.oci.image.manifest.v1+json",
+					"digest":    releaseChildDigests["linux/amd64"],
+					"platform":  map[string]string{"os": "linux", "architecture": "amd64"},
+				},
+			},
+		},
+		{
+			name: "non_string_arm64_variant",
+			descriptors: []map[string]any{
+				{
+					"mediaType": "application/vnd.oci.image.manifest.v1+json",
+					"digest":    releaseChildDigests["linux/arm64"],
+					"platform":  map[string]any{"os": "linux", "architecture": "arm64", "variant": 8},
+				},
+				{
+					"mediaType": "application/vnd.oci.image.manifest.v1+json",
+					"digest":    releaseChildDigests["linux/amd64"],
+					"platform":  map[string]string{"os": "linux", "architecture": "amd64"},
+				},
+			},
+		},
+		{
+			name: "kept_invalid_sha256_digest",
+			descriptors: []map[string]any{
+				{
+					"mediaType": "application/vnd.oci.image.manifest.v1+json",
+					"digest":    "sha256:bad",
+					"platform":  map[string]string{"os": "linux", "architecture": "arm64"},
+				},
+				{
+					"mediaType": "application/vnd.oci.image.manifest.v1+json",
+					"digest":    releaseChildDigests["linux/amd64"],
+					"platform":  map[string]string{"os": "linux", "architecture": "amd64"},
+				},
+			},
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			rawIndex := tc.rawIndex
-			if rawIndex == "" {
+			if !tc.useRawIndex {
 				rawIndex = buildOCIImageIndex(t, tc.descriptors...)
 			}
 

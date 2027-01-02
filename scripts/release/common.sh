@@ -1513,50 +1513,107 @@ query_ghcr_referrers_has_provenance() {
 }
 
 # Extracts "<os>/<arch>\t<digest>" lines for the expected linux/amd64 and
-# linux/arm64 image manifests from a raw OCI image index JSON payload,
-# skipping Buildx unknown-platform and platform-less OCI attestation/artifact
-# descriptors while failing closed on malformed or unexpected manifests.
+# linux/arm64 runnable image manifests from a single raw OCI image index JSON
+# document, validating and skipping Buildx unknown/unknown and platform-less
+# OCI attestation/artifact descriptors while failing closed on malformed,
+# multi-document, or unexpected manifests.
 extract_ghcr_index_platforms() {
   local raw_index="$1"
-  printf '%s' "${raw_index}" | jq -er '
+  printf '%s' "${raw_index}" | jq -ser '
+    def valid_sha256_digest:
+      (type == "string") and test("\\Asha256:[a-f0-9]{64}\\z");
+    def is_image_manifest_media_type:
+      (type == "string")
+      and (
+        . == "application/vnd.oci.image.manifest.v1+json"
+        or . == "application/vnd.docker.distribution.manifest.v2+json"
+      );
+    def is_artifact_manifest_media_type:
+      (type == "string")
+      and (
+        . == "application/vnd.oci.artifact.manifest.v1+json"
+        or . == "application/vnd.cncf.oras.artifact.manifest.v1+json"
+      );
+    def valid_annotations:
+      if has("annotations") then
+        ((.annotations | type) == "object")
+        and (.annotations | to_entries | all(.value | type == "string"))
+      else true end;
+    def valid_artifact_type:
+      (type == "string")
+      and test("\\A[^[:space:]/]+/[^[:space:]/]+\\z")
+      and (
+        . != "application/vnd.oci.image.config.v1+json"
+        and . != "application/vnd.docker.container.image.v1+json"
+        and . != "application/vnd.oci.image.manifest.v1+json"
+        and . != "application/vnd.oci.image.index.v1+json"
+        and . != "application/vnd.docker.distribution.manifest.v2+json"
+        and . != "application/vnd.docker.distribution.manifest.list.v2+json"
+      );
     def is_attestation_or_artifact:
       (type == "object")
       and (
         (
-          (.platform | type) == "object"
+          has("platform")
+          and (.platform | type) == "object"
           and .platform.os == "unknown"
-          and (.platform.architecture == null or .platform.architecture == "unknown")
+          and .platform.architecture == "unknown"
+          and (.platform | has("variant") | not)
         )
         or (
-          .platform == null
+          (has("platform") | not)
           and (
-            ((.artifactType | type) == "string" and (.artifactType | test("^[^[:space:]/]+/[^[:space:]/]+")))
+            (has("artifactType") and (.artifactType | valid_artifact_type))
             or ((.annotations | type) == "object" and .annotations["vnd.docker.reference.type"] == "attestation-manifest")
-            or (
-              (.mediaType | type) == "string"
-              and (
-                .mediaType == "application/vnd.oci.artifact.manifest.v1+json"
-                or .mediaType == "application/vnd.cncf.oras.artifact.manifest.v1+json"
-              )
-            )
+            or (.mediaType | is_artifact_manifest_media_type)
           )
         )
       );
-    if (type != "object") or ((.manifests | type) != "array") then
+    def is_runnable_image_manifest:
+      (type == "object")
+      and (.digest | valid_sha256_digest)
+      and (.mediaType | is_image_manifest_media_type)
+      and (has("artifactType") | not)
+      and valid_annotations
+      and (if has("annotations") then (.annotations | has("vnd.docker.reference.type") | not) else true end)
+      and (.platform | type) == "object"
+      and .platform.os == "linux"
+      and (
+        (.platform.architecture == "amd64" and (.platform | has("variant") | not))
+        or (
+          .platform.architecture == "arm64"
+          and ((.platform | has("variant") | not) or .platform.variant == "v8")
+        )
+      );
+    def valid_skipped_descriptor($kept_digests):
+      (type == "object")
+      and (.digest | valid_sha256_digest)
+      and ((.mediaType | is_image_manifest_media_type) or (.mediaType | is_artifact_manifest_media_type))
+      and valid_annotations
+      and (if has("artifactType") then (.artifactType | valid_artifact_type) else true end)
+      and (
+        if (has("annotations") and (.annotations | has("vnd.docker.reference.type"))) then
+          .annotations["vnd.docker.reference.type"] == "attestation-manifest"
+          and (.annotations["vnd.docker.reference.digest"] | type) == "string"
+          and (.annotations["vnd.docker.reference.digest"] as $ref | ($kept_digests | index($ref)) != null)
+        else true end
+      )
+      and (
+        if (has("annotations") and (.annotations | has("vnd.docker.reference.digest"))) then
+          (.annotations["vnd.docker.reference.digest"] | type) == "string"
+          and (.annotations["vnd.docker.reference.digest"] as $ref | ($kept_digests | index($ref)) != null)
+        else true end
+      );
+    if (length != 1) or ((.[0] | type) != "object") or ((.[0].manifests | type) != "array") then
       error("expected one image each for linux/amd64 and linux/arm64")
     else
-      .manifests
-      | map(select(is_attestation_or_artifact | not))
-      | if all(
-          type == "object"
-          and (.platform | type) == "object"
-          and (.platform.os | type) == "string"
-          and (.platform.architecture | type) == "string"
-          and (.digest | type) == "string"
-          and (.digest | length) > 0
-        )
-        and (map(.platform.os + "/" + .platform.architecture) | sort) == ["linux/amd64", "linux/arm64"]
-        then .[] | [.platform.os + "/" + .platform.architecture, .digest] | @tsv
+      .[0].manifests as $all
+      | ($all | map(select(is_attestation_or_artifact | not))) as $kept
+      | ($all | map(select(is_attestation_or_artifact))) as $skipped
+      | if ($kept | all(is_runnable_image_manifest))
+          and (($kept | map(.platform.os + "/" + .platform.architecture) | sort) == ["linux/amd64", "linux/arm64"])
+          and (($kept | map(.digest)) as $kept_digests | $skipped | all(valid_skipped_descriptor($kept_digests)))
+        then $kept[] | [.platform.os + "/" + .platform.architecture, .digest] | @tsv
         else error("expected one image each for linux/amd64 and linux/arm64") end
     end
   '
