@@ -177,8 +177,7 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 	usedDeferredMasks := false
 	nextCloseParen := -2
 	jsonScanState := newColonJSONContainerScanState(eol)
-	quoteScanPos := 0
-	inOuterDoubleQuote := false
+	var quoteState outerDoubleQuoteState
 	pos := 0
 	for pos < len(line) {
 		rel := strings.IndexByte(line[pos:], ':')
@@ -265,9 +264,9 @@ func collectColonHTTPAuthSchemeSpansInLine(line string, lineOffset int, enclosin
 			schemeStart++
 		}
 		if directToken {
-			quoteScanPos, inOuterDoubleQuote = advanceOuterDoubleQuoteState(line, quoteScanPos, schemeStart, inOuterDoubleQuote)
+			quoteState.advance(line, schemeStart)
 			multiSpaceAfterColon := schemeStart >= colonIdx+3
-			dtSpans, matchedJSONContainer := collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line, lineOffset, schemeStart, enclosingMasks, &nextCloseParen, &jsonScanState, inOuterDoubleQuote, multiSpaceAfterColon)
+			dtSpans, matchedJSONContainer := collectDirectColonAuthTokenSpansAtWithJSONStateMeta(line, lineOffset, schemeStart, enclosingMasks, &nextCloseParen, &jsonScanState, quoteState.inQuote(), quoteState.outerEscBS(), multiSpaceAfterColon)
 			if len(dtSpans) > 0 {
 				spans = append(spans, dtSpans...)
 				if matchedJSONContainer {
