@@ -9,7 +9,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
-	"errors"
 	"io"
 	"io/fs"
 	"net"
@@ -24,7 +23,6 @@ import (
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"github.com/googleapis/gax-go/v2/apierror"
-	"go.opentelemetry.io/collector/consumer/consumererror"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -177,21 +175,21 @@ func isSchemaMismatchMessage(msg string) bool {
 // Classify maps an append error onto the error matrix: the failure class, the
 // component that owns the reaction, and a bounded metric label.
 func Classify(err error) Verdict {
-	if err == nil {
+	if isNilError(err) {
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelUnknown}
 	}
 
-	s, ok := status.FromError(err)
+	s, ok := safeStatusFromError(err)
 	if !ok {
 		switch {
-		case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		case safeErrorsIs(err, io.EOF), safeErrorsIs(err, io.ErrUnexpectedEOF):
 			// Connection close is expected under normal operation.
 			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
-		case errors.Is(err, context.DeadlineExceeded):
+		case safeErrorsIs(err, context.DeadlineExceeded):
 			// The server may have applied the append before the deadline
 			// fired, so a replay can duplicate.
 			return Verdict{Class: Uncertain, Owner: OwnerExporterHelper, Label: LabelUncertainAck}
-		case errors.Is(err, context.Canceled):
+		case safeErrorsIs(err, context.Canceled):
 			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelCanceled}
 		default:
 			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelUnknown}
@@ -250,7 +248,7 @@ func Classify(err error) Verdict {
 
 	case codes.PermissionDenied:
 		var googleErr *googleapi.Error
-		_ = errors.As(err, &googleErr)
+		_ = safeErrorsAs(err, &googleErr)
 		apiErr, _ := ExtractAPIError(err)
 		if HasRetryableQuotaDetail(googleErr, apiErr, s) {
 			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota}
@@ -294,7 +292,7 @@ func Classify(err error) Verdict {
 func ClassifySubRequest(err error, rowCount int, canSplitSmaller bool) Verdict {
 	v := Classify(err)
 	if canSplitSmaller && rowCount > 1 && v.Class == Permanent && v.Label == LabelQuota {
-		if s, ok := status.FromError(err); ok && s.Code() == codes.ResourceExhausted && isOversizeResourceExhausted(s.Message()) {
+		if s, ok := safeStatusFromError(err); ok && s.Code() == codes.ResourceExhausted && isOversizeResourceExhausted(s.Message()) {
 			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelOversizeRequest}
 		}
 	}
@@ -339,19 +337,21 @@ func HasNonURLNetError(err error, timeoutOnly bool) bool {
 		}
 		//nolint:errorlint // Direct node check inside explicit Unwrap/errors.Join tree walk.
 		if ne, ok := cur.(net.Error); ok {
-			if !timeoutOnly || ne.Timeout() {
+			if !timeoutOnly || safeNetTimeout(ne) {
 				return true
 			}
 		}
 		if u, ok := cur.(interface{ Unwrap() error }); ok {
-			if walk(u.Unwrap(), depth+1) {
+			if unwrapOK, child := safeUnwrapSingle(u); unwrapOK && walk(child, depth+1) {
 				return true
 			}
 		}
 		if u, ok := cur.(interface{ Unwrap() []error }); ok {
-			for _, child := range u.Unwrap() {
-				if walk(child, depth+1) {
-					return true
+			if unwrapOK, children := safeUnwrapMulti(u); unwrapOK {
+				for _, child := range children {
+					if walk(child, depth+1) {
+						return true
+					}
 				}
 			}
 		}
@@ -364,7 +364,7 @@ func HasNonURLNetError(err error, timeoutOnly bool) bool {
 // certificate verification, non-TLS record-header, or HTTPS-to-HTTP scheme
 // mismatch failure.
 func IsTLSCertVerificationError(err error) bool {
-	if errors.Is(err, http.ErrSchemeMismatch) {
+	if safeErrorsIs(err, http.ErrSchemeMismatch) {
 		return true
 	}
 	var (
@@ -386,23 +386,23 @@ func IsTLSCertVerificationError(err error) bool {
 		unhandledExtVal  x509.UnhandledCriticalExtension
 		unhandledExtPtr  *x509.UnhandledCriticalExtension
 	)
-	return errors.As(err, &certVerifyErr) ||
-		errors.As(err, &recordHeaderVal) ||
-		errors.As(err, &recordHeaderPtr) ||
-		errors.As(err, &unknownAuthVal) ||
-		errors.As(err, &unknownAuthPtr) ||
-		errors.As(err, &certInvalidVal) ||
-		errors.As(err, &certInvalidPtr) ||
-		errors.As(err, &hostErrVal) ||
-		errors.As(err, &hostErrPtr) ||
-		errors.As(err, &sysRootsErrVal) ||
-		errors.As(err, &sysRootsErrPtr) ||
-		errors.As(err, &insecureAlgVal) ||
-		errors.As(err, &insecureAlgPtr) ||
-		errors.As(err, &constraintErrVal) ||
-		errors.As(err, &constraintErrPtr) ||
-		errors.As(err, &unhandledExtVal) ||
-		errors.As(err, &unhandledExtPtr)
+	return safeErrorsAs(err, &certVerifyErr) ||
+		safeErrorsAs(err, &recordHeaderVal) ||
+		safeErrorsAs(err, &recordHeaderPtr) ||
+		safeErrorsAs(err, &unknownAuthVal) ||
+		safeErrorsAs(err, &unknownAuthPtr) ||
+		safeErrorsAs(err, &certInvalidVal) ||
+		safeErrorsAs(err, &certInvalidPtr) ||
+		safeErrorsAs(err, &hostErrVal) ||
+		safeErrorsAs(err, &hostErrPtr) ||
+		safeErrorsAs(err, &sysRootsErrVal) ||
+		safeErrorsAs(err, &sysRootsErrPtr) ||
+		safeErrorsAs(err, &insecureAlgVal) ||
+		safeErrorsAs(err, &insecureAlgPtr) ||
+		safeErrorsAs(err, &constraintErrVal) ||
+		safeErrorsAs(err, &constraintErrPtr) ||
+		safeErrorsAs(err, &unhandledExtVal) ||
+		safeErrorsAs(err, &unhandledExtPtr)
 }
 
 // IsPermanentCredentialConfigMessage reports whether err carries a known
@@ -412,10 +412,14 @@ func IsTLSCertVerificationError(err error) bool {
 // gdch_service_account_audit, externalaccount_events, or credentials_audit)
 // and generic wrappers around transient errors never false-match.
 func IsPermanentCredentialConfigMessage(err error) bool {
-	if err == nil || hasNonAuthStructuredAPIError(err) {
+	if isNilError(err) || hasNonAuthStructuredAPIError(err) {
 		return false
 	}
-	lower := strings.ToLower(err.Error())
+	msg, ok := safeErrorString(err)
+	if !ok {
+		return false
+	}
+	lower := strings.ToLower(msg)
 	return strings.Contains(lower, "parsing gdch_service_account credentials") ||
 		strings.Contains(lower, "gdch_service_account private_key ") ||
 		strings.Contains(lower, "gdch_service_account token_uri ") ||
@@ -586,15 +590,12 @@ func hasCredentialURLWrapperPrefix(own string) bool {
 }
 
 func wrapperOwnMessage(cur, child error) string {
-	full := cur.Error()
-	if child == nil {
-		return full
+	full, ok := safeErrorString(cur)
+	if !ok {
+		return ""
 	}
-	if rv := reflect.ValueOf(child); rv.Kind() == reflect.Pointer && rv.IsNil() {
-		return full
-	}
-	childMsg := child.Error()
-	if childMsg == "" {
+	childMsg, ok := safeErrorString(child)
+	if !ok || childMsg == "" {
 		return full
 	}
 	if idx := strings.LastIndex(full, childMsg); idx >= 0 {
@@ -607,8 +608,8 @@ func wrapperOwnMessage(cur, child error) string {
 // parse failure (*url.Error with Op == "parse") produced while loading
 // credentials configuration or constructing an auth token request. It walks
 // the unwrap tree (including through outer net/http *url.Error wrappers such
-// as Op == "Get") while tracking whether an ancestor single-child wrapper
-// carries a boundary-aligned credential/auth error prefix. Structured non-auth
+// as Op == "Get") while tracking whether an ancestor wrapper carries a
+// boundary-aligned credential/auth error prefix. Structured non-auth
 // API/gRPC errors, unrelated parse errors (including bad URLs whose text
 // mentions "credentials: "), and errors.Join siblings without a credential
 // ancestor return false.
@@ -636,16 +637,20 @@ func IsCredentialURLParseError(err error) bool {
 			return walk(urlErr.Err, depth+1, underCred)
 		}
 		if u, ok := cur.(interface{ Unwrap() error }); ok {
-			child := u.Unwrap()
-			nextUnderCred := underCred || hasCredentialURLWrapperPrefix(wrapperOwnMessage(cur, child))
-			if walk(child, depth+1, nextUnderCred) {
-				return true
+			if unwrapOK, child := safeUnwrapSingle(u); unwrapOK {
+				nextUnderCred := underCred || hasCredentialURLWrapperPrefix(wrapperOwnMessage(cur, child))
+				if walk(child, depth+1, nextUnderCred) {
+					return true
+				}
 			}
 		}
 		if u, ok := cur.(interface{ Unwrap() []error }); ok {
-			for _, child := range u.Unwrap() {
-				if walk(child, depth+1, underCred) {
-					return true
+			if unwrapOK, children := safeUnwrapMulti(u); unwrapOK {
+				nextUnderCred := underCred || hasCredentialURLWrapperPrefix(multiWrapperPrefix(cur, children, len(children) > 0))
+				for _, child := range children {
+					if walk(child, depth+1, nextUnderCred) {
+						return true
+					}
 				}
 			}
 		}
@@ -660,20 +665,54 @@ func IsCredentialURLParseError(err error) bool {
 // IsTransientPathError reports whether pathErr represents a transient
 // filesystem condition (deadline exceeded, transient resource/I/O errno,
 // network-mount disconnection or socket errno, or a concurrent credential-file
-// rotation race) that should remain retryable.
+// rotation race) that should remain retryable. Joined multi-error trees inside
+// pathErr.Err are evaluated branch-by-branch with transient dominance and fail
+// open when cyclic or truncated.
 func IsTransientPathError(pathErr *fs.PathError) bool {
-	if pathErr == nil {
+	if pathErr == nil || isNilError(pathErr.Err) {
 		return false
 	}
-	if errors.Is(pathErr, os.ErrDeadlineExceeded) {
+	for _, branch := range SplitJoinedErrors(pathErr.Err) {
+		if isTransientPathErrorBranch(branch) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTransientPathErrorBranch(branch error) bool {
+	if safeErrorsIs(branch, errSplitTruncated) || safeErrorsIs(branch, os.ErrDeadlineExceeded) {
 		return true
 	}
 	var pathErrno syscall.Errno
-	if errors.As(pathErr, &pathErrno) &&
+	if safeErrorsAs(branch, &pathErrno) &&
 		(pathErrno.Timeout() || isTransientPathErrno(pathErrno) || isTransientSocketErrno(pathErrno)) {
 		return true
 	}
-	return pathErr.Err != nil && strings.Contains(strings.ToLower(pathErr.Err.Error()), "file changed while opening")
+	return hasTransientPathChangeMessage(branch)
+}
+
+func hasTransientPathChangeMessage(err error) bool {
+	const maxDepth = 64
+	for cur, depth := err, 0; !isNilError(cur) && depth < maxDepth; depth++ {
+		//nolint:errorlint // Inspect each single-child wrapper directly so nested *fs.PathError.Path strings are never matched.
+		if nested, ok := cur.(*fs.PathError); ok {
+			cur = nested.Err
+			continue
+		}
+		if single, ok := cur.(interface{ Unwrap() error }); ok {
+			if unwrapOK, child := safeUnwrapSingle(single); unwrapOK && !isNilError(child) {
+				if strings.Contains(strings.ToLower(wrapperOwnMessage(cur, child)), "file changed while opening") {
+					return true
+				}
+				cur = child
+				continue
+			}
+		}
+		msg, ok := safeErrorString(cur)
+		return ok && strings.Contains(strings.ToLower(msg), "file changed while opening")
+	}
+	return false
 }
 
 // IsTransientSocketErrno reports whether errno represents a transient socket
@@ -695,7 +734,7 @@ func isPermanentClientCredentialError(err error) bool {
 		syntaxErr    *json.SyntaxError
 		unmarshalErr *json.UnmarshalTypeError
 	)
-	if errors.As(err, &syntaxErr) || errors.As(err, &unmarshalErr) {
+	if safeErrorsAs(err, &syntaxErr) || safeErrorsAs(err, &unmarshalErr) {
 		return true
 	}
 	return IsPermanentCredentialConfigMessage(err)
@@ -811,14 +850,18 @@ func extractTypedMetadataErrorMatching(err error, matchType func(reflect.Type) b
 			}
 		}
 		if u, ok := cur.(interface{ Unwrap() error }); ok {
-			if c, m, found := walk(u.Unwrap(), depth+1); found {
-				return c, m, true
+			if unwrapOK, child := safeUnwrapSingle(u); unwrapOK {
+				if c, m, found := walk(child, depth+1); found {
+					return c, m, true
+				}
 			}
 		}
 		if u, ok := cur.(interface{ Unwrap() []error }); ok {
-			for _, child := range u.Unwrap() {
-				if c, m, found := walk(child, depth+1); found {
-					return c, m, true
+			if unwrapOK, children := safeUnwrapMulti(u); unwrapOK {
+				for _, child := range children {
+					if c, m, found := walk(child, depth+1); found {
+						return c, m, true
+					}
 				}
 			}
 		}
@@ -858,14 +901,16 @@ func hasStructuredBigQueryError(err error) bool {
 			}
 		}
 		if u, ok := cur.(interface{ Unwrap() error }); ok {
-			if walk(u.Unwrap(), depth+1) {
+			if unwrapOK, child := safeUnwrapSingle(u); unwrapOK && walk(child, depth+1) {
 				return true
 			}
 		}
 		if u, ok := cur.(interface{ Unwrap() []error }); ok {
-			for _, child := range u.Unwrap() {
-				if walk(child, depth+1) {
-					return true
+			if unwrapOK, children := safeUnwrapMulti(u); unwrapOK {
+				for _, child := range children {
+					if walk(child, depth+1) {
+						return true
+					}
 				}
 			}
 		}
@@ -880,14 +925,11 @@ func hasStructuredBigQueryError(err error) bool {
 // exempted because grpc-go wraps PerRPCCredentials token-minting failures as
 // codes.Unauthenticated.
 func hasNonAuthStructuredAPIError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if rv := reflect.ValueOf(err); rv.Kind() == reflect.Pointer && rv.IsNil() {
+	if isNilError(err) {
 		return false
 	}
 	var googleErr *googleapi.Error
-	if errors.As(err, &googleErr) && googleErr != nil {
+	if safeErrorsAs(err, &googleErr) && googleErr != nil {
 		return true
 	}
 	if hasStructuredBigQueryError(err) {
@@ -901,7 +943,7 @@ func hasNonAuthStructuredAPIError(err error) bool {
 			return true
 		}
 	}
-	if st, ok := status.FromError(err); ok && st.Code() != codes.Unauthenticated {
+	if st, ok := safeStatusFromError(err); ok && st.Code() != codes.Unauthenticated {
 		return true
 	}
 	return false
@@ -1074,12 +1116,12 @@ func oauthErrorCodeFromAuthErrorMessage(msg string) string {
 // transient error code ("slow_down", "temporarily_unavailable", or
 // "server_error") that token or STS endpoints may return with HTTP 400.
 func ClassifyTransientOAuthError(err error) (label string, ok bool) {
-	if err == nil {
+	if isNilError(err) {
 		return "", false
 	}
 	hasTypedAuth := false
 	var oauthErr *oauth2.RetrieveError
-	if errors.As(err, &oauthErr) && oauthErr != nil {
+	if safeErrorsAs(err, &oauthErr) && oauthErr != nil {
 		hasTypedAuth = true
 		if lbl, matched := classifyOAuthErrorCode(oauthErr.ErrorCode); matched {
 			return lbl, true
@@ -1091,24 +1133,28 @@ func ClassifyTransientOAuthError(err error) (label string, ok bool) {
 		}
 	}
 	var authErr *auth.Error
-	if errors.As(err, &authErr) && authErr != nil {
+	if safeErrorsAs(err, &authErr) && authErr != nil {
 		hasTypedAuth = true
 		if len(authErr.Body) > 0 {
 			if lbl, matched := classifyOAuthErrorCode(oauthErrorCodeFromBody(authErr.Body)); matched {
 				return lbl, true
 			}
 		}
-		if lbl, matched := classifyOAuthErrorCode(oauthErrorCodeFromAuthErrorMessage(authErr.Error())); matched {
-			return lbl, true
+		if authMsg, ok := safeErrorString(authErr); ok {
+			if lbl, matched := classifyOAuthErrorCode(oauthErrorCodeFromAuthErrorMessage(authMsg)); matched {
+				return lbl, true
+			}
 		}
 	}
 	if _, _, matched := extractTypedMetadataError(err); matched {
 		hasTypedAuth = true
 	}
 	if !hasTypedAuth && !hasNonAuthStructuredAPIError(err) {
-		if _, body, _, matched := extractAuthMessageHTTPStatusDetailed(err.Error()); matched && body != "" {
-			if lbl, ok := classifyOAuthErrorCode(oauthErrorCodeFromBody([]byte(body))); ok {
-				return lbl, true
+		if errMsg, ok := safeErrorString(err); ok {
+			if _, body, _, matched := extractAuthMessageHTTPStatusDetailed(errMsg); matched && body != "" {
+				if lbl, ok := classifyOAuthErrorCode(oauthErrorCodeFromBody([]byte(body))); ok {
+					return lbl, true
+				}
 			}
 		}
 	}
@@ -1180,19 +1226,19 @@ func authBodyHasRetryableQuotaStrictJSON(body []byte) bool {
 // with RetryInfo) that should be retried as quota rather than treated as a
 // permanent permission denial.
 func HasRetryableAuthQuotaBody(err error) bool {
-	if err == nil {
+	if isNilError(err) {
 		return false
 	}
 	hasTypedAuth := false
 	var oauthErr *oauth2.RetrieveError
-	if errors.As(err, &oauthErr) && oauthErr != nil {
+	if safeErrorsAs(err, &oauthErr) && oauthErr != nil {
 		hasTypedAuth = true
 		if len(oauthErr.Body) > 0 && authBodyHasRetryableQuota(oauthErr.Body) {
 			return true
 		}
 	}
 	var authErr *auth.Error
-	if errors.As(err, &authErr) && authErr != nil {
+	if safeErrorsAs(err, &authErr) && authErr != nil {
 		hasTypedAuth = true
 		if len(authErr.Body) > 0 && authBodyHasRetryableQuota(authErr.Body) {
 			return true
@@ -1205,12 +1251,14 @@ func HasRetryableAuthQuotaBody(err error) bool {
 		}
 	}
 	if !hasTypedAuth && !hasNonAuthStructuredAPIError(err) {
-		if code, body, computeMsg, ok := extractAuthMessageHTTPStatusDetailed(err.Error()); ok {
-			if body != "" && authBodyHasRetryableQuota([]byte(body)) {
-				return true
-			}
-			if code == http.StatusForbidden && computeMsg != "" && authBodyHasRetryableQuotaStrictJSON([]byte(computeMsg)) {
-				return true
+		if errMsg, ok := safeErrorString(err); ok {
+			if code, body, computeMsg, ok := extractAuthMessageHTTPStatusDetailed(errMsg); ok {
+				if body != "" && authBodyHasRetryableQuota([]byte(body)) {
+					return true
+				}
+				if code == http.StatusForbidden && computeMsg != "" && authBodyHasRetryableQuotaStrictJSON([]byte(computeMsg)) {
+					return true
+				}
 			}
 		}
 	}
@@ -1225,19 +1273,19 @@ func HasRetryableAuthQuotaBody(err error) bool {
 // non-Unauthenticated gRPC error so quoted auth text inside API error messages
 // cannot override the outer API status.
 func ExtractAuthHTTPStatus(err error) (code int, temporary bool) {
-	if err == nil {
+	if isNilError(err) {
 		return 0, false
 	}
 	var oauthErr *oauth2.RetrieveError
-	if errors.As(err, &oauthErr) && oauthErr != nil && oauthErr.Response != nil {
+	if safeErrorsAs(err, &oauthErr) && oauthErr != nil && oauthErr.Response != nil {
 		code = oauthErr.Response.StatusCode
 	}
 	var authErr *auth.Error
-	if errors.As(err, &authErr) && authErr != nil {
+	if safeErrorsAs(err, &authErr) && authErr != nil {
 		if code == 0 && authErr.Response != nil {
 			code = authErr.Response.StatusCode
 		}
-		temporary = authErr.Temporary()
+		temporary = safeTemporary(authErr)
 	}
 	if code == 0 {
 		if metaCode, _, ok := extractTypedMetadataError(err); ok {
@@ -1245,8 +1293,10 @@ func ExtractAuthHTTPStatus(err error) (code int, temporary bool) {
 		}
 	}
 	if code == 0 && !hasNonAuthStructuredAPIError(err) {
-		if parsed, _, _, ok := extractAuthMessageHTTPStatusDetailed(err.Error()); ok {
-			code = parsed
+		if errMsg, ok := safeErrorString(err); ok {
+			if parsed, _, _, ok := extractAuthMessageHTTPStatusDetailed(errMsg); ok {
+				code = parsed
+			}
 		}
 	}
 	return code, temporary
@@ -1258,242 +1308,14 @@ func ExtractAuthHTTPStatus(err error) (code int, temporary bool) {
 // apierror.FromError, which otherwise inspects the wrapped gRPC status first
 // and drops HTTP ErrorInfo details.
 func ExtractAPIError(err error) (*apierror.APIError, bool) {
-	if err == nil {
+	if isNilError(err) {
 		return nil, false
 	}
 	var apiErr *apierror.APIError
-	if errors.As(err, &apiErr) && apiErr != nil {
+	if safeErrorsAs(err, &apiErr) && apiErr != nil {
 		return apiErr, true
 	}
-	return apierror.FromError(err)
-}
-
-func isNilError(err error) bool {
-	if err == nil {
-		return true
-	}
-	rv := reflect.ValueOf(err)
-	return rv.Kind() == reflect.Pointer && rv.IsNil()
-}
-
-type splitBranchRewrapper interface {
-	RewrapSplitBranch(error) error
-}
-
-type splitBranchWrapper struct {
-	prefix string
-	suffix string
-	err    error
-}
-
-func (w *splitBranchWrapper) Error() string {
-	return w.prefix + w.err.Error() + w.suffix
-}
-
-func (w *splitBranchWrapper) Unwrap() error {
-	return w.err
-}
-
-type grpcSplitBranchWrapper struct {
-	splitBranchWrapper
-	st *status.Status
-}
-
-func (w *grpcSplitBranchWrapper) GRPCStatus() *status.Status {
-	return w.st
-}
-
-type apiSplitBranchWrapper struct {
-	splitBranchWrapper
-	apiErr *apierror.APIError
-}
-
-func (w *apiSplitBranchWrapper) GRPCStatus() *status.Status {
-	return w.apiErr.GRPCStatus()
-}
-
-func (w *apiSplitBranchWrapper) As(target any) bool {
-	if dst, ok := target.(**apierror.APIError); ok && dst != nil {
-		*dst = w.apiErr
-		return true
-	}
-	return false
-}
-
-func splitWrapperAffixes(cur, child error) (prefix, suffix string) {
-	full := cur.Error()
-	if isNilError(child) {
-		return full, ""
-	}
-	childMsg := child.Error()
-	if childMsg == "" {
-		return full, ""
-	}
-	if idx := strings.LastIndex(full, childMsg); idx >= 0 {
-		return full[:idx], full[idx+len(childMsg):]
-	}
-	return full, ""
-}
-
-func rewrapSplitBranch(wrapper, child, branch error) error {
-	//nolint:errorlint // Direct node check preserves the exact outer single-child wrapper type when splitting an errors.Join subtree.
-	switch w := wrapper.(type) {
-	case splitBranchRewrapper:
-		return w.RewrapSplitBranch(branch)
-	case *url.Error:
-		cp := *w
-		cp.Err = branch
-		return &cp
-	case *fs.PathError:
-		cp := *w
-		cp.Err = branch
-		return &cp
-	case *os.SyscallError:
-		cp := *w
-		cp.Err = branch
-		return &cp
-	case *net.OpError:
-		cp := *w
-		cp.Err = branch
-		return &cp
-	case *auth.Error:
-		cp := *w
-		cp.Err = branch
-		return &cp
-	case *googleapi.Error:
-		cp := *w
-		cp.Wrap(branch)
-		return &cp
-	case *apierror.APIError:
-		prefix, suffix := splitWrapperAffixes(wrapper, child)
-		return &apiSplitBranchWrapper{
-			splitBranchWrapper: splitBranchWrapper{
-				prefix: prefix,
-				suffix: suffix,
-				err:    branch,
-			},
-			apiErr: w,
-		}
-	case interface{ GRPCStatus() *status.Status }:
-		if st := w.GRPCStatus(); st != nil {
-			prefix, suffix := splitWrapperAffixes(wrapper, child)
-			return &grpcSplitBranchWrapper{
-				splitBranchWrapper: splitBranchWrapper{
-					prefix: prefix,
-					suffix: suffix,
-					err:    branch,
-				},
-				st: st,
-			}
-		}
-	}
-	if rt := reflect.TypeOf(wrapper); rt != nil &&
-		rt.PkgPath() == "go.opentelemetry.io/collector/consumer/consumererror" &&
-		rt.Name() == "permanent" {
-		return consumererror.NewPermanent(branch)
-	}
-	prefix, suffix := splitWrapperAffixes(wrapper, child)
-	if prefix == "" && suffix == "" {
-		return branch
-	}
-	return &splitBranchWrapper{
-		prefix: prefix,
-		suffix: suffix,
-		err:    branch,
-	}
-}
-
-var errSplitTruncated = errors.New("error unwrap tree truncated")
-
-// SplitJoinedErrors flattens errors.Join / Unwrap() []error trees into
-// individual non-nil branches while preserving single-child outer wrappers
-// (*url.Error, *fs.PathError, *os.SyscallError, *net.OpError, *auth.Error, and
-// fmt.Errorf message prefixes). Trees with no multi-error nodes return
-// []error{err} unchanged. Cyclic or oversized trees append a retryable sentinel
-// branch so callers using transient-dominant classification fail open.
-func SplitJoinedErrors(err error) []error {
-	if isNilError(err) {
-		return nil
-	}
-	const (
-		maxDepth    = 32
-		maxBranches = 64
-		maxNodes    = 256
-	)
-	visited := 0
-	leafCount := 0
-	truncated := false
-
-	var walk func(cur error, depth int) (branches []error, split bool)
-	walk = func(cur error, depth int) ([]error, bool) {
-		if isNilError(cur) {
-			return nil, false
-		}
-		if depth >= maxDepth || visited >= maxNodes {
-			truncated = true
-			return nil, false
-		}
-		visited++
-
-		if multi, ok := cur.(interface{ Unwrap() []error }); ok {
-			children := multi.Unwrap()
-			var out []error
-			for _, child := range children {
-				if isNilError(child) {
-					continue
-				}
-				if leafCount >= maxBranches {
-					truncated = true
-					break
-				}
-				sub, _ := walk(child, depth+1)
-				out = append(out, sub...)
-			}
-			if len(out) == 0 && !truncated {
-				if leafCount >= maxBranches {
-					truncated = true
-					return nil, false
-				}
-				leafCount++
-				return []error{cur}, false
-			}
-			return out, true
-		}
-
-		if single, ok := cur.(interface{ Unwrap() error }); ok {
-			child := single.Unwrap()
-			if !isNilError(child) {
-				sub, childSplit := walk(child, depth+1)
-				if childSplit {
-					wrapped := make([]error, 0, len(sub))
-					for _, branch := range sub {
-						wrapped = append(wrapped, rewrapSplitBranch(cur, child, branch))
-					}
-					return wrapped, true
-				}
-				if truncated {
-					return nil, false
-				}
-				return []error{cur}, false
-			}
-		}
-
-		if leafCount >= maxBranches {
-			truncated = true
-			return nil, false
-		}
-		leafCount++
-		return []error{cur}, false
-	}
-
-	branches, _ := walk(err, 0)
-	if truncated {
-		branches = append(branches, errSplitTruncated)
-	}
-	if len(branches) == 0 {
-		return []error{err}
-	}
-	return branches
+	return safeAPIErrorFromError(err)
 }
 
 // ClassifyClientError maps a Storage Write client-creation error onto the
@@ -1547,14 +1369,14 @@ func ClassifyClientError(err error) Verdict {
 }
 
 func classifySingleClientError(err error) Verdict {
-	if err == nil {
+	if isNilError(err) {
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelUnknown}
 	}
 
-	if errors.Is(err, context.Canceled) {
+	if safeErrorsIs(err, context.Canceled) {
 		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelCanceled}
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if safeErrorsIs(err, context.DeadlineExceeded) {
 		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
 	}
 	if IsTLSCertVerificationError(err) {
@@ -1564,25 +1386,25 @@ func classifySingleClientError(err error) Verdict {
 	// (such as ENOENT/EACCES on credential or CA files) wrap syscall.Errno,
 	// which satisfies net.Error.
 	var pathErr *fs.PathError
-	if errors.As(err, &pathErr) && pathErr != nil {
+	if safeErrorsAs(err, &pathErr) && pathErr != nil {
 		if IsTransientPathError(pathErr) {
 			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
 		}
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if safeErrorsIs(err, io.EOF) || safeErrorsIs(err, io.ErrUnexpectedEOF) {
 		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
 	}
 	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
+	if safeErrorsAs(err, &dnsErr) && dnsErr != nil {
 		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
 	}
 	var opErr *net.OpError
-	if errors.As(err, &opErr) {
+	if safeErrorsAs(err, &opErr) && opErr != nil {
 		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
 	}
 	var errno syscall.Errno
-	hasErrno := errors.As(err, &errno)
+	hasErrno := safeErrorsAs(err, &errno)
 	if hasErrno {
 		if errno.Timeout() || isTransientSocketErrno(errno) {
 			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
@@ -1597,10 +1419,10 @@ func classifySingleClientError(err error) Verdict {
 
 	httpCode := 0
 	var googleErr *googleapi.Error
-	if errors.As(err, &googleErr) && googleErr != nil {
+	if safeErrorsAs(err, &googleErr) && googleErr != nil {
 		httpCode = googleErr.Code
 	}
-	grpcStatus, hasGRPC := status.FromError(err)
+	grpcStatus, hasGRPC := safeStatusFromError(err)
 	apiErr, hasAPIErr := ExtractAPIError(err)
 	if hasAPIErr {
 		if httpCode == 0 && apiErr.HTTPCode() > 0 {

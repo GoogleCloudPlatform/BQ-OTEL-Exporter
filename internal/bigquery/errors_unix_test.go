@@ -77,6 +77,7 @@ func TestClassifyClientErrorUnixPathAndSocketErrnos(t *testing.T) {
 		errno syscall.Errno
 	}{
 		{name: "ENOTCONN", errno: syscall.ENOTCONN},
+		{name: "ESHUTDOWN", errno: syscall.ESHUTDOWN},
 		{name: "EHOSTUNREACH", errno: syscall.EHOSTUNREACH},
 		{name: "EHOSTDOWN", errno: syscall.EHOSTDOWN},
 		{name: "ECONNRESET", errno: syscall.ECONNRESET},
@@ -143,6 +144,121 @@ func TestClassifyClientErrorUnixPathAndSocketErrnos(t *testing.T) {
 		err := fmt.Errorf("socket read: %w", syscall.EHOSTDOWN)
 		if got := ClassifyClientError(err); got != retryableConnection {
 			t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", err, got, retryableConnection)
+		}
+	})
+
+	t.Run("bare_eshutdown_retryable_connection", func(t *testing.T) {
+		if !IsTransientSocketErrno(syscall.ESHUTDOWN) {
+			t.Fatal("IsTransientSocketErrno(ESHUTDOWN) = false, want true")
+		}
+		err := fmt.Errorf("socket write: %w", syscall.ESHUTDOWN)
+		if got := ClassifyClientError(err); got != retryableConnection {
+			t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", err, got, retryableConnection)
+		}
+	})
+
+	t.Run("direct_is_transient_path_error_multi_error_order_independent", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  *fs.PathError
+			want bool
+		}{
+			{
+				name: "joined_enoent_then_enotconn",
+				err: &fs.PathError{
+					Op:   "open",
+					Path: "/mnt/nfs/bq-sa.json",
+					Err:  errors.Join(syscall.ENOENT, syscall.ENOTCONN),
+				},
+				want: true,
+			},
+			{
+				name: "joined_enotconn_then_enoent",
+				err: &fs.PathError{
+					Op:   "open",
+					Path: "/mnt/nfs/bq-sa.json",
+					Err:  errors.Join(syscall.ENOTCONN, syscall.ENOENT),
+				},
+				want: true,
+			},
+			{
+				name: "joined_nested_path_enoent_then_eshutdown",
+				err: &fs.PathError{
+					Op:   "open",
+					Path: "/mnt/cifs/outer.json",
+					Err: errors.Join(
+						&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: syscall.ENOENT},
+						&fs.PathError{Op: "read", Path: "/mnt/cifs/bq-sa.json", Err: syscall.ESHUTDOWN},
+					),
+				},
+				want: true,
+			},
+			{
+				name: "joined_nested_path_eshutdown_then_enoent",
+				err: &fs.PathError{
+					Op:   "open",
+					Path: "/mnt/cifs/outer.json",
+					Err: errors.Join(
+						&fs.PathError{Op: "read", Path: "/mnt/cifs/bq-sa.json", Err: syscall.ESHUTDOWN},
+						&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: syscall.ENOENT},
+					),
+				},
+				want: true,
+			},
+			{
+				name: "joined_all_permanent_stays_false",
+				err: &fs.PathError{
+					Op:   "open",
+					Path: "/etc/otel/bq-sa.json",
+					Err:  errors.Join(syscall.ENOENT, syscall.EACCES),
+				},
+				want: false,
+			},
+			{
+				name: "nested_path_error_file_changed_substring_in_path_stays_false",
+				err: &fs.PathError{
+					Op:   "open",
+					Path: "/etc/otel/outer.json",
+					Err: &fs.PathError{
+						Op:   "open",
+						Path: "/tmp/file changed while opening/creds.json",
+						Err:  syscall.ENOENT,
+					},
+				},
+				want: false,
+			},
+			{
+				name: "wrapped_nested_path_error_file_changed_substring_in_path_stays_false",
+				err: &fs.PathError{
+					Op:   "open",
+					Path: "/etc/otel/outer.json",
+					Err: fmt.Errorf("loading credentials: %w", &fs.PathError{
+						Op:   "open",
+						Path: "/tmp/file changed while opening/creds.json",
+						Err:  syscall.ENOENT,
+					}),
+				},
+				want: false,
+			},
+			{
+				name: "multi_wrap_fmt_errorf_spoofed_nested_path_with_unix_errnos_stays_false",
+				err: &fs.PathError{
+					Op:   "open",
+					Path: "/etc/otel/outer.json",
+					Err: fmt.Errorf(
+						"outer: %w; %w",
+						&fs.PathError{Op: "open", Path: "/tmp/file changed while opening/creds.json", Err: syscall.ENOENT},
+						syscall.EACCES,
+					),
+				},
+				want: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := IsTransientPathError(tc.err); got != tc.want {
+					t.Fatalf("IsTransientPathError(%v) = %v, want %v", tc.err, got, tc.want)
+				}
+			})
 		}
 	})
 

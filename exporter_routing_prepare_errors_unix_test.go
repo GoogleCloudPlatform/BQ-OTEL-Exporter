@@ -190,6 +190,16 @@ func TestClassifyDestinationPrepareErrorUnixErrnos(t *testing.T) {
 			wantLabel: bqi.LabelUnavailable,
 		},
 		{
+			name: "fs_path_error_eshutdown_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "read",
+				Path: "/mnt/cifs/bq-sa.json",
+				Err:  syscall.ESHUTDOWN,
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
 			name: "fs_path_error_ehostunreach_stays_retryable_unavailable",
 			err: &fs.PathError{
 				Op:   "open",
@@ -225,6 +235,16 @@ func TestClassifyDestinationPrepareErrorUnixErrnos(t *testing.T) {
 				Op:   "read",
 				Path: "/mnt/nfs/bq-sa.json",
 				Err:  os.NewSyscallError("read", syscall.ENOTCONN),
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_wrapped_syscall_error_eshutdown_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "read",
+				Path: "/mnt/cifs/bq-sa.json",
+				Err:  os.NewSyscallError("read", syscall.ESHUTDOWN),
 			},
 			wantPerm:  false,
 			wantLabel: bqi.LabelUnavailable,
@@ -268,6 +288,20 @@ func TestClassifyDestinationPrepareErrorUnixErrnos(t *testing.T) {
 					Op:   "open",
 					Path: "/mnt/nfs/bq-sa.json",
 					Err:  syscall.ENOTCONN,
+				}),
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "url_error_wrapped_fs_path_error_eshutdown_stays_retryable_unavailable",
+			err: &url.Error{
+				Op:  "Post",
+				URL: "https://oauth2.googleapis.com/token",
+				Err: fmt.Errorf("reading credentials file: %w", &fs.PathError{
+					Op:   "read",
+					Path: "/mnt/cifs/bq-sa.json",
+					Err:  syscall.ESHUTDOWN,
 				}),
 			},
 			wantPerm:  false,
@@ -406,6 +440,12 @@ func TestClassifyDestinationPrepareErrorUnixErrnos(t *testing.T) {
 			wantLabel: bqi.LabelConnection,
 		},
 		{
+			name:      "transient_socket_errno_eshutdown_stays_retryable_connection",
+			err:       fmt.Errorf("socket write: %w", syscall.ESHUTDOWN),
+			wantPerm:  false,
+			wantLabel: bqi.LabelConnection,
+		},
+		{
 			name:      "non_transient_bare_errno_enoent_not_connection",
 			err:       fmt.Errorf("unexpected syscall error: %w", syscall.ENOENT),
 			wantPerm:  false,
@@ -442,6 +482,24 @@ func TestClassifyDestinationPrepareErrorUnixErrnos(t *testing.T) {
 			name: "errors_join_fs_path_enotconn_and_enoent_transient_dominates",
 			err: errors.Join(
 				&fs.PathError{Op: "open", Path: "/mnt/nfs/bq-sa.json", Err: syscall.ENOTCONN},
+				&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: syscall.ENOENT},
+			),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "errors_join_fs_path_enoent_and_eshutdown_transient_dominates",
+			err: errors.Join(
+				&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: syscall.ENOENT},
+				&fs.PathError{Op: "read", Path: "/mnt/cifs/bq-sa.json", Err: syscall.ESHUTDOWN},
+			),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "errors_join_fs_path_eshutdown_and_enoent_transient_dominates",
+			err: errors.Join(
+				&fs.PathError{Op: "read", Path: "/mnt/cifs/bq-sa.json", Err: syscall.ESHUTDOWN},
 				&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: syscall.ENOENT},
 			),
 			wantPerm:  false,
@@ -558,6 +616,7 @@ func TestDynamicRoutingPrepareUnixTransientPathRecovery(t *testing.T) {
 	}{
 		{name: "EMFILE", path: "/etc/otel/bq-sa.json", errno: syscall.EMFILE},
 		{name: "ENOTCONN", path: "/mnt/nfs/bq-sa.json", errno: syscall.ENOTCONN},
+		{name: "ESHUTDOWN", path: "/mnt/cifs/bq-sa.json", errno: syscall.ESHUTDOWN},
 		{name: "EHOSTUNREACH", path: "/mnt/nfs/bq-sa.json", errno: syscall.EHOSTUNREACH},
 		{name: "EHOSTDOWN", path: "/mnt/cifs/bq-sa.json", errno: syscall.EHOSTDOWN},
 		{name: "ECONNRESET", path: "/mnt/nfs/bq-sa.json", errno: syscall.ECONNRESET},

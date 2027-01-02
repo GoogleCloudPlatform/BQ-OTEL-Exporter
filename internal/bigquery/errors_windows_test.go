@@ -43,6 +43,7 @@ func TestWindowsTransientAndPermanentErrnos(t *testing.T) {
 		{name: "ERROR_NETNAME_DELETED", errno: windows.ERROR_NETNAME_DELETED},
 		{name: "ERROR_NET_WRITE_FAULT", errno: windows.ERROR_NET_WRITE_FAULT},
 		{name: "ERROR_NOT_CONNECTED", errno: windows.ERROR_NOT_CONNECTED},
+		{name: "ERROR_VC_DISCONNECTED", errno: windows.ERROR_VC_DISCONNECTED},
 		{name: "ERROR_WORKING_SET_QUOTA", errno: windows.ERROR_WORKING_SET_QUOTA},
 		{name: "ERROR_COMMITMENT_LIMIT", errno: windows.ERROR_COMMITMENT_LIMIT},
 		{name: "WSAENOBUFS", errno: windows.WSAENOBUFS},
@@ -99,6 +100,7 @@ func TestWindowsTransientAndPermanentErrnos(t *testing.T) {
 		{name: "WSAECONNRESET", errno: windows.WSAECONNRESET},
 		{name: "WSAECONNABORTED", errno: windows.WSAECONNABORTED},
 		{name: "WSAENOTCONN", errno: windows.WSAENOTCONN},
+		{name: "WSAESHUTDOWN", errno: windows.WSAESHUTDOWN},
 		{name: "WSAENETUNREACH", errno: windows.WSAENETUNREACH},
 		{name: "WSAEHOSTUNREACH", errno: windows.WSAEHOSTUNREACH},
 		{name: "WSAEHOSTDOWN", errno: windows.WSAEHOSTDOWN},
@@ -108,6 +110,9 @@ func TestWindowsTransientAndPermanentErrnos(t *testing.T) {
 		{name: "WSAETIMEDOUT", errno: windows.WSAETIMEDOUT},
 		{name: "WSAEWOULDBLOCK", errno: windows.WSAEWOULDBLOCK},
 		{name: "ERROR_CONNECTION_ABORTED", errno: windows.ERROR_CONNECTION_ABORTED},
+		{name: "ERROR_CONNECTION_REFUSED", errno: windows.ERROR_CONNECTION_REFUSED},
+		{name: "ERROR_CONNECTION_INVALID", errno: windows.ERROR_CONNECTION_INVALID},
+		{name: "ERROR_GRACEFUL_DISCONNECT", errno: windows.ERROR_GRACEFUL_DISCONNECT},
 		{name: "ERROR_NETWORK_UNREACHABLE", errno: windows.ERROR_NETWORK_UNREACHABLE},
 		{name: "ERROR_HOST_UNREACHABLE", errno: windows.ERROR_HOST_UNREACHABLE},
 		{name: "ERROR_HOST_DOWN", errno: windows.ERROR_HOST_DOWN},
@@ -115,6 +120,7 @@ func TestWindowsTransientAndPermanentErrnos(t *testing.T) {
 		{name: "syscall_ECONNRESET", errno: syscall.ECONNRESET},
 		{name: "syscall_ECONNABORTED", errno: syscall.ECONNABORTED},
 		{name: "syscall_ENOTCONN", errno: syscall.ENOTCONN},
+		{name: "syscall_ESHUTDOWN", errno: syscall.ESHUTDOWN},
 		{name: "syscall_ENETUNREACH", errno: syscall.ENETUNREACH},
 		{name: "syscall_EHOSTUNREACH", errno: syscall.EHOSTUNREACH},
 		{name: "syscall_EHOSTDOWN", errno: syscall.EHOSTDOWN},
@@ -152,11 +158,16 @@ func TestWindowsTransientAndPermanentErrnos(t *testing.T) {
 			errno syscall.Errno
 		}{
 			{name: "WSAENOTCONN", errno: windows.WSAENOTCONN},
+			{name: "WSAESHUTDOWN", errno: windows.WSAESHUTDOWN},
 			{name: "WSAEHOSTUNREACH", errno: windows.WSAEHOSTUNREACH},
 			{name: "WSAEHOSTDOWN", errno: windows.WSAEHOSTDOWN},
 			{name: "ERROR_HOST_DOWN", errno: windows.ERROR_HOST_DOWN},
+			{name: "ERROR_CONNECTION_REFUSED", errno: windows.ERROR_CONNECTION_REFUSED},
+			{name: "ERROR_CONNECTION_INVALID", errno: windows.ERROR_CONNECTION_INVALID},
+			{name: "ERROR_GRACEFUL_DISCONNECT", errno: windows.ERROR_GRACEFUL_DISCONNECT},
 			{name: "WSAECONNRESET", errno: windows.WSAECONNRESET},
 			{name: "ERROR_NOT_CONNECTED", errno: windows.ERROR_NOT_CONNECTED},
+			{name: "ERROR_VC_DISCONNECTED", errno: windows.ERROR_VC_DISCONNECTED},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				pathErr := &fs.PathError{
@@ -169,6 +180,14 @@ func TestWindowsTransientAndPermanentErrnos(t *testing.T) {
 				}
 				if got := ClassifyClientError(pathErr); got != retryableUnavailable {
 					t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", pathErr, got, retryableUnavailable)
+				}
+				for _, directJoined := range []*fs.PathError{
+					{Op: "read", Path: `\\fileserver\share\bq-sa.json`, Err: errors.Join(windows.ERROR_FILE_NOT_FOUND, tc.errno)},
+					{Op: "read", Path: `\\fileserver\share\bq-sa.json`, Err: errors.Join(tc.errno, windows.ERROR_FILE_NOT_FOUND)},
+				} {
+					if !IsTransientPathError(directJoined) {
+						t.Fatalf("IsTransientPathError(%v) = false, want true", directJoined)
+					}
 				}
 				for _, joined := range []error{
 					errors.Join(permNotFound, pathErr),
