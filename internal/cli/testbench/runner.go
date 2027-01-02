@@ -65,6 +65,7 @@ import (
 	bigqueryapi "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
+	"google.golang.org/api/option/internaloption"
 )
 
 const (
@@ -183,7 +184,7 @@ type RunnerConfig struct {
 	// When empty, collector mode preserves the Collector YAML location, live
 	// storage/reconciliation queries discover an existing dataset's location
 	// from metadata, and ephemeral dataset creation defaults to "US".
-	Location string `json:"location"`
+	Location string `json:"location,omitempty"`
 	// EphemeralDataset provisions a unique otel_bench_<timestamp>_<random_hex>
 	// dataset and tables automatically in live mode and deletes the dataset with
 	// all contents on teardown. Must not be combined with an explicit DatasetID.
@@ -870,7 +871,38 @@ func validatePrebuiltBatchBudget(c RunnerConfig) error {
 }
 
 func hasUnroutedCustomCollectorEndpoint(ep bigqueryexporter.EndpointConfig) bool {
-	return (ep.WithoutAuthentication || strings.TrimSpace(ep.URL) != "") && strings.TrimSpace(ep.AdminURL) == ""
+	return (ep.WithoutAuthentication || strings.TrimSpace(ep.URL) != "" || ep.Insecure || ep.TLS.Insecure || ep.TLS.InsecureSkipVerify) &&
+		strings.TrimSpace(ep.AdminURL) == ""
+}
+
+func resolveReportEffectiveLocation(cfg RunnerConfig, results []SignalResult, rec *BQReconciliationSummary) string {
+	if loc := strings.TrimSpace(cfg.Location); loc != "" {
+		return loc
+	}
+	if !isLiveSinkConfig(cfg) {
+		return ""
+	}
+	if loc := strings.TrimSpace(cfg.ephemeralDatasetLocation); loc != "" {
+		return loc
+	}
+	if rec != nil {
+		if loc := strings.TrimSpace(rec.discoveredLocation); loc != "" {
+			return loc
+		}
+	}
+	for _, res := range results {
+		if res.BQReconciliation != nil {
+			if loc := strings.TrimSpace(res.BQReconciliation.discoveredLocation); loc != "" {
+				return loc
+			}
+		}
+		if res.ByteLayers != nil {
+			if loc := strings.TrimSpace(res.ByteLayers.discoveredLocation); loc != "" {
+				return loc
+			}
+		}
+	}
+	return strings.TrimSpace(cfg.collectorLocation)
 }
 
 func effectiveLiveDatasetLocation(cfg RunnerConfig) string {
@@ -1117,11 +1149,24 @@ func validateRunConfig(ctx context.Context, cfg *RunnerConfig, poolSizes []int) 
 					return err
 				}
 				if stepCfg.CollectorAllowLive {
-					if stepCfg.EphemeralDataset && hasUnroutedCustomCollectorEndpoint(meta.effectiveEndpoint) {
-						return fmt.Errorf(
-							"collector exporter %q sets endpoint.url or endpoint.without_authentication without endpoint.admin_url; ephemeral_dataset requires endpoint.admin_url so dataset creation and cleanup target the same BigQuery endpoint",
-							meta.exporterDiagnosticID(),
-						)
+					if hasUnroutedCustomCollectorEndpoint(meta.effectiveEndpoint) {
+						switch {
+						case stepCfg.EphemeralDataset && stepCfg.ReconcileBQ:
+							return fmt.Errorf(
+								"collector exporter %q sets endpoint.url, endpoint.without_authentication, or relaxed endpoint.tls without endpoint.admin_url; ephemeral_dataset and reconcile_bq require endpoint.admin_url so BigQuery REST requests target the same endpoint",
+								meta.exporterDiagnosticID(),
+							)
+						case stepCfg.EphemeralDataset:
+							return fmt.Errorf(
+								"collector exporter %q sets endpoint.url, endpoint.without_authentication, or relaxed endpoint.tls without endpoint.admin_url; ephemeral_dataset requires endpoint.admin_url so dataset creation and cleanup target the same BigQuery endpoint",
+								meta.exporterDiagnosticID(),
+							)
+						case stepCfg.ReconcileBQ:
+							return fmt.Errorf(
+								"collector exporter %q sets endpoint.url, endpoint.without_authentication, or relaxed endpoint.tls without endpoint.admin_url; reconcile_bq requires endpoint.admin_url so BigQuery reconciliation targets the same endpoint",
+								meta.exporterDiagnosticID(),
+							)
+						}
 					}
 					sigAdmin := strings.TrimSpace(meta.effectiveEndpoint.AdminURL)
 					sigNoAuth := meta.effectiveEndpoint.WithoutAuthentication
@@ -1441,6 +1486,7 @@ type BenchmarkReport struct {
 	NumCPU                  int                      `json:"num_cpu"`
 	GOMAXPROCS              int                      `json:"gomaxprocs,omitempty"`
 	Config                  RunnerConfig             `json:"config"`
+	EffectiveLocation       string                   `json:"effective_location,omitempty"`
 	EphemeralDatasetDeleted bool                     `json:"ephemeral_dataset_deleted,omitempty"`
 	Results                 []SignalResult           `json:"results"`
 	BQReconciliation        *BQReconciliationSummary `json:"bq_reconciliation,omitempty"`
@@ -1552,6 +1598,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (report *BenchmarkReport, retErr
 			runErr = fmt.Errorf("BigQuery reconciliation failed: %s", strings.Join(report.BQReconciliation.Failures, "; "))
 		}
 	}
+	report.EffectiveLocation = resolveReportEffectiveLocation(cfg, report.Results, report.BQReconciliation)
 	if runErr != nil {
 		return report, runErr
 	}
@@ -1743,6 +1790,7 @@ func RunStreamPoolSweep(ctx context.Context, cfg RunnerConfig, streamPoolSizes [
 	if cfg.ReconcileBQ {
 		combined.BQReconciliation = aggregateBQReconciliations(cfg, combined.Results)
 	}
+	combined.EffectiveLocation = resolveReportEffectiveLocation(cfg, combined.Results, combined.BQReconciliation)
 	return combined, nil
 }
 
@@ -2103,6 +2151,9 @@ func buildLiveRESTClientOptionsWithEndpoint(
 	}
 	adminURL := strings.TrimSpace(ep.AdminURL)
 	withoutAuth := ep.WithoutAuthentication
+	if hasUnroutedCustomCollectorEndpoint(ep) {
+		return nil, func() {}, errors.New("collector endpoint sets custom endpoint.url, without_authentication, or relaxed endpoint.tls without endpoint.admin_url; refusing to target default BigQuery REST endpoint")
+	}
 	credsCfg := cfg.collectorCredentials
 	if credsOverride != nil {
 		credsCfg = *credsOverride
@@ -2587,21 +2638,59 @@ func wrapBigQueryAdminError(prefix string, err error, fallback string) error {
 	}
 }
 
+const (
+	bigQueryDefaultEndpoint         = "https://bigquery.googleapis.com/bigquery/v2/"
+	bigQueryDefaultEndpointTemplate = "https://bigquery.UNIVERSE_DOMAIN/bigquery/v2/"
+	bigQueryDefaultMTLSEndpoint     = "https://bigquery.mtls.googleapis.com/bigquery/v2/"
+)
+
+func noOpBigQueryClientCertSource(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	return &tls.Certificate{}, nil
+}
+
 func newBigQueryClient(ctx context.Context, projectID string, opts ...option.ClientOption) (*bigquery.Client, func(), error) {
 	if newBigQueryClientHook != nil {
 		if err := newBigQueryClientHook(projectID); err != nil {
 			return nil, nil, err
 		}
 	}
-	httpClient, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{bigquery.Scope}, opts...)
+	clientOpts := make([]option.ClientOption, 0, len(opts)+3)
+	clientOpts = append(clientOpts,
+		internaloption.WithDefaultEndpointTemplate(bigQueryDefaultEndpointTemplate),
+		internaloption.WithDefaultMTLSEndpoint(bigQueryDefaultMTLSEndpoint),
+	)
+	if googlehttp.ConfiguredUniverseDomain(opts) == "" {
+		if universe := extractUniverseDomain(ctx, opts); universe != "" {
+			clientOpts = append(clientOpts, option.WithUniverseDomain(universe))
+		}
+	}
+	clientOpts = append(clientOpts, opts...)
+	httpClient, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{bigquery.Scope}, clientOpts...)
 	if err != nil {
 		return nil, nil, wrapBigQueryAdminError("creating bigquery HTTP client", err, "client initialization failed")
 	}
-	bqOpts := []option.ClientOption{option.WithHTTPClient(httpClient)}
-	if endpoint != "" {
-		bqOpts = append(bqOpts, option.WithEndpoint(endpoint))
-	} else if universe := extractUniverseDomain(ctx, opts); universe != "" {
-		bqOpts = append(bqOpts, option.WithUniverseDomain(universe))
+	if endpoint == "" {
+		universe := extractUniverseDomain(ctx, opts)
+		if universe == "" {
+			universe = googlehttp.ConfiguredUniverseDomain(opts)
+		}
+		if universe == "" {
+			universe = "googleapis.com"
+		}
+		endpoint = "https://bigquery." + universe + "/bigquery/v2/"
+		if universe == "googleapis.com" && googlehttp.IsMTLSAlwaysMode() {
+			endpoint = bigQueryDefaultMTLSEndpoint
+		}
+	}
+	// googlehttp.NewClient already built httpClient with all TLS/mTLS,
+	// credential, and endpoint/universe behavior. Pass a no-op ClientCertSource
+	// with SkipDialSettingsValidation so bigquery.NewClient -> htransport.NewClient
+	// never invokes legacy cert.DefaultSource() before returning httpClient.
+	bqOpts := []option.ClientOption{
+		option.WithHTTPClient(httpClient),
+		option.WithEndpoint(endpoint),
+		option.WithClientCertSource(noOpBigQueryClientCertSource),
+		internaloption.SkipDialSettingsValidation(),
 	}
 	client, err := bigquery.NewClient(ctx, projectID, bqOpts...)
 	if err != nil {

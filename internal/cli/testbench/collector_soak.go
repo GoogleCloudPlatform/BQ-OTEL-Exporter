@@ -5255,7 +5255,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		byteLayers = buildByteLayersSummaryFromMeasured(dispatched, bytesPerRow)
 		if !useBQFake && byteLayers != nil {
 			if hasUnroutedCustomCollectorEndpoint(meta.effectiveEndpoint) {
-				byteLayers.BQStorageQueryNote = "INFORMATION_SCHEMA.TABLE_STORAGE lookup skipped: collector exporter uses custom endpoint.url or without_authentication without endpoint.admin_url"
+				byteLayers.BQStorageQueryNote = "INFORMATION_SCHEMA.TABLE_STORAGE lookup skipped: collector exporter uses custom endpoint.url, without_authentication, or relaxed endpoint.tls without endpoint.admin_url"
 			} else {
 				storageCfg := cfg
 				if strings.TrimSpace(storageCfg.collectorLocation) == "" {

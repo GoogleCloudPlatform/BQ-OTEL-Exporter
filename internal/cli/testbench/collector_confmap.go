@@ -1625,7 +1625,6 @@ func preserveResolvedCollectorStringPath(pathDesc string) bool {
 		".endpoint.tls.min_version",
 		".endpoint.tls.max_version",
 		".endpoint.tls.server_name_override",
-		".endpoint.tls.reload_interval",
 		".endpoint.tls.tpm.path",
 		".endpoint.tls.tpm.auth",
 		".endpoint.tls.tpm.owner_auth",
@@ -1960,6 +1959,10 @@ func validateCollectorEndpointTLSMap(
 			}
 			out[k] = val
 		case "cipher_suites", "curve_preferences":
+			if _, isStr := val.(string); isStr {
+				out[k] = val
+				continue
+			}
 			if _, err := extractYAMLStringSlice(val); err != nil {
 				return nil, fmt.Errorf("decoding collector exporter %q endpoint config: %s.endpoint.tls.%s: %w", exporterID, exporterPath, k, err)
 			}
@@ -3102,6 +3105,8 @@ func isCSVStringToSlicePath(pathParts []string) bool {
 		return parent == "search_index"
 	case "impersonate_delegates":
 		return parent == "credentials"
+	case "cipher_suites", "curve_preferences":
+		return parent == "tls"
 	case "blocked_keys", "blocked_key_patterns", "blocked_value_patterns", "pseudonymize_keys":
 		return parent == "redaction"
 	case "metadata_keys":

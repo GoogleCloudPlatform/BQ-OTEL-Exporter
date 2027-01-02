@@ -41,10 +41,11 @@ const (
 )
 
 var (
-	reconcileProjectIDPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
-	reconcileTableIDPattern    = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
-	offloadedBodyDigestPattern = regexp.MustCompile(`^<offloaded:[^>]*/([0-9a-f]{64})(?:\.[A-Za-z0-9]+)?>$`)
-	reconcileQueryTimeout      = 10 * time.Minute
+	reconcileProjectIDPattern       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
+	reconcileTableIDPattern         = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+	offloadedBodyDigestPattern      = regexp.MustCompile(`^<offloaded:[^>]*/([0-9a-f]{64})(?:\.[A-Za-z0-9]+)?>$`)
+	reconcileQueryTimeout           = 10 * time.Minute
+	reconcileDatasetMetadataTimeout = 15 * time.Second
 )
 
 // BQTableReconciliation captures row-count and sampled payload checksum
@@ -79,6 +80,7 @@ type BQReconciliationSummary struct {
 	RSSDriftPct             *float64                `json:"rss_drift_pct,omitempty"`
 	UnresolvedResults       *int64                  `json:"unresolved_results,omitempty"`
 	Failures                []string                `json:"failures,omitempty"`
+	discoveredLocation      string
 }
 
 type reconcileSample struct {
@@ -1347,6 +1349,19 @@ func reconcileBigQueryREST(ctx context.Context, cfg RunnerConfig, inputs []bqRec
 
 	queryLocation := strings.TrimSpace(cfg.Location)
 	if queryLocation == "" {
+		queryLocation = strings.TrimSpace(cfg.ephemeralDatasetLocation)
+	}
+	if queryLocation == "" {
+		mdCtx, mdCancel := context.WithTimeout(ctx, reconcileDatasetMetadataTimeout)
+		md, mdErr := client.Dataset(cfg.DatasetID).Metadata(mdCtx)
+		mdCancel()
+		if mdErr == nil && md != nil {
+			queryLocation = strings.TrimSpace(md.Location)
+		} else if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	if queryLocation == "" {
 		for _, in := range inputs {
 			if loc := strings.TrimSpace(in.CollectorLocation); loc != "" {
 				queryLocation = loc
@@ -1355,23 +1370,16 @@ func reconcileBigQueryREST(ctx context.Context, cfg RunnerConfig, inputs []bqRec
 		}
 	}
 	if queryLocation == "" {
-		queryLocation = effectiveLiveDatasetLocation(cfg)
-	}
-	if queryLocation == "" {
-		md, mdErr := client.Dataset(cfg.DatasetID).Metadata(ctx)
-		if mdErr == nil && md != nil {
-			queryLocation = strings.TrimSpace(md.Location)
-		} else if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
+		queryLocation = strings.TrimSpace(cfg.collectorLocation)
 	}
 
 	summary := &BQReconciliationSummary{
-		Enabled:   true,
-		Source:    "bigquery",
-		ProjectID: cfg.ProjectID,
-		DatasetID: cfg.DatasetID,
-		Tables:    make([]BQTableReconciliation, 0, len(inputs)+1),
+		Enabled:            true,
+		Source:             "bigquery",
+		ProjectID:          cfg.ProjectID,
+		DatasetID:          cfg.DatasetID,
+		Tables:             make([]BQTableReconciliation, 0, len(inputs)+1),
+		discoveredLocation: queryLocation,
 	}
 
 	var (

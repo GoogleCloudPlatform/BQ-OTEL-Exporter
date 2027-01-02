@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -73,6 +74,7 @@ type ByteLayersSummary struct {
 	BQPhysicalBytesPerRow     float64 `json:"bq_physical_bytes_per_row,omitempty"`
 	BQCompressionRatio        float64 `json:"bq_compression_ratio,omitempty"`
 	BQStorageQueryNote        string  `json:"bq_storage_query_note,omitempty"`
+	discoveredLocation        string
 }
 
 type fieldFamilyBucket int
@@ -647,10 +649,20 @@ func valueContentBytes(v pcommon.Value) int64 {
 	}
 }
 
+const maxTableStorageLocationLen = 64
+
+var tableStorageLocationPattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
+
 func tableStorageRegionSQL(projectID, location string) (string, error) {
+	if !reconcileProjectIDPattern.MatchString(projectID) {
+		return "", errors.New("project ID is invalid; cannot construct INFORMATION_SCHEMA.TABLE_STORAGE query")
+	}
 	loc := strings.ToLower(strings.TrimSpace(location))
 	if loc == "" {
 		return "", errors.New("dataset location is empty; cannot construct INFORMATION_SCHEMA.TABLE_STORAGE region qualifier")
+	}
+	if len(loc) > maxTableStorageLocationLen || !tableStorageLocationPattern.MatchString(loc) {
+		return "", errors.New("dataset location is invalid; cannot construct INFORMATION_SCHEMA.TABLE_STORAGE region qualifier")
 	}
 	return fmt.Sprintf(
 		"SELECT COALESCE(total_rows, 0), COALESCE(total_logical_bytes, 0), COALESCE(active_physical_bytes, 0), COALESCE(long_term_physical_bytes, 0), COALESCE(time_travel_physical_bytes, 0), COALESCE(fail_safe_physical_bytes, 0) "+
@@ -746,15 +758,25 @@ func populateLiveTableStorageWithCollectorOptions(
 	}
 	defer closeAll()
 
-	loc := effectiveLiveDatasetLocation(cfg)
+	loc := strings.TrimSpace(cfg.Location)
+	if loc == "" {
+		loc = strings.TrimSpace(cfg.ephemeralDatasetLocation)
+	}
 	if loc == "" {
 		md, mdErr := client.Dataset(cfg.DatasetID).Metadata(qCtx)
-		if mdErr != nil {
-			layers.BQStorageQueryNote = fmt.Sprintf("INFORMATION_SCHEMA.TABLE_STORAGE dataset metadata lookup failed: %s", sanitizeStorageQueryError(mdErr, "request failed"))
-			return
+		if mdErr == nil && md != nil {
+			loc = strings.TrimSpace(md.Location)
 		}
-		loc = strings.TrimSpace(md.Location)
+		if loc == "" {
+			if fallback := strings.TrimSpace(cfg.collectorLocation); fallback != "" {
+				loc = fallback
+			} else if mdErr != nil {
+				layers.BQStorageQueryNote = fmt.Sprintf("INFORMATION_SCHEMA.TABLE_STORAGE dataset metadata lookup failed: %s", sanitizeStorageQueryError(mdErr, "request failed"))
+				return
+			}
+		}
 	}
+	layers.discoveredLocation = loc
 	sqlText, err := tableStorageRegionSQL(cfg.ProjectID, loc)
 	if err != nil {
 		layers.BQStorageQueryNote = err.Error()
