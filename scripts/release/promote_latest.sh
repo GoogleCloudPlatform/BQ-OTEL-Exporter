@@ -156,15 +156,7 @@ gh attestation verify "oci://${RELEASE_GHCR_IMAGE}@${DIGEST}" \
   --source-digest "${COMMIT_SHA}"
 
 raw_index="$(docker buildx imagetools inspect "${RELEASE_GHCR_IMAGE}@${DIGEST}" --raw)"
-platforms_tsv="$(
-  printf '%s' "${raw_index}" | jq -er '
-    .manifests
-    | map(select(.platform.os != "unknown"))
-    | if (map(.platform.os + "/" + .platform.architecture) | sort) == ["linux/amd64", "linux/arm64"]
-      then .[] | [.platform.os + "/" + .platform.architecture, .digest] | @tsv
-      else error("expected one image each for linux/amd64 and linux/arm64") end
-  '
-)"
+platforms_tsv="$(extract_ghcr_index_platforms "${raw_index}")"
 
 amd64_digest=""
 arm64_digest=""

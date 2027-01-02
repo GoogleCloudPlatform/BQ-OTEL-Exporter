@@ -1512,6 +1512,56 @@ query_ghcr_referrers_has_provenance() {
   done
 }
 
+# Extracts "<os>/<arch>\t<digest>" lines for the expected linux/amd64 and
+# linux/arm64 image manifests from a raw OCI image index JSON payload,
+# skipping Buildx unknown-platform and platform-less OCI attestation/artifact
+# descriptors while failing closed on malformed or unexpected manifests.
+extract_ghcr_index_platforms() {
+  local raw_index="$1"
+  printf '%s' "${raw_index}" | jq -er '
+    def is_attestation_or_artifact:
+      (type == "object")
+      and (
+        (
+          (.platform | type) == "object"
+          and .platform.os == "unknown"
+          and (.platform.architecture == null or .platform.architecture == "unknown")
+        )
+        or (
+          .platform == null
+          and (
+            ((.artifactType | type) == "string" and (.artifactType | test("^[^[:space:]/]+/[^[:space:]/]+")))
+            or ((.annotations | type) == "object" and .annotations["vnd.docker.reference.type"] == "attestation-manifest")
+            or (
+              (.mediaType | type) == "string"
+              and (
+                .mediaType == "application/vnd.oci.artifact.manifest.v1+json"
+                or .mediaType == "application/vnd.cncf.oras.artifact.manifest.v1+json"
+              )
+            )
+          )
+        )
+      );
+    if (type != "object") or ((.manifests | type) != "array") then
+      error("expected one image each for linux/amd64 and linux/arm64")
+    else
+      .manifests
+      | map(select(is_attestation_or_artifact | not))
+      | if all(
+          type == "object"
+          and (.platform | type) == "object"
+          and (.platform.os | type) == "string"
+          and (.platform.architecture | type) == "string"
+          and (.digest | type) == "string"
+          and (.digest | length) > 0
+        )
+        and (map(.platform.os + "/" + .platform.architecture) | sort) == ["linux/amd64", "linux/arm64"]
+        then .[] | [.platform.os + "/" + .platform.architecture, .digest] | @tsv
+        else error("expected one image each for linux/amd64 and linux/arm64") end
+    end
+  '
+}
+
 # Inspects any existing GHCR container for VERSION: validates linux/amd64 and
 # linux/arm64 digests, commit/version labels, Cosign tag-ref signature, and
 # SLSA build provenance. Prints "<verified|missing|absent>\t<digest>".
@@ -1537,15 +1587,7 @@ inspect_ghcr_container_provenance() {
   if ! raw_index="$(docker buildx imagetools inspect "${RELEASE_GHCR_IMAGE}@${existing_digest}" --raw)"; then
     return 1
   fi
-  if ! platforms_tsv="$(
-    printf '%s' "${raw_index}" | jq -er '
-      .manifests
-      | map(select(.platform.os != "unknown"))
-      | if (map(.platform.os + "/" + .platform.architecture) | sort) == ["linux/amd64", "linux/arm64"]
-        then .[] | [.platform.os + "/" + .platform.architecture, .digest] | @tsv
-        else error("expected one image each for linux/amd64 and linux/arm64") end
-    '
-  )"; then
+  if ! platforms_tsv="$(extract_ghcr_index_platforms "${raw_index}")"; then
     return 1
   fi
   while IFS=$'\t' read -r platform child_digest; do
