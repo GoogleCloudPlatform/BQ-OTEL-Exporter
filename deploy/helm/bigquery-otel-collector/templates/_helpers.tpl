@@ -1016,3 +1016,136 @@ multiline/malformed numeric strings.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{- /*
+Returns "true" when a live Helm upgrade (.Release.IsUpgrade == true) detects an
+existing cluster resource owned by this exact Helm release
+(app.kubernetes.io/managed-by == "Helm",
+meta.helm.sh/release-name == .Release.Name, and
+meta.helm.sh/release-namespace == .Release.Namespace) that is NOT exempted by
+exact case-sensitive, untrimmed annotation helm.sh/resource-policy == "keep"
+and is NOT labelled as a different chart/app (non-empty app.kubernetes.io/name
+other than "bigquery-otel-collector"; unlabelled resources remain guarded).
+Returns "false" on fresh installs, offline renders (`helm template` / client
+dry-run where `lookup` returns {}), non-owned resources, sibling-chart
+resources, resources belonging to another release/namespace, or resources
+carrying exact `keep`.
+Uses nested if/hasKey/kindIs checks so Helm v3.4.1 (Go 1.14 eager and/or) never
+evaluates nil map lookups. Helm v3 passes .Release as map[string]interface{},
+while the kindIs "struct" branch supports Go struct test harnesses.
+*/ -}}
+{{- define "bigquery-otel-collector.releaseOwnedUnkeptResource" -}}
+{{- $matched := false -}}
+{{- $root := .root -}}
+{{- $apiVersion := "" -}}
+{{- if hasKey . "apiVersion" -}}
+{{- if kindIs "string" .apiVersion -}}
+{{- $apiVersion = .apiVersion -}}
+{{- end -}}
+{{- end -}}
+{{- $kind := "" -}}
+{{- if hasKey . "kind" -}}
+{{- if kindIs "string" .kind -}}
+{{- $kind = .kind -}}
+{{- end -}}
+{{- end -}}
+{{- $name := "" -}}
+{{- if hasKey . "name" -}}
+{{- if kindIs "string" .name -}}
+{{- $name = .name -}}
+{{- end -}}
+{{- end -}}
+{{- $isUpgrade := false -}}
+{{- $relName := "" -}}
+{{- $relNS := "" -}}
+{{- if kindIs "map" $root -}}
+{{- if hasKey $root "Release" -}}
+{{- with (index $root "Release") -}}
+{{- if or (kindIs "map" .) (kindIs "struct" .) -}}
+{{- if kindIs "bool" .IsUpgrade -}}
+{{- if .IsUpgrade -}}
+{{- $isUpgrade = true -}}
+{{- end -}}
+{{- end -}}
+{{- if kindIs "string" .Name -}}
+{{- $relName = .Name -}}
+{{- end -}}
+{{- if kindIs "string" .Namespace -}}
+{{- $relNS = .Namespace -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and $isUpgrade (ne $apiVersion "") (ne $kind "") (ne $relName "") (ne $relNS "") (ne $name "") -}}
+{{- $existing := lookup $apiVersion $kind $relNS $name -}}
+{{- if kindIs "map" $existing -}}
+{{- if gt (len $existing) 0 -}}
+{{- if hasKey $existing "metadata" -}}
+{{- $meta := index $existing "metadata" -}}
+{{- if kindIs "map" $meta -}}
+{{- $isHelmManaged := false -}}
+{{- $isForeignApp := false -}}
+{{- if hasKey $meta "labels" -}}
+{{- $labels := index $meta "labels" -}}
+{{- if kindIs "map" $labels -}}
+{{- if hasKey $labels "app.kubernetes.io/managed-by" -}}
+{{- $managedBy := index $labels "app.kubernetes.io/managed-by" -}}
+{{- if kindIs "string" $managedBy -}}
+{{- if eq $managedBy "Helm" -}}
+{{- $isHelmManaged = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey $labels "app.kubernetes.io/name" -}}
+{{- $appName := index $labels "app.kubernetes.io/name" -}}
+{{- if kindIs "string" $appName -}}
+{{- if and (ne $appName "") (ne $appName "bigquery-otel-collector") -}}
+{{- $isForeignApp = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $sameReleaseName := false -}}
+{{- $sameReleaseNS := false -}}
+{{- $hasKeepPolicy := false -}}
+{{- if hasKey $meta "annotations" -}}
+{{- $annotations := index $meta "annotations" -}}
+{{- if kindIs "map" $annotations -}}
+{{- if hasKey $annotations "meta.helm.sh/release-name" -}}
+{{- $annoRelName := index $annotations "meta.helm.sh/release-name" -}}
+{{- if kindIs "string" $annoRelName -}}
+{{- if eq $annoRelName $relName -}}
+{{- $sameReleaseName = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey $annotations "meta.helm.sh/release-namespace" -}}
+{{- $annoRelNS := index $annotations "meta.helm.sh/release-namespace" -}}
+{{- if kindIs "string" $annoRelNS -}}
+{{- if eq $annoRelNS $relNS -}}
+{{- $sameReleaseNS = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey $annotations "helm.sh/resource-policy" -}}
+{{- $keepPolicy := index $annotations "helm.sh/resource-policy" -}}
+{{- if kindIs "string" $keepPolicy -}}
+{{- if eq $keepPolicy "keep" -}}
+{{- $hasKeepPolicy = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and $isHelmManaged (not $isForeignApp) $sameReleaseName $sameReleaseNS (not $hasKeepPolicy) -}}
+{{- $matched = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $matched -}}true{{- else -}}false{{- end -}}
+{{- end -}}

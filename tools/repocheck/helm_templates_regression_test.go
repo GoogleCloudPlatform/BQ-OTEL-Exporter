@@ -5,13 +5,18 @@ package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/too
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 	"text/template"
+	"time"
 
 	"go.opentelemetry.io/collector/confmap"
 	"gopkg.in/yaml.v3"
@@ -26,6 +31,20 @@ import (
 // execution across chart files.
 func renderHelmTemplateRealSA(t *testing.T, releaseName, templateName string, values map[string]any) (string, error) {
 	t.Helper()
+	return renderHelmTemplateWithUpgradeAndLookupErr(t, releaseName, templateName, false, values, nil)
+}
+
+// renderHelmTemplateWithUpgradeAndLookupErr renders a chart template with
+// explicit .Release.IsUpgrade and an optional cluster lookup callback (nil
+// returns an empty map, matching offline `helm template`).
+func renderHelmTemplateWithUpgradeAndLookupErr(
+	t *testing.T,
+	releaseName, templateName string,
+	isUpgrade bool,
+	values map[string]any,
+	lookupFn func(apiVersion, kind, namespace, name string) map[string]any,
+) (string, error) {
+	t.Helper()
 	funcMap := template.FuncMap{}
 	for k, v := range helmFuncs {
 		funcMap[k] = v
@@ -39,7 +58,10 @@ func renderHelmTemplateRealSA(t *testing.T, releaseName, templateName string, va
 		}
 		return val
 	}
-	funcMap["lookup"] = func(string, string, string, string) map[string]any { return map[string]any{} }
+	if lookupFn == nil {
+		lookupFn = func(string, string, string, string) map[string]any { return map[string]any{} }
+	}
+	funcMap["lookup"] = lookupFn
 	var tmpl *template.Template
 	funcMap["include"] = func(name string, data any) (string, error) {
 		if tmpl != nil && tmpl.Lookup(name) != nil {
@@ -82,7 +104,11 @@ func renderHelmTemplateRealSA(t *testing.T, releaseName, templateName string, va
 
 	var out bytes.Buffer
 	data := map[string]any{
-		"Release":  map[string]any{"Name": releaseName, "Namespace": "observability"},
+		"Release": map[string]any{
+			"Name":      releaseName,
+			"Namespace": "observability",
+			"IsUpgrade": isUpgrade,
+		},
 		"Chart":    map[string]any{"AppVersion": "0.2.0"},
 		"Template": map[string]any{"BasePath": basePath},
 		"Values":   values,
@@ -1919,4 +1945,1032 @@ func TestHelmDecreaseFactorNonMapBlocksSATypeGuardsAndMinBounds(t *testing.T) {
 			}
 		}
 	})
+}
+
+func renderHelmHelperCallWithLookup(
+	t *testing.T,
+	helperName string,
+	arg any,
+	lookupFn func(apiVersion, kind, namespace, name string) map[string]any,
+) (string, error) {
+	t.Helper()
+	funcMap := template.FuncMap{}
+	for k, v := range helmFuncs {
+		funcMap[k] = v
+	}
+	funcMap["default"] = func(def, val any) any {
+		if val == nil || val == "" || val == false || val == 0 || val == int64(0) || val == float64(0) {
+			return def
+		}
+		if m, ok := val.(map[string]any); ok && len(m) == 0 {
+			return def
+		}
+		return val
+	}
+	if lookupFn == nil {
+		lookupFn = func(string, string, string, string) map[string]any { return map[string]any{} }
+	}
+	funcMap["lookup"] = lookupFn
+	var tmpl *template.Template
+	funcMap["include"] = func(name string, data any) (string, error) {
+		var buf bytes.Buffer
+		if err := tmpl.ExecuteTemplate(&buf, name, data); err != nil {
+			return "", err
+		}
+		return buf.String(), nil
+	}
+	tmpl = template.New("_root").Option("missingkey=zero").Funcs(funcMap)
+	if _, err := tmpl.New("_helpers.tpl").Parse(testsupport.ReadRepoText(t, helmChartDir+"/templates/_helpers.tpl")); err != nil {
+		return "", err
+	}
+	var out bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&out, helperName, arg); err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
+
+func helmOwnedResource(kind, name, releaseName, releaseNS string, extraAnnotations map[string]any) map[string]any {
+	annotations := map[string]any{
+		"meta.helm.sh/release-name":      releaseName,
+		"meta.helm.sh/release-namespace": releaseNS,
+	}
+	for k, v := range extraAnnotations {
+		annotations[k] = v
+	}
+	return map[string]any{
+		"apiVersion": "v1",
+		"kind":       kind,
+		"metadata": map[string]any{
+			"name":      name,
+			"namespace": releaseNS,
+			"labels": map[string]any{
+				"app.kubernetes.io/managed-by": "Helm",
+			},
+			"annotations": annotations,
+		},
+	}
+}
+
+func TestHelmLiveUpgradeDeletionGuards(t *testing.T) {
+	t.Run("helper_releaseOwnedUnkeptResource_handles_struct_release_and_malformed_metadata", func(t *testing.T) {
+		type releaseOptions struct {
+			Name      string
+			Namespace string
+			IsUpgrade bool
+		}
+		owned := helmOwnedResource("PersistentVolumeClaim", "bq-otel-queue", "bq-otel", "observability", nil)
+
+		// Helm v3 passes .Release as map[string]interface{}; this exercises
+		// the kindIs "struct" branch used by Go struct test harnesses.
+		got, err := renderHelmHelperCallWithLookup(t, "bigquery-otel-collector.releaseOwnedUnkeptResource", map[string]any{
+			"root": map[string]any{
+				"Release": releaseOptions{Name: "bq-otel", Namespace: "observability", IsUpgrade: true},
+			},
+			"apiVersion": "v1",
+			"kind":       "PersistentVolumeClaim",
+			"name":       "bq-otel-queue",
+		}, func(apiVersion, kind, ns, name string) map[string]any {
+			if apiVersion == "v1" && kind == "PersistentVolumeClaim" && ns == "observability" && name == "bq-otel-queue" {
+				return owned
+			}
+			return map[string]any{}
+		})
+		if err != nil || got != "true" {
+			t.Fatalf("struct Release IsUpgrade=true got=(%q, %v), want (\"true\", nil)", got, err)
+		}
+
+		// Empty name or non-bool/false IsUpgrade must never invoke lookup.
+		for _, tc := range []struct {
+			name string
+			arg  map[string]any
+		}{
+			{
+				name: "empty_name",
+				arg: map[string]any{
+					"root":       map[string]any{"Release": map[string]any{"Name": "bq-otel", "Namespace": "observability", "IsUpgrade": true}},
+					"apiVersion": "v1",
+					"kind":       "PersistentVolumeClaim",
+					"name":       "",
+				},
+			},
+			{
+				name: "string_true_isUpgrade_ignored",
+				arg: map[string]any{
+					"root":       map[string]any{"Release": map[string]any{"Name": "bq-otel", "Namespace": "observability", "IsUpgrade": "true"}},
+					"apiVersion": "v1",
+					"kind":       "PersistentVolumeClaim",
+					"name":       "bq-otel-queue",
+				},
+			},
+			{
+				name: "missing_isUpgrade_ignored",
+				arg: map[string]any{
+					"root":       map[string]any{"Release": map[string]any{"Name": "bq-otel", "Namespace": "observability"}},
+					"apiVersion": "v1",
+					"kind":       "PersistentVolumeClaim",
+					"name":       "bq-otel-queue",
+				},
+			},
+			{
+				name: "non_map_root",
+				arg: map[string]any{
+					"root":       "not-a-map",
+					"apiVersion": "v1",
+					"kind":       "PersistentVolumeClaim",
+					"name":       "bq-otel-queue",
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				called := false
+				got, err := renderHelmHelperCallWithLookup(t, "bigquery-otel-collector.releaseOwnedUnkeptResource", tc.arg, func(string, string, string, string) map[string]any {
+					called = true
+					return owned
+				})
+				if err != nil || got != "false" {
+					t.Fatalf("%s got=(%q, %v), want (\"false\", nil)", tc.name, got, err)
+				}
+				if called {
+					t.Fatalf("%s unexpectedly called lookup", tc.name)
+				}
+			})
+		}
+
+		// Malformed/partial lookup payloads return "false" without template error.
+		malformedPayloads := []struct {
+			name string
+			obj  map[string]any
+		}{
+			{name: "nil_map", obj: nil},
+			{name: "empty_map", obj: map[string]any{}},
+			{name: "metadata_non_map", obj: map[string]any{"metadata": "bad"}},
+			{name: "labels_non_map", obj: map[string]any{"metadata": map[string]any{"labels": []any{"Helm"}, "annotations": map[string]any{}}}},
+			{name: "annotations_non_map", obj: map[string]any{"metadata": map[string]any{"labels": map[string]any{"app.kubernetes.io/managed-by": "Helm"}, "annotations": "bad"}}},
+			{name: "non_string_managed_by", obj: map[string]any{"metadata": map[string]any{"labels": map[string]any{"app.kubernetes.io/managed-by": true}, "annotations": map[string]any{"meta.helm.sh/release-name": "bq-otel", "meta.helm.sh/release-namespace": "observability"}}}},
+			{name: "non_string_release_name", obj: map[string]any{"metadata": map[string]any{"labels": map[string]any{"app.kubernetes.io/managed-by": "Helm"}, "annotations": map[string]any{"meta.helm.sh/release-name": 123, "meta.helm.sh/release-namespace": "observability"}}}},
+			{name: "non_string_release_namespace", obj: map[string]any{"metadata": map[string]any{"labels": map[string]any{"app.kubernetes.io/managed-by": "Helm"}, "annotations": map[string]any{"meta.helm.sh/release-name": "bq-otel", "meta.helm.sh/release-namespace": 42}}}},
+		}
+		for _, tc := range malformedPayloads {
+			t.Run("malformed_"+tc.name, func(t *testing.T) {
+				got, err := renderHelmHelperCallWithLookup(t, "bigquery-otel-collector.releaseOwnedUnkeptResource", map[string]any{
+					"root":       map[string]any{"Release": map[string]any{"Name": "bq-otel", "Namespace": "observability", "IsUpgrade": true}},
+					"apiVersion": "v1",
+					"kind":       "PersistentVolumeClaim",
+					"name":       "bq-otel-queue",
+				}, func(string, string, string, string) map[string]any { return tc.obj })
+				if err != nil || got != "false" {
+					t.Fatalf("malformed %s got=(%q, %v), want (\"false\", nil)", tc.name, got, err)
+				}
+			})
+		}
+
+		// Non-string keep policy annotation does NOT exempt.
+		gotNonStrKeep, err := renderHelmHelperCallWithLookup(t, "bigquery-otel-collector.releaseOwnedUnkeptResource", map[string]any{
+			"root":       map[string]any{"Release": map[string]any{"Name": "bq-otel", "Namespace": "observability", "IsUpgrade": true}},
+			"apiVersion": "v1",
+			"kind":       "PersistentVolumeClaim",
+			"name":       "bq-otel-queue",
+		}, func(string, string, string, string) map[string]any {
+			return helmOwnedResource("PersistentVolumeClaim", "bq-otel-queue", "bq-otel", "observability", map[string]any{
+				"helm.sh/resource-policy": true,
+			})
+		})
+		if err != nil || gotNonStrKeep != "true" {
+			t.Fatalf("non-string resource-policy got=(%q, %v), want (\"true\", nil)", gotNonStrKeep, err)
+		}
+
+		// Non-string app.kubernetes.io/name labels remain guarded without template error.
+		for _, tc := range []struct {
+			name string
+			val  any
+		}{
+			{name: "int", val: 123},
+			{name: "bool", val: true},
+		} {
+			t.Run("non_string_app_name_"+tc.name, func(t *testing.T) {
+				gotApp, err := renderHelmHelperCallWithLookup(t, "bigquery-otel-collector.releaseOwnedUnkeptResource", map[string]any{
+					"root":       map[string]any{"Release": map[string]any{"Name": "bq-otel", "Namespace": "observability", "IsUpgrade": true}},
+					"apiVersion": "v1",
+					"kind":       "PersistentVolumeClaim",
+					"name":       "bq-otel-queue",
+				}, func(string, string, string, string) map[string]any {
+					res := helmOwnedResource("PersistentVolumeClaim", "bq-otel-queue", "bq-otel", "observability", nil)
+					res["metadata"].(map[string]any)["labels"].(map[string]any)["app.kubernetes.io/name"] = tc.val
+					return res
+				})
+				if err != nil || gotApp != "true" {
+					t.Fatalf("non-string app.kubernetes.io/name (%T=%v) got=(%q, %v), want (\"true\", nil)", tc.val, tc.val, gotApp, err)
+				}
+			})
+		}
+	})
+
+	t.Run("pvc_upgrade_guard_triggers_and_exemptions", func(t *testing.T) {
+		ownedPVC := func(extra map[string]any) func(string, string, string, string) map[string]any {
+			return func(apiVersion, kind, ns, name string) map[string]any {
+				if apiVersion == "v1" && kind == "PersistentVolumeClaim" && ns == "observability" && name == "bq-otel-queue" {
+					return helmOwnedResource(kind, name, "bq-otel", "observability", extra)
+				}
+				return map[string]any{}
+			}
+		}
+
+		// Trigger cases on live upgrade.
+		for _, tc := range []struct {
+			name      string
+			overrides map[string]any
+			extraAnno map[string]any
+		}{
+			{name: "string_false_persistence", overrides: map[string]any{"persistence": map[string]any{"enabled": "false"}}},
+			{name: "bool_false_persistence", overrides: map[string]any{"persistence": map[string]any{"enabled": false}}},
+			{name: "existingClaim_pointing_to_release_pvc", overrides: map[string]any{"persistence": map[string]any{"enabled": true, "existingClaim": "bq-otel-queue"}}},
+			{name: "cutover_to_persistentQueue_statefulset", overrides: map[string]any{"persistence": map[string]any{"enabled": false}, "persistentQueue": map[string]any{"enabled": true}}},
+			{name: "uppercase_KEEP_does_not_exempt", overrides: map[string]any{"persistence": map[string]any{"enabled": "false"}}, extraAnno: map[string]any{"helm.sh/resource-policy": "KEEP"}},
+			{name: "whitespace_padded_keep_does_not_exempt", overrides: map[string]any{"persistence": map[string]any{"enabled": "false"}}, extraAnno: map[string]any{"helm.sh/resource-policy": " keep "}},
+		} {
+			t.Run("blocks_"+tc.name, func(t *testing.T) {
+				_, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "pvc.yaml", true, helmValues(t, tc.overrides), ownedPVC(tc.extraAnno))
+				if err == nil {
+					t.Fatalf("%s unexpectedly succeeded; want PVC upgrade guard failure", tc.name)
+				}
+				if strings.Contains(err.Error(), "%!") || strings.Contains(err.Error(), "<no value>") {
+					t.Fatalf("%s err contains malformed printf/template placeholder: %v", tc.name, err)
+				}
+				for _, want := range []string{
+					"bq-otel-queue",
+					"observability",
+					"kubectl annotate pvc bq-otel-queue -n observability helm.sh/resource-policy=keep",
+					"kubectl delete pvc bq-otel-queue -n observability",
+					"persistence.enabled=true",
+					`persistence.existingClaim="bq-otel-queue"`,
+					"file-storage-<release>-<ordinal>",
+					"--reuse-values --set persistence.enabled=false",
+					"never bare --reuse-values alone",
+					`running pods have rolled out without mounting "bq-otel-queue"`,
+					"pvc-protection",
+				} {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("%s err = %v, missing %q", tc.name, err, want)
+					}
+				}
+			})
+		}
+
+		// Non-trigger cases (fresh install, active PVC, offline lookup, exact keep, unowned, wrong release/namespace).
+		t.Run("allows_fresh_install_without_lookup", func(t *testing.T) {
+			called := false
+			out, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "pvc.yaml", false, helmValues(t, map[string]any{
+				"persistence": map[string]any{"enabled": "false"},
+			}), func(string, string, string, string) map[string]any {
+				called = true
+				return helmOwnedResource("PersistentVolumeClaim", "bq-otel-queue", "bq-otel", "observability", nil)
+			})
+			if err != nil || strings.TrimSpace(out) != "" {
+				t.Fatalf("fresh install got=(%q, %v), want empty without error", out, err)
+			}
+			if called {
+				t.Fatal("fresh install unexpectedly invoked lookup")
+			}
+		})
+
+		t.Run("allows_active_pvc_upgrade_without_lookup", func(t *testing.T) {
+			called := false
+			out, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "pvc.yaml", true, helmValues(t, map[string]any{
+				"persistence": map[string]any{"enabled": true},
+			}), func(string, string, string, string) map[string]any {
+				called = true
+				return helmOwnedResource("PersistentVolumeClaim", "bq-otel-queue", "bq-otel", "observability", nil)
+			})
+			if err != nil || !strings.Contains(out, "kind: PersistentVolumeClaim") {
+				t.Fatalf("active PVC upgrade got err=%v, out:\n%s", err, out)
+			}
+			if called {
+				t.Fatal("active PVC upgrade unexpectedly invoked lookup")
+			}
+		})
+
+		for _, tc := range []struct {
+			name     string
+			lookupFn func(string, string, string, string) map[string]any
+		}{
+			{
+				name:     "offline_empty_lookup",
+				lookupFn: nil,
+			},
+			{
+				name:     "exact_keep_annotation",
+				lookupFn: ownedPVC(map[string]any{"helm.sh/resource-policy": "keep"}),
+			},
+			{
+				name: "unowned_pvc_no_managed_by_helm",
+				lookupFn: func(string, string, string, string) map[string]any {
+					return map[string]any{
+						"apiVersion": "v1",
+						"kind":       "PersistentVolumeClaim",
+						"metadata": map[string]any{
+							"name":      "bq-otel-queue",
+							"namespace": "observability",
+							"labels":    map[string]any{"app.kubernetes.io/managed-by": "Terraform"},
+							"annotations": map[string]any{
+								"meta.helm.sh/release-name":      "bq-otel",
+								"meta.helm.sh/release-namespace": "observability",
+							},
+						},
+					}
+				},
+			},
+			{
+				name: "wrong_release_name",
+				lookupFn: func(string, string, string, string) map[string]any {
+					return helmOwnedResource("PersistentVolumeClaim", "bq-otel-queue", "other-release", "observability", nil)
+				},
+			},
+			{
+				name: "wrong_release_namespace",
+				lookupFn: func(string, string, string, string) map[string]any {
+					return helmOwnedResource("PersistentVolumeClaim", "bq-otel-queue", "bq-otel", "other-ns", nil)
+				},
+			},
+			{
+				name: "sibling_chart_app_name_label_exempt",
+				lookupFn: func(string, string, string, string) map[string]any {
+					res := helmOwnedResource("PersistentVolumeClaim", "bq-otel-queue", "bq-otel", "observability", nil)
+					res["metadata"].(map[string]any)["labels"].(map[string]any)["app.kubernetes.io/name"] = "platform-wrapper"
+					return res
+				},
+			},
+		} {
+			t.Run("allows_"+tc.name, func(t *testing.T) {
+				out, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "pvc.yaml", true, helmValues(t, map[string]any{
+					"persistence": map[string]any{"enabled": "false"},
+				}), tc.lookupFn)
+				if err != nil || strings.TrimSpace(out) != "" {
+					t.Fatalf("%s got=(%q, %v), want empty without error", tc.name, out, err)
+				}
+			})
+		}
+
+		// Explicit app.kubernetes.io/name=bigquery-otel-collector and empty app.kubernetes.io/name remain guarded.
+		for _, appLabel := range []string{"bigquery-otel-collector", ""} {
+			t.Run("blocks_pvc_with_app_label_"+appLabel, func(t *testing.T) {
+				_, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "pvc.yaml", true, helmValues(t, map[string]any{
+					"persistence": map[string]any{"enabled": "false"},
+				}), func(string, string, string, string) map[string]any {
+					res := helmOwnedResource("PersistentVolumeClaim", "bq-otel-queue", "bq-otel", "observability", nil)
+					res["metadata"].(map[string]any)["labels"].(map[string]any)["app.kubernetes.io/name"] = appLabel
+					return res
+				})
+				if err == nil || !strings.Contains(err.Error(), "bq-otel-queue") {
+					t.Fatalf("pvc with app label %q err = %v, want guard error", appLabel, err)
+				}
+			})
+		}
+	})
+
+	t.Run("serviceaccount_upgrade_guard_triggers_and_exemptions", func(t *testing.T) {
+		ownedSA := func(targetName string, extra map[string]any) func(string, string, string, string) map[string]any {
+			return func(apiVersion, kind, ns, name string) map[string]any {
+				if apiVersion == "v1" && kind == "ServiceAccount" && ns == "observability" && name == targetName {
+					return helmOwnedResource(kind, name, "bq-otel", "observability", extra)
+				}
+				return map[string]any{}
+			}
+		}
+
+		// Trigger cases.
+		for _, tc := range []struct {
+			name      string
+			overrides map[string]any
+			saName    string
+			extraAnno map[string]any
+			wantSubs  []string
+		}{
+			{
+				name:      "string_false_empty_name_blocks_default_sa_deletion",
+				overrides: map[string]any{"serviceAccount": map[string]any{"create": "false", "name": ""}},
+				saName:    "bq-otel-sa",
+				wantSubs: []string{
+					"bq-otel-sa",
+					"observability",
+					`"default"`,
+					`serviceAccount.name="bq-otel-sa"`,
+					"kubectl annotate serviceaccount bq-otel-sa -n observability helm.sh/resource-policy=keep",
+					"kubectl delete serviceaccount bq-otel-sa -n observability",
+					"serviceAccount.create=true",
+					"--reuse-values --set serviceAccount.create=false --set serviceAccount.name=",
+					"never bare --reuse-values alone",
+					`both the Deployment (or StatefulSet) and its running pods now use serviceAccountName "default"`,
+				},
+			},
+			{
+				name:      "bool_false_empty_name_blocks_default_sa_deletion",
+				overrides: map[string]any{"serviceAccount": map[string]any{"create": false, "name": ""}},
+				saName:    "bq-otel-sa",
+				wantSubs: []string{
+					"bq-otel-sa",
+					`"default"`,
+					`serviceAccount.name="bq-otel-sa"`,
+					"kubectl annotate serviceaccount bq-otel-sa -n observability helm.sh/resource-policy=keep",
+					"kubectl delete serviceaccount bq-otel-sa -n observability",
+					"--reuse-values --set serviceAccount.create=false --set serviceAccount.name=",
+					"never bare --reuse-values alone",
+					`both the Deployment (or StatefulSet) and its running pods now use serviceAccountName "default"`,
+				},
+			},
+			{
+				name:      "string_false_custom_name_blocks_custom_sa_deletion",
+				overrides: map[string]any{"serviceAccount": map[string]any{"create": "false", "name": "custom-sa"}},
+				saName:    "custom-sa",
+				wantSubs: []string{
+					"custom-sa",
+					"observability",
+					"serviceAccountName",
+					"kubectl annotate serviceaccount custom-sa -n observability helm.sh/resource-policy=keep",
+					"kubectl delete serviceaccount custom-sa -n observability",
+					"serviceAccount.create=true",
+					"--reuse-values --set serviceAccount.create=false --set serviceAccount.name=<replacement-sa>",
+					"--reuse-values --set serviceAccount.create=false --set serviceAccount.name=",
+					`selects "bq-otel-sa", not "default"`,
+					"never bare --reuse-values alone",
+					"update serviceAccount.name",
+					"both the Deployment (or StatefulSet) and its running pods now use the new serviceAccountName",
+				},
+			},
+			{
+				name:      "string_false_whitespace_padded_custom_name_trims_before_lookup",
+				overrides: map[string]any{"serviceAccount": map[string]any{"create": "false", "name": "  custom-sa  "}},
+				saName:    "custom-sa",
+				wantSubs: []string{
+					`"custom-sa"`,
+					"kubectl annotate serviceaccount custom-sa -n observability helm.sh/resource-policy=keep",
+					"kubectl delete serviceaccount custom-sa -n observability",
+				},
+			},
+			{
+				name:      "bool_false_custom_name_blocks_existing_default_sa_deletion",
+				overrides: map[string]any{"serviceAccount": map[string]any{"create": false, "name": "preprovisioned-sa"}},
+				saName:    "bq-otel-sa",
+				wantSubs: []string{
+					"bq-otel-sa",
+					"preprovisioned-sa",
+					"kubectl annotate serviceaccount bq-otel-sa -n observability helm.sh/resource-policy=keep",
+					"kubectl delete serviceaccount bq-otel-sa -n observability",
+					"serviceAccount.create=true",
+					`restoring serviceAccount.name=""`,
+					"--reuse-values --set serviceAccount.create=false --set serviceAccount.name=preprovisioned-sa",
+					"never bare --reuse-values alone",
+					`both the Deployment (or StatefulSet) and its running pods now use serviceAccountName "preprovisioned-sa"`,
+				},
+			},
+			{
+				name:      "create_true_custom_rename_blocks_existing_default_sa_deletion",
+				overrides: map[string]any{"serviceAccount": map[string]any{"create": true, "name": "custom-sa"}},
+				saName:    "bq-otel-sa",
+				wantSubs: []string{
+					"bq-otel-sa",
+					"custom-sa",
+					"kubectl annotate serviceaccount bq-otel-sa -n observability helm.sh/resource-policy=keep",
+					"kubectl delete serviceaccount bq-otel-sa -n observability",
+					`restoring serviceAccount.name=""`,
+					"--reuse-values --set serviceAccount.create=true --set serviceAccount.name=custom-sa",
+					"never bare --reuse-values alone",
+					`both the Deployment (or StatefulSet) and its running pods now use serviceAccountName "custom-sa"`,
+				},
+			},
+			{
+				name:      "uppercase_KEEP_does_not_exempt_default_sa",
+				overrides: map[string]any{"serviceAccount": map[string]any{"create": "false", "name": ""}},
+				saName:    "bq-otel-sa",
+				extraAnno: map[string]any{"helm.sh/resource-policy": "KEEP"},
+				wantSubs:  []string{"bq-otel-sa"},
+			},
+			{
+				name:      "whitespace_padded_keep_does_not_exempt_custom_sa",
+				overrides: map[string]any{"serviceAccount": map[string]any{"create": "false", "name": "custom-sa"}},
+				saName:    "custom-sa",
+				extraAnno: map[string]any{"helm.sh/resource-policy": " keep "},
+				wantSubs:  []string{"custom-sa"},
+			},
+		} {
+			t.Run("blocks_"+tc.name, func(t *testing.T) {
+				_, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "serviceaccount.yaml", true, helmValues(t, tc.overrides), ownedSA(tc.saName, tc.extraAnno))
+				if err == nil {
+					t.Fatalf("%s unexpectedly succeeded; want ServiceAccount upgrade guard failure", tc.name)
+				}
+				if strings.Contains(err.Error(), "%!") || strings.Contains(err.Error(), "<no value>") {
+					t.Fatalf("%s err contains malformed printf/template placeholder: %v", tc.name, err)
+				}
+				wantAnnotate := fmt.Sprintf("kubectl annotate serviceaccount %s -n observability helm.sh/resource-policy=keep", tc.saName)
+				if got := strings.Count(err.Error(), wantAnnotate); got != 2 {
+					t.Fatalf("%s err has %d occurrences of %q, want 2: %v", tc.name, got, wantAnnotate, err)
+				}
+				for _, want := range tc.wantSubs {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("%s err = %v, missing %q", tc.name, err, want)
+					}
+				}
+			})
+		}
+
+		// When name == <release>-sa (including whitespace-padded) and it is kept,
+		// guard trims before comparison and makes only ONE lookup (no duplicate check).
+		for _, rawName := range []string{"bq-otel-sa", "  bq-otel-sa  "} {
+			t.Run("explicit_default_sa_name_performs_single_lookup_"+strings.TrimSpace(rawName)+fmt.Sprintf("_len%d", len(rawName)), func(t *testing.T) {
+				lookups := 0
+				out, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "serviceaccount.yaml", true, helmValues(t, map[string]any{
+					"serviceAccount": map[string]any{"create": false, "name": rawName},
+				}), func(apiVersion, kind, ns, name string) map[string]any {
+					lookups++
+					if apiVersion != "v1" || ns != "observability" || name != "bq-otel-sa" {
+						t.Errorf("unexpected lookup(%q, %q, %q, %q)", apiVersion, kind, ns, name)
+					}
+					return helmOwnedResource(kind, name, "bq-otel", "observability", map[string]any{
+						"helm.sh/resource-policy": "keep",
+					})
+				})
+				if err != nil || strings.TrimSpace(out) != "" {
+					t.Fatalf("explicit default SA (%q) with keep got=(%q, %v), want empty without error", rawName, out, err)
+				}
+				if lookups != 1 {
+					t.Fatalf("lookup count for %q = %d, want 1", rawName, lookups)
+				}
+			})
+		}
+
+		// Non-trigger cases.
+		t.Run("allows_fresh_install_without_lookup", func(t *testing.T) {
+			called := false
+			out, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "serviceaccount.yaml", false, helmValues(t, map[string]any{
+				"serviceAccount": map[string]any{"create": "false", "name": ""},
+			}), func(string, string, string, string) map[string]any {
+				called = true
+				return helmOwnedResource("ServiceAccount", "bq-otel-sa", "bq-otel", "observability", nil)
+			})
+			if err != nil || strings.TrimSpace(out) != "" {
+				t.Fatalf("fresh install got=(%q, %v), want empty without error", out, err)
+			}
+			if called {
+				t.Fatal("fresh install unexpectedly invoked lookup")
+			}
+		})
+
+		for _, nameVal := range []string{"", "bq-otel-sa", "  bq-otel-sa  "} {
+			t.Run(fmt.Sprintf("allows_create_true_default_sa_without_lookup_len%d", len(nameVal)), func(t *testing.T) {
+				called := false
+				out, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "serviceaccount.yaml", true, helmValues(t, map[string]any{
+					"serviceAccount": map[string]any{"create": true, "name": nameVal},
+				}), func(string, string, string, string) map[string]any {
+					called = true
+					return helmOwnedResource("ServiceAccount", "bq-otel-sa", "bq-otel", "observability", nil)
+				})
+				if err != nil || !strings.Contains(out, "kind: ServiceAccount") {
+					t.Fatalf("create=true (name=%q) upgrade err=%v, out:\n%s", nameVal, err, out)
+				}
+				if called {
+					t.Fatalf("create=true (name=%q) upgrade unexpectedly invoked lookup", nameVal)
+				}
+			})
+		}
+
+		for _, tc := range []struct {
+			name      string
+			overrides map[string]any
+			lookupFn  func(string, string, string, string) map[string]any
+		}{
+			{
+				name:      "offline_empty_lookup",
+				overrides: map[string]any{"serviceAccount": map[string]any{"create": "false", "name": ""}},
+				lookupFn:  nil,
+			},
+			{
+				name:      "exact_keep_on_default_sa",
+				overrides: map[string]any{"serviceAccount": map[string]any{"create": "false", "name": ""}},
+				lookupFn:  ownedSA("bq-otel-sa", map[string]any{"helm.sh/resource-policy": "keep"}),
+			},
+			{
+				name:      "exact_keep_on_custom_sa",
+				overrides: map[string]any{"serviceAccount": map[string]any{"create": "false", "name": "custom-sa"}},
+				lookupFn:  ownedSA("custom-sa", map[string]any{"helm.sh/resource-policy": "keep"}),
+			},
+			{
+				name:      "unowned_custom_sa",
+				overrides: map[string]any{"serviceAccount": map[string]any{"create": "false", "name": "custom-sa"}},
+				lookupFn: func(string, string, string, string) map[string]any {
+					return map[string]any{
+						"apiVersion": "v1",
+						"kind":       "ServiceAccount",
+						"metadata": map[string]any{
+							"name":      "custom-sa",
+							"namespace": "observability",
+						},
+					}
+				},
+			},
+			{
+				name:      "wrong_release_name",
+				overrides: map[string]any{"serviceAccount": map[string]any{"create": "false", "name": ""}},
+				lookupFn: func(string, string, string, string) map[string]any {
+					return helmOwnedResource("ServiceAccount", "bq-otel-sa", "other-release", "observability", nil)
+				},
+			},
+			{
+				name:      "wrong_release_namespace",
+				overrides: map[string]any{"serviceAccount": map[string]any{"create": "false", "name": ""}},
+				lookupFn: func(string, string, string, string) map[string]any {
+					return helmOwnedResource("ServiceAccount", "bq-otel-sa", "bq-otel", "other-ns", nil)
+				},
+			},
+			{
+				name:      "sibling_chart_app_name_label_exempt",
+				overrides: map[string]any{"serviceAccount": map[string]any{"create": "false", "name": ""}},
+				lookupFn: func(string, string, string, string) map[string]any {
+					res := helmOwnedResource("ServiceAccount", "bq-otel-sa", "bq-otel", "observability", nil)
+					res["metadata"].(map[string]any)["labels"].(map[string]any)["app.kubernetes.io/name"] = "platform-wrapper"
+					return res
+				},
+			},
+		} {
+			t.Run("allows_"+tc.name, func(t *testing.T) {
+				out, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "serviceaccount.yaml", true, helmValues(t, tc.overrides), tc.lookupFn)
+				if err != nil || strings.TrimSpace(out) != "" {
+					t.Fatalf("%s got=(%q, %v), want empty without error", tc.name, out, err)
+				}
+			})
+		}
+
+		// Explicit app.kubernetes.io/name=bigquery-otel-collector and empty app.kubernetes.io/name remain guarded on SA too.
+		for _, appLabel := range []string{"bigquery-otel-collector", ""} {
+			t.Run("blocks_sa_with_app_label_"+appLabel, func(t *testing.T) {
+				_, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "serviceaccount.yaml", true, helmValues(t, map[string]any{
+					"serviceAccount": map[string]any{"create": "false", "name": ""},
+				}), func(string, string, string, string) map[string]any {
+					res := helmOwnedResource("ServiceAccount", "bq-otel-sa", "bq-otel", "observability", nil)
+					res["metadata"].(map[string]any)["labels"].(map[string]any)["app.kubernetes.io/name"] = appLabel
+					return res
+				})
+				if err == nil || !strings.Contains(err.Error(), "bq-otel-sa") {
+					t.Fatalf("SA with app label %q err = %v, want guard error", appLabel, err)
+				}
+			})
+		}
+
+		// Verify BOTH rendered ServiceAccount manifest and Deployment pod serviceAccountName
+		// across each documented retry path.
+		t.Run("documented_retry_paths_preserve_serviceaccount_and_pod_identity", func(t *testing.T) {
+			// (a) Legacy custom SA ("gke-identity"): retrying with preserved values
+			// (serviceAccount.create=true + serviceAccount.name="gke-identity") renders
+			// ServiceAccount/gke-identity AND sets Pod serviceAccountName to "gke-identity".
+			valsPreserved := helmValues(t, map[string]any{
+				"serviceAccount": map[string]any{"create": true, "name": "gke-identity"},
+			})
+			saPreserved, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "serviceaccount.yaml", true, valsPreserved, ownedSA("gke-identity", nil))
+			if err != nil {
+				t.Fatalf("preserved custom SA render failed: %v", err)
+			}
+			saPreservedDoc := testsupport.ParseYAMLMap(t, "serviceaccount.yaml", saPreserved)
+			if got := testsupport.YAMLPath(saPreservedDoc, "metadata", "name"); got != "gke-identity" {
+				t.Fatalf("preserved custom SA metadata.name = %v, want gke-identity", got)
+			}
+			depPreserved, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "deployment.yaml", true, valsPreserved, ownedSA("gke-identity", nil))
+			if err != nil {
+				t.Fatalf("preserved custom SA deployment render failed: %v", err)
+			}
+			depPreservedDoc := testsupport.ParseYAMLMap(t, "deployment.yaml", depPreserved)
+			if got := testsupport.YAMLPath(depPreservedDoc, "spec", "template", "spec", "serviceAccountName"); got != "gke-identity" {
+				t.Fatalf("preserved custom SA pod serviceAccountName = %v, want gke-identity", got)
+			}
+
+			// Contrast: a bare single `--set serviceAccount.create=true` without
+			// preserving serviceAccount.name resets to "<release>-sa" and drops "gke-identity".
+			valsBareSet := helmValues(t, map[string]any{
+				"serviceAccount": map[string]any{"create": true},
+			})
+			saBare, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "serviceaccount.yaml", true, valsBareSet, ownedSA("gke-identity", nil))
+			if err != nil {
+				t.Fatalf("bare set SA render failed: %v", err)
+			}
+			saBareDoc := testsupport.ParseYAMLMap(t, "serviceaccount.yaml", saBare)
+			if got := testsupport.YAMLPath(saBareDoc, "metadata", "name"); got != "bq-otel-sa" {
+				t.Fatalf("bare set SA metadata.name = %v, want bq-otel-sa (demonstrating why --reuse-values / -f is required)", got)
+			}
+			depBare, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "deployment.yaml", true, valsBareSet, ownedSA("gke-identity", nil))
+			if err != nil {
+				t.Fatalf("bare set deployment render failed: %v", err)
+			}
+			depBareDoc := testsupport.ParseYAMLMap(t, "deployment.yaml", depBare)
+			if got := testsupport.YAMLPath(depBareDoc, "spec", "template", "spec", "serviceAccountName"); got != "bq-otel-sa" {
+				t.Fatalf("bare set pod serviceAccountName = %v, want bq-otel-sa", got)
+			}
+
+			// (b-i) Switching custom SA when <release>-sa exists: restoring
+			// serviceAccount.create=true AND serviceAccount.name="" (or "<release>-sa")
+			// renders ServiceAccount/bq-otel-sa and keeps Pod serviceAccountName="bq-otel-sa".
+			for _, restoreName := range []string{"", "bq-otel-sa"} {
+				valsRestore := helmValues(t, map[string]any{
+					"serviceAccount": map[string]any{"create": true, "name": restoreName},
+				})
+				saRestore, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "serviceaccount.yaml", true, valsRestore, ownedSA("bq-otel-sa", nil))
+				if err != nil {
+					t.Fatalf("restore default SA (name=%q) render failed: %v", restoreName, err)
+				}
+				saRestoreDoc := testsupport.ParseYAMLMap(t, "serviceaccount.yaml", saRestore)
+				if got := testsupport.YAMLPath(saRestoreDoc, "metadata", "name"); got != "bq-otel-sa" {
+					t.Fatalf("restore default SA (name=%q) metadata.name = %v, want bq-otel-sa", restoreName, got)
+				}
+				depRestore, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "deployment.yaml", true, valsRestore, ownedSA("bq-otel-sa", nil))
+				if err != nil {
+					t.Fatalf("restore default SA (name=%q) deployment render failed: %v", restoreName, err)
+				}
+				depRestoreDoc := testsupport.ParseYAMLMap(t, "deployment.yaml", depRestore)
+				if got := testsupport.YAMLPath(depRestoreDoc, "spec", "template", "spec", "serviceAccountName"); got != "bq-otel-sa" {
+					t.Fatalf("restore default SA (name=%q) pod serviceAccountName = %v, want bq-otel-sa", restoreName, got)
+				}
+			}
+
+			// (b-ii) Annotating <release>-sa with helm.sh/resource-policy: keep while
+			// setting serviceAccount.create=false and serviceAccount.name="preprovisioned-sa"
+			// passes without deleting <release>-sa and switches Pod serviceAccountName to "preprovisioned-sa".
+			valsSwitch := helmValues(t, map[string]any{
+				"serviceAccount": map[string]any{"create": false, "name": "preprovisioned-sa"},
+			})
+			keptDefaultLookup := ownedSA("bq-otel-sa", map[string]any{"helm.sh/resource-policy": "keep"})
+			saSwitch, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "serviceaccount.yaml", true, valsSwitch, keptDefaultLookup)
+			if err != nil || strings.TrimSpace(saSwitch) != "" {
+				t.Fatalf("kept default SA switch got=(%q, %v), want empty without error", saSwitch, err)
+			}
+			depSwitch, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "deployment.yaml", true, valsSwitch, keptDefaultLookup)
+			if err != nil {
+				t.Fatalf("kept default SA switch deployment render failed: %v", err)
+			}
+			depSwitchDoc := testsupport.ParseYAMLMap(t, "deployment.yaml", depSwitch)
+			if got := testsupport.YAMLPath(depSwitchDoc, "spec", "template", "spec", "serviceAccountName"); got != "preprovisioned-sa" {
+				t.Fatalf("kept default SA switch pod serviceAccountName = %v, want preprovisioned-sa", got)
+			}
+
+			// (c) Direct create=true rename away from release-owned <release>-sa:
+			// annotating <release>-sa with helm.sh/resource-policy: keep allows
+			// creating ServiceAccount/custom-sa and switches Pod serviceAccountName to "custom-sa".
+			valsCreateRename := helmValues(t, map[string]any{
+				"serviceAccount": map[string]any{"create": true, "name": "custom-sa"},
+			})
+			saRename, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "serviceaccount.yaml", true, valsCreateRename, keptDefaultLookup)
+			if err != nil {
+				t.Fatalf("create=true rename with keep render failed: %v", err)
+			}
+			saRenameDoc := testsupport.ParseYAMLMap(t, "serviceaccount.yaml", saRename)
+			if got := testsupport.YAMLPath(saRenameDoc, "metadata", "name"); got != "custom-sa" {
+				t.Fatalf("create=true rename SA metadata.name = %v, want custom-sa", got)
+			}
+			depRename, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "deployment.yaml", true, valsCreateRename, keptDefaultLookup)
+			if err != nil {
+				t.Fatalf("create=true rename deployment render failed: %v", err)
+			}
+			depRenameDoc := testsupport.ParseYAMLMap(t, "deployment.yaml", depRename)
+			if got := testsupport.YAMLPath(depRenameDoc, "spec", "template", "spec", "serviceAccountName"); got != "custom-sa" {
+				t.Fatalf("create=true rename pod serviceAccountName = %v, want custom-sa", got)
+			}
+			// (d) Saved release with serviceAccount.create=true (default or custom)
+			// and persistence.enabled=true: verify kept cutover renders omit the
+			// old resource and update Deployment serviceAccountName / PVC volumes.
+			valsCutoverDefault := helmValues(t, map[string]any{
+				"serviceAccount": map[string]any{"create": false, "name": ""},
+			})
+			saDefaultCutover, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "serviceaccount.yaml", true, valsCutoverDefault, keptDefaultLookup)
+			if err != nil || strings.TrimSpace(saDefaultCutover) != "" {
+				t.Fatalf("kept cutover to default SA got=(%q, %v), want empty without error", saDefaultCutover, err)
+			}
+			depDefaultCutover, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "deployment.yaml", true, valsCutoverDefault, keptDefaultLookup)
+			if err != nil {
+				t.Fatalf("kept cutover to default SA deployment render failed: %v", err)
+			}
+			depDefaultCutoverDoc := testsupport.ParseYAMLMap(t, "deployment.yaml", depDefaultCutover)
+			if got := testsupport.YAMLPath(depDefaultCutoverDoc, "spec", "template", "spec", "serviceAccountName"); got != "default" {
+				t.Fatalf("kept cutover to default SA pod serviceAccountName = %v, want default", got)
+			}
+
+			keptPVCLookup := func(apiVersion, kind, ns, name string) map[string]any {
+				if apiVersion == "v1" && kind == "PersistentVolumeClaim" && ns == "observability" && name == "bq-otel-queue" {
+					return helmOwnedResource(kind, name, "bq-otel", "observability", map[string]any{"helm.sh/resource-policy": "keep"})
+				}
+				return map[string]any{}
+			}
+			valsDisablePVC := helmValues(t, map[string]any{
+				"persistence": map[string]any{"enabled": false},
+			})
+			pvcCutover, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "pvc.yaml", true, valsDisablePVC, keptPVCLookup)
+			if err != nil || strings.TrimSpace(pvcCutover) != "" {
+				t.Fatalf("kept PVC disable cutover got=(%q, %v), want empty without error", pvcCutover, err)
+			}
+			depPVCCutover, err := renderHelmTemplateWithUpgradeAndLookupErr(t, "bq-otel", "deployment.yaml", true, valsDisablePVC, keptPVCLookup)
+			if err != nil {
+				t.Fatalf("kept PVC disable cutover deployment render failed: %v", err)
+			}
+			if strings.Contains(depPVCCutover, "bq-otel-queue") || strings.Contains(depPVCCutover, "persistentVolumeClaim:") {
+				t.Fatalf("kept PVC disable cutover deployment still mounts PVC:\n%s", depPVCCutover)
+			}
+		})
+	})
+}
+
+func TestHelmCLISavedReleaseCutoverOverrides(t *testing.T) {
+	helmBin, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found in PATH")
+	}
+	root := testsupport.RepoRoot(t)
+	chartPath := filepath.Join(root, helmChartDir)
+	privateKubeconfig := writeKubeconfigWithMode(t, "private-kubeconfig-saved-cutover", 0o600)
+	env := cleanHelmCLIEnv(os.Environ(), privateKubeconfig)
+
+	tmpDir := t.TempDir()
+	savedDefaultSAAndPVC := filepath.Join(tmpDir, "saved-default-sa-pvc.yaml")
+	if err := os.WriteFile(savedDefaultSAAndPVC, []byte(
+		"serviceAccount:\n  create: true\n  name: \"\"\npersistence:\n  enabled: true\n  accessModes:\n    - ReadWriteOnce\n  size: 20Gi\n",
+	), 0o600); err != nil {
+		t.Fatalf("write saved-default-sa-pvc.yaml: %v", err)
+	}
+	savedCustomSA := filepath.Join(tmpDir, "saved-custom-sa.yaml")
+	if err := os.WriteFile(savedCustomSA, []byte(
+		"serviceAccount:\n  create: true\n  name: gke-identity\n",
+	), 0o600); err != nil {
+		t.Fatalf("write saved-custom-sa.yaml: %v", err)
+	}
+
+	deploymentHasPVCClaim := func(dep map[string]any, wantClaim string) bool {
+		vols, _ := testsupport.YAMLPath(dep, "spec", "template", "spec", "volumes").([]any)
+		for _, raw := range vols {
+			vol, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if testsupport.YAMLPath(vol, "persistentVolumeClaim", "claimName") == wantClaim {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, tc := range []struct {
+		name               string
+		savedFile          string
+		extraSetArgs       []string
+		wantSANameRendered string // "" means ServiceAccount manifest must be omitted
+		wantDepSAName      string
+		wantPVCClaim       string // "" means PVC manifest and Deployment claim must be omitted
+	}{
+		{
+			name:               "bare_saved_default_sa_and_pvc_keeps_both_active",
+			savedFile:          savedDefaultSAAndPVC,
+			wantSANameRendered: "bq-otel-sa",
+			wantDepSAName:      "bq-otel-sa",
+			wantPVCClaim:       "bq-otel-queue",
+		},
+		{
+			name:               "bare_saved_custom_sa_keeps_custom_sa_active",
+			savedFile:          savedCustomSA,
+			wantSANameRendered: "gke-identity",
+			wantDepSAName:      "gke-identity",
+		},
+		{
+			name:               "clearing_only_custom_sa_name_while_create_true_selects_release_sa_not_default",
+			savedFile:          savedCustomSA,
+			extraSetArgs:       []string{"--set", "serviceAccount.name="},
+			wantSANameRendered: "bq-otel-sa",
+			wantDepSAName:      "bq-otel-sa",
+		},
+		{
+			name:               "saved_default_sa_cutover_to_k8s_default",
+			savedFile:          savedDefaultSAAndPVC,
+			extraSetArgs:       []string{"--set", "serviceAccount.create=false", "--set", "serviceAccount.name="},
+			wantSANameRendered: "",
+			wantDepSAName:      "default",
+			wantPVCClaim:       "bq-otel-queue",
+		},
+		{
+			name:               "saved_custom_sa_cutover_to_k8s_default",
+			savedFile:          savedCustomSA,
+			extraSetArgs:       []string{"--set", "serviceAccount.create=false", "--set", "serviceAccount.name="},
+			wantSANameRendered: "",
+			wantDepSAName:      "default",
+		},
+		{
+			name:               "saved_default_sa_cutover_to_replacement_sa",
+			savedFile:          savedDefaultSAAndPVC,
+			extraSetArgs:       []string{"--set", "serviceAccount.create=false", "--set", "serviceAccount.name=replacement-sa"},
+			wantSANameRendered: "",
+			wantDepSAName:      "replacement-sa",
+			wantPVCClaim:       "bq-otel-queue",
+		},
+		{
+			name:               "saved_custom_sa_cutover_to_replacement_sa",
+			savedFile:          savedCustomSA,
+			extraSetArgs:       []string{"--set", "serviceAccount.create=false", "--set", "serviceAccount.name=replacement-sa"},
+			wantSANameRendered: "",
+			wantDepSAName:      "replacement-sa",
+		},
+		{
+			name:               "saved_default_sa_rename_while_create_true",
+			savedFile:          savedDefaultSAAndPVC,
+			extraSetArgs:       []string{"--set", "serviceAccount.create=true", "--set", "serviceAccount.name=new-sa"},
+			wantSANameRendered: "new-sa",
+			wantDepSAName:      "new-sa",
+			wantPVCClaim:       "bq-otel-queue",
+		},
+		{
+			name:               "saved_pvc_cutover_disable_persistence_unmounts_queue",
+			savedFile:          savedDefaultSAAndPVC,
+			extraSetArgs:       []string{"--set", "persistence.enabled=false"},
+			wantSANameRendered: "bq-otel-sa",
+			wantDepSAName:      "bq-otel-sa",
+			wantPVCClaim:       "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			args := append([]string{"template", "bq-otel", chartPath, "--is-upgrade", "-f", tc.savedFile}, tc.extraSetArgs...)
+			stdout, stderr, err := runHelmCLICommand(ctx, t, helmBin, env, args...)
+			if err != nil {
+				t.Fatalf("helm %v failed: %v\nstdout:\n%s\nstderr:\n%s", args, err, stdout, stderr)
+			}
+			docs := parseMultiDocYAML(t, tc.name, stdout)
+			var renderedSA, renderedPVC string
+			var depDoc map[string]any
+			for _, doc := range docs {
+				switch testsupport.YAMLPath(doc, "kind") {
+				case "ServiceAccount":
+					renderedSA, _ = testsupport.YAMLPath(doc, "metadata", "name").(string)
+				case "PersistentVolumeClaim":
+					renderedPVC, _ = testsupport.YAMLPath(doc, "metadata", "name").(string)
+				case "Deployment":
+					depDoc = doc
+				}
+			}
+			if depDoc == nil {
+				t.Fatalf("%s missing Deployment manifest", tc.name)
+			}
+			if renderedSA != tc.wantSANameRendered {
+				t.Fatalf("%s rendered ServiceAccount = %q, want %q", tc.name, renderedSA, tc.wantSANameRendered)
+			}
+			if got := testsupport.YAMLPath(depDoc, "spec", "template", "spec", "serviceAccountName"); got != tc.wantDepSAName {
+				t.Fatalf("%s Deployment serviceAccountName = %v, want %q", tc.name, got, tc.wantDepSAName)
+			}
+			if renderedPVC != tc.wantPVCClaim {
+				t.Fatalf("%s rendered PVC = %q, want %q", tc.name, renderedPVC, tc.wantPVCClaim)
+			}
+			if tc.wantPVCClaim == "" {
+				if deploymentHasPVCClaim(depDoc, "bq-otel-queue") {
+					t.Fatalf("%s Deployment still mounts bq-otel-queue PVC", tc.name)
+				}
+			} else if !deploymentHasPVCClaim(depDoc, tc.wantPVCClaim) {
+				t.Fatalf("%s Deployment missing PVC claim %q", tc.name, tc.wantPVCClaim)
+			}
+		})
+	}
+}
+
+func TestHelmCLIIsUpgradeGuardRendering(t *testing.T) {
+	helmBin, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm not found in PATH")
+	}
+	root := testsupport.RepoRoot(t)
+	chartPath := filepath.Join(root, helmChartDir)
+	privateKubeconfig := writeKubeconfigWithMode(t, "private-kubeconfig-is-upgrade", 0o600)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	stdout, stderr, err := runHelmCLICommand(
+		ctx,
+		t,
+		helmBin,
+		cleanHelmCLIEnv(os.Environ(), privateKubeconfig),
+		"template", "bq-otel", chartPath,
+		"--is-upgrade",
+		"--set", "serviceAccount.create=false",
+		"--set-string", "persistence.enabled=false",
+	)
+	if err != nil {
+		t.Fatalf("helm template --is-upgrade failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	docs := parseMultiDocYAML(t, "helm template --is-upgrade", stdout)
+	if len(docs) == 0 {
+		t.Fatalf("helm template --is-upgrade decoded 0 YAML documents (stderr=%s)", stderr)
+	}
+	sawDeployment := false
+	for _, doc := range docs {
+		switch testsupport.YAMLPath(doc, "kind") {
+		case "PersistentVolumeClaim", "ServiceAccount":
+			t.Fatalf("helm template --is-upgrade unexpectedly rendered %v", testsupport.YAMLPath(doc, "kind"))
+		case "Deployment":
+			sawDeployment = true
+			if got := testsupport.YAMLPath(doc, "spec", "template", "spec", "serviceAccountName"); got != "default" {
+				t.Fatalf("helm template --is-upgrade Deployment serviceAccountName = %v, want default", got)
+			}
+		}
+	}
+	if !sawDeployment {
+		t.Fatal("helm template --is-upgrade missing Deployment manifest")
+	}
 }

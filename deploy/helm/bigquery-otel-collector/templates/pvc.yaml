@@ -32,6 +32,12 @@
 {{- end -}}
 {{- end -}}
 {{- $createClaim := and $persistenceEnabled (not $persistentQueueEnabled) (not $persistence.existingClaim) -}}
+{{- if not $createClaim -}}
+{{- $pvcName := printf "%s-queue" .Release.Name -}}
+{{- if eq (include "bigquery-otel-collector.releaseOwnedUnkeptResource" (dict "root" . "apiVersion" "v1" "kind" "PersistentVolumeClaim" "name" $pvcName)) "true" -}}
+{{- fail (printf "refusing Helm upgrade that would delete release-owned PersistentVolumeClaim %q in namespace %q and destroy any buffered queue records; to keep the PVC, retry `helm upgrade` with your complete values file (-f <values.yaml> with boolean persistence.enabled=true) or `--reuse-values --set persistence.enabled=true` (never a bare single --set, which resets omitted values), or run `kubectl annotate pvc %s -n %s helm.sh/resource-policy=keep` (annotating keep while persistence.enabled is false leaves %q unmounted and disables file_storage, stranding buffered bbolt batches; to keep pods actively mounting an unmanaged %q, also set persistence.enabled=true and persistence.existingClaim=%q; drain %q before cutting over to persistentQueue.enabled=true, which mounts new file-storage-<release>-<ordinal> PVCs); to remove it intentionally, drain buffered queue records and either annotate keep, run `helm upgrade` with your complete target values file (-f <target-values.yaml>) or `--reuse-values --set persistence.enabled=false` (never bare --reuse-values alone, which keeps saved persistence.enabled=true mounted), verify running pods have rolled out without mounting %q, and then run `kubectl delete pvc %s -n %s`, or scale down the workload to unmount before `kubectl delete pvc %s -n %s` and retry with your target values file or `--reuse-values --set persistence.enabled=false` (mounted PVCs remain Terminating due to kubernetes.io/pvc-protection)" $pvcName .Release.Namespace $pvcName .Release.Namespace $pvcName $pvcName $pvcName $pvcName $pvcName $pvcName .Release.Namespace $pvcName .Release.Namespace) -}}
+{{- end -}}
+{{- end -}}
 {{- if and $createClaim (not $persistence.accessModes) -}}
 {{- fail "persistence.accessModes must list at least one access mode (for example ReadWriteOnce) when persistence.enabled is true and persistence.existingClaim is empty" -}}
 {{- end -}}
