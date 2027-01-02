@@ -15,9 +15,9 @@ under "Additional context".
 ## Pre-filing checklist
 
 - [ ] The library tag exists:
-  <https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/releases/tag/v0.2.0>.
+  <https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/releases/tag/v0.3.0>.
 - [ ] The performance envelope exists at the tagged commit:
-  [`docs/benchmarks/v0.1.0-performance-envelope.md`](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/benchmarks/v0.1.0-performance-envelope.md)
+  [`docs/benchmarks/v0.1.0-performance-envelope.md`](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.3.0/docs/benchmarks/v0.1.0-performance-envelope.md)
   (summary already filled in under "Additional context" below).
 - [ ] The live BigQuery workflow (`.github/workflows/live-integration.yml`)
   passes on the tagged commit.
@@ -87,13 +87,13 @@ Use cases:
 - Long-term retention in partitioned tables that the user owns.
 - Analysis of generative AI and agent telemetry. The library ships views over
   GenAI spans; the fixture matrix of the frameworks it was tested with is in
-  [`docs/agent-frameworks.md`](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/agent-frameworks.md).
+  [`docs/agent-frameworks.md`](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.3.0/docs/agent-frameworks.md).
 
 Delivery is at least once. The exporter appends to the default stream, so a
 retried append can store a record twice; read-time deduplication views cover
 that case. Rows that BigQuery rejects can go to a quarantine table instead of
 being dropped. The design is written down in
-[`docs/schema-rationale.md`](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/schema-rationale.md).
+[`docs/schema-rationale.md`](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.3.0/docs/schema-rationale.md).
 
 ### Example configuration for the component
 
@@ -123,7 +123,7 @@ service:
 ```
 
 `project` and `dataset` are required. The full option reference is in the
-[library README](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/README.md#configuration).
+[library README](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.3.0/README.md#configuration).
 
 ### Telemetry data types supported
 
@@ -144,8 +144,8 @@ Traces, logs, and metrics.
   `github.com/open-telemetry/opentelemetry-collector-contrib/exporter/bigqueryexporter`.
 - **Stability target:** `development` for the first two pull requests and
   `alpha` in the last one, as `docs/new-components.md` describes.
-- **Release:** [v0.2.0](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/releases/tag/v0.2.0).
-- **Performance:** In [`docs/benchmarks/v0.1.0-performance-envelope.md`](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/benchmarks/v0.1.0-performance-envelope.md),
+- **Release:** [v0.3.0](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/releases/tag/v0.3.0).
+- **Performance:** In [`docs/benchmarks/v0.1.0-performance-envelope.md`](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.3.0/docs/benchmarks/v0.1.0-performance-envelope.md),
   against the live BigQuery Storage Write API (`US` multi-region,
   `stream_pool_size=4`, `connection_pool_size=4`, `workers=4`,
   `batch_size=500`, `1 KiB` payload), the exporter sustains **`10,404` spans/s**

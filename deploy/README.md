@@ -33,9 +33,9 @@ For a 1-page end-to-end provisioning, deployment, smoke-test, and sizing
 walkthrough, see [`docs/quickstart.md`](../docs/quickstart.md).
 
 Both `deploy/terraform/` and the release-aligned deployment manifests
-(`deploy/helm/bigquery-otel-collector/Chart.yaml` `appVersion: "0.2.0"`,
-`values.yaml` `image.tag: "0.2.0"`, and `deploy/cloudrun/service.yaml`
-`:0.2.0`) target the **`v1.0.0`** BigQuery table contract (`otel_schema_*`
+(`deploy/helm/bigquery-otel-collector/Chart.yaml` `appVersion: "0.3.0"`,
+`values.yaml` `image.tag: "0.3.0"`, and `deploy/cloudrun/service.yaml`
+`:0.3.0`) target the **`v1.0.0`** BigQuery table contract (`otel_schema_*`
 labels `1.0.0/default`) by default (`schema_version = "1.0.0"` in Terraform;
 set `-var="schema_version=1.1.0"` to opt into the additive `v1.1.0` contract
 appending nullable `is_truncated BOOL` to `otel_spans`, `otel_logs`, and
@@ -51,7 +51,7 @@ before pointing collectors at `v1.0.0` tables.
 
 Requires Helm v3.4+ (`>= 3.4.0`).
 
-The chart defaults to `appVersion: "0.2.0"` / `image.tag: "0.2.0"` matching
+The chart defaults to `appVersion: "0.3.0"` / `image.tag: "0.3.0"` matching
 `deploy/terraform/` (`v1.0.0`), or you can override `image.repository` and
 `image.tag` to deploy a custom image built from source.
 
@@ -76,7 +76,7 @@ Helm chart defaults (`deploy/helm/bigquery-otel-collector/values.yaml` and `temp
 
 #### Optional Exporter Parity and Kubernetes HA Values
 
-All optional exporter overrides and Kubernetes HA templates default off (or empty) so fresh installs stay compatible with `Chart.yaml` `appVersion: "0.2.0"` until opted in:
+All optional exporter overrides and Kubernetes HA templates default off (or empty) so fresh installs stay compatible with `Chart.yaml` `appVersion: "0.3.0"` until opted in:
 
 - **Credentials & Sovereign Cloud (`credentials.*`)**: Mount an existing Kubernetes Secret read-only via `credentials.secretName` (`credentials.secretKey`, `credentials.mountPath`, default `/var/run/secrets/gcp`), reference an existing container path via `credentials.file`, or configure `credentials.impersonateServiceAccount` (with optional `credentials.impersonateDelegates`); those three credential sources are mutually exclusive, and inline credential JSON is intentionally omitted from ConfigMap rendering. Optional `credentials.quotaProject`, `credentials.universeDomain`, and `credentials.stsAudience` (`v0.3.0+`) support cross-project billing and Sovereign Cloud / GDCH deployments.
 - **PSC / Private Endpoints & Custom TLS / mTLS (`endpoint.*`)**: Override Storage Write gRPC (`endpoint.url`), BigQuery REST metadata (`endpoint.adminURL`), and GCS offload (`endpoint.storageURL`, `v0.3.0+`), and configure `endpoint.tls.*` (`caSecretName`/`caFile`, `includeSystemCACertsPool`, `clientSecretName`/`certFile`/`keyFile`, `minVersion`, `maxVersion`, `cipherSuites`, `reloadInterval`, `serverNameOverride`). Render-time guards enforce exporter multi-plane scoping (`serverNameOverride` and private-only CA bundles combined with any custom endpoint override require `endpoint.url`, `endpoint.adminURL`, and—when `offload.enabled: true`—`endpoint.storageURL`, unless `includeSystemCACertsPool: true` is set for CA-only overrides) and reject unnormalized or overlapping mount paths.
@@ -89,7 +89,7 @@ All optional exporter overrides and Kubernetes HA templates default off (or empt
 
 ### Cloud Run
 
-Copy the `0.2.0` release image into Artifact Registry (see the `gcrane cp`
+Copy the `0.3.0` release image into Artifact Registry (see the `gcrane cp`
 command in `deploy/cloudrun/service.yaml`) or update
 `spec.template.spec.containers[0].image` to your custom image matching
 `deploy/terraform/` (`v1.0.0`).
@@ -99,7 +99,7 @@ command in `deploy/cloudrun/service.yaml`) or update
 terraform -chdir=deploy/terraform init
 terraform -chdir=deploy/terraform apply -var="project_id=my-project"
 
-# Deploy the collector (after copying or pushing the 0.2.0 image to Artifact Registry)
+# Deploy the collector (after copying or pushing the 0.3.0 image to Artifact Registry)
 gcloud run services replace deploy/cloudrun/service.yaml
 ```
 

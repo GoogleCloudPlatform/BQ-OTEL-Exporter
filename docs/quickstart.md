@@ -1,9 +1,9 @@
-# BigQuery OpenTelemetry Exporter (`v0.2.0`) — Quickstart & Evaluation Guide
+# BigQuery OpenTelemetry Exporter (`v0.3.0`) — Quickstart & Evaluation Guide
 
 Exports OTLP **traces, logs, and metrics** directly to BigQuery over the **Storage Write API default stream** using the frozen **`v1.0.0` table contract** (`otel_spans`, `otel_logs`, `otel_metrics`, optional `otel_quarantine`).
 
 > [!NOTE]
-> Stock `otelcol-contrib` does **not** include this exporter yet. Run the published `v0.2.0` release image `ghcr.io/googlecloudplatform/bq-otel-collector:0.2.0` or build `otelcol-bq` from source via [`example/otelcol-builder.yaml`](../example/otelcol-builder.yaml) (`make collector-check`). This is an open-source project (`github.com/GoogleCloudPlatform/BQ-OTEL-Exporter`), not an officially supported Google Cloud product.
+> Stock `otelcol-contrib` does **not** include this exporter yet. Run the published `v0.3.0` release image `ghcr.io/googlecloudplatform/bq-otel-collector:0.3.0` or build `otelcol-bq` from source via [`example/otelcol-builder.yaml`](../example/otelcol-builder.yaml) (`make collector-check`). This is an open-source project (`github.com/GoogleCloudPlatform/BQ-OTEL-Exporter`), not an officially supported Google Cloud product.
 
 ---
 
@@ -49,7 +49,7 @@ Keep **both** OTLP receivers enabled (**gRPC `:4317`** and **HTTP `:4318`**): Go
     --role=roles/iam.workloadIdentityUser \
     --member="serviceAccount:$GKE_PROJECT.svc.id.goog[<namespace>/<release>-sa]"
   ```
-- **Cloud Run ([`deploy/cloudrun/service.yaml`](../deploy/cloudrun/service.yaml)):** copy `ghcr.io/googlecloudplatform/bq-otel-collector:0.2.0` to Artifact Registry with `gcrane cp`, update `image`, `serviceAccountName`, and `BQ_*` env vars in `deploy/cloudrun/service.yaml`, and deploy via `gcloud run services replace deploy/cloudrun/service.yaml` (listens on HTTP `:4318` by default).
+- **Cloud Run ([`deploy/cloudrun/service.yaml`](../deploy/cloudrun/service.yaml)):** copy `ghcr.io/googlecloudplatform/bq-otel-collector:0.3.0` to Artifact Registry with `gcrane cp`, update `image`, `serviceAccountName`, and `BQ_*` env vars in `deploy/cloudrun/service.yaml`, and deploy via `gcloud run services replace deploy/cloudrun/service.yaml` (listens on HTTP `:4318` by default).
 - **Single host (Docker Compose, [`example/docker-compose.yml`](../example/docker-compose.yml)):**
   ```bash
   export BQ_ADC_PATH="$HOME/.config/gcloud/application_default_credentials.json"
