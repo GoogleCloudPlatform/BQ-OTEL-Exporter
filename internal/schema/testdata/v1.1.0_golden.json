@@ -1135,7 +1135,7 @@
     "otel_spans_as_allspans": "e4a258808092c22caf8d39b2d74f6d28cee06ba212f7b91b3e0a7ba038899ac6",
     "v_error_summary": "e82c351549bf3248baf9634741d130b1f928a16ea9b5066704b34f44ba4cf0e0",
     "v_gen_ai_agent_trajectory": "157b14a4123f93e86b1db43fe27537374c376911ce683121834a7c2120c5f2f0",
-    "v_gen_ai_logs": "19d26701ecbb544fb5d2f91560018050b8cad43bcf20a59e96fb011005e163d9",
+    "v_gen_ai_logs": "5fb42d2d405428dd7be5307b9356be7120bab2f6ea60ef27110249a0290e8220",
     "v_gen_ai_metric_exemplars": "ed382523e885eccc5c730f48b09838183c160940ec0581057b9f1e549c8025d4",
     "v_gen_ai_metrics": "a7b6b4662c39e4a2aa0cf94bdf76b0dc18ac36462701e9cbc0626f375006d993",
     "v_gen_ai_model_costs": "c026ea0ced9c9855833994a546047bbda1564822700f23a426d5eaec2bc96f45",
@@ -1149,7 +1149,7 @@
   },
   "companion_tvf_digests": {
     "tvf_gen_ai_agent_trajectory": "93780c5a8083fc57679dc0ba0cec9e582bad1a3a3cb719b4436a4c5cde2edd37",
-    "tvf_gen_ai_logs": "edf3b1a4a1ccefc8b8a15dd90b2f504c24d3482b58d96b277065fac9f5a82691",
+    "tvf_gen_ai_logs": "0fcd7c8fe4ee195362947e960f2366530e6f61209520d78812143d75a53e4a8e",
     "tvf_gen_ai_metric_exemplars": "1f7a3d3d600a1784b5419e3cb8d98d95f82427625cd548940b322d8681bf350d"
   }
 }

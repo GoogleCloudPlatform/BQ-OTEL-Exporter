@@ -882,8 +882,8 @@ CREATE OR REPLACE VIEW ` + "`%[1]s.%[2]s." + GenAILogsViewName + "`" + ` AS
 // record is numbered in the logs CTE (without insert_id in PARTITION BY so both
 // insert_id IS NULL records and distinct non-null insert_id records at the same
 // timestamp keep distinct ordinals) and the outer QUALIFY selects the latest
-// span (by end_time, start_time, receive_time, then name) without duplicating
-// log rows or inflating token/evaluation aggregates. Keeping timestamp,
+// span (by end_time, start_time, start_time_unix_nano, receive_time, then
+// name) without duplicating log rows or inflating token/evaluation aggregates. Keeping timestamp,
 // service_name, trace_id, span_id, and severity_number in both PARTITION BY
 // clauses preserves BigQuery partition and cluster pushdown (otel_logs clusters
 // by service_name, trace_id, severity_number). The LIKE pattern's percent sign
@@ -980,7 +980,7 @@ LEFT JOIN ` + "`%[1]s.%[2]s.%[4]s_dedup`" + ` AS s
   AND s.start_time BETWEEN TIMESTAMP_SUB(l.timestamp, INTERVAL 24 HOUR) AND TIMESTAMP_ADD(l.timestamp, INTERVAL 1 HOUR)
 QUALIFY ROW_NUMBER() OVER (
   PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number, log_ordinal
-  ORDER BY s.end_time DESC, s.start_time DESC, s.receive_time DESC, s.name ASC
+  ORDER BY s.end_time DESC, s.start_time DESC, s.start_time_unix_nano DESC, s.receive_time DESC, s.name ASC
 ) = 1
 `
 
