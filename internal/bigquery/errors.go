@@ -657,9 +657,10 @@ func IsCredentialURLParseError(err error) bool {
 	return !hasNonAuthStructuredAPIError(err)
 }
 
-// IsTransientPathError reports whether pathErr represents a transient local
-// filesystem condition (deadline exceeded, transient resource/I/O errno, or a
-// concurrent credential-file rotation race) that should remain retryable.
+// IsTransientPathError reports whether pathErr represents a transient
+// filesystem condition (deadline exceeded, transient resource/I/O errno,
+// network-mount disconnection or socket errno, or a concurrent credential-file
+// rotation race) that should remain retryable.
 func IsTransientPathError(pathErr *fs.PathError) bool {
 	if pathErr == nil {
 		return false
@@ -668,7 +669,8 @@ func IsTransientPathError(pathErr *fs.PathError) bool {
 		return true
 	}
 	var pathErrno syscall.Errno
-	if errors.As(pathErr, &pathErrno) && (pathErrno.Timeout() || isTransientPathErrno(pathErrno)) {
+	if errors.As(pathErr, &pathErrno) &&
+		(pathErrno.Timeout() || isTransientPathErrno(pathErrno) || isTransientSocketErrno(pathErrno)) {
 		return true
 	}
 	return pathErr.Err != nil && strings.Contains(strings.ToLower(pathErr.Err.Error()), "file changed while opening")

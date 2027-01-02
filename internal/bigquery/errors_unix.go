@@ -15,6 +15,7 @@ func isTransientSocketErrno(errno syscall.Errno) bool {
 	case syscall.ECONNREFUSED,
 		syscall.ECONNRESET,
 		syscall.ECONNABORTED,
+		syscall.ENOTCONN,
 		syscall.EPIPE,
 		syscall.ENETUNREACH,
 		syscall.EHOSTUNREACH,

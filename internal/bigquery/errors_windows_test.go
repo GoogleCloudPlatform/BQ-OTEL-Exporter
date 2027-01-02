@@ -6,8 +6,10 @@
 package bigquery
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"syscall"
 	"testing"
 
@@ -40,6 +42,7 @@ func TestWindowsTransientAndPermanentErrnos(t *testing.T) {
 		{name: "ERROR_UNEXP_NET_ERR", errno: windows.ERROR_UNEXP_NET_ERR},
 		{name: "ERROR_NETNAME_DELETED", errno: windows.ERROR_NETNAME_DELETED},
 		{name: "ERROR_NET_WRITE_FAULT", errno: windows.ERROR_NET_WRITE_FAULT},
+		{name: "ERROR_NOT_CONNECTED", errno: windows.ERROR_NOT_CONNECTED},
 		{name: "ERROR_WORKING_SET_QUOTA", errno: windows.ERROR_WORKING_SET_QUOTA},
 		{name: "ERROR_COMMITMENT_LIMIT", errno: windows.ERROR_COMMITMENT_LIMIT},
 		{name: "WSAENOBUFS", errno: windows.WSAENOBUFS},
@@ -67,6 +70,8 @@ func TestWindowsTransientAndPermanentErrnos(t *testing.T) {
 		{name: "ERROR_ACCESS_DENIED", errno: windows.ERROR_ACCESS_DENIED},
 		{name: "ERROR_PATH_NOT_FOUND", errno: windows.ERROR_PATH_NOT_FOUND},
 		{name: "ERROR_INVALID_NAME", errno: windows.ERROR_INVALID_NAME},
+		{name: "ERROR_BAD_NETPATH", errno: windows.ERROR_BAD_NETPATH},
+		{name: "ERROR_BAD_NET_NAME", errno: windows.ERROR_BAD_NET_NAME},
 	}
 	for _, tc := range permanentPathErrnos {
 		t.Run("permanent_path_"+tc.name, func(t *testing.T) {
@@ -77,6 +82,9 @@ func TestWindowsTransientAndPermanentErrnos(t *testing.T) {
 				t.Fatalf("IsTransientSocketErrno(%v) = true, want false", tc.errno)
 			}
 			err := &fs.PathError{Op: "open", Path: `C:\otel\bq-sa.json`, Err: tc.errno}
+			if IsTransientPathError(err) {
+				t.Fatalf("IsTransientPathError(%v) = true, want false", err)
+			}
 			if got := ClassifyClientError(err); got != permanentAuth {
 				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", err, got, permanentAuth)
 			}
@@ -90,6 +98,7 @@ func TestWindowsTransientAndPermanentErrnos(t *testing.T) {
 		{name: "WSAECONNREFUSED", errno: windows.WSAECONNREFUSED},
 		{name: "WSAECONNRESET", errno: windows.WSAECONNRESET},
 		{name: "WSAECONNABORTED", errno: windows.WSAECONNABORTED},
+		{name: "WSAENOTCONN", errno: windows.WSAENOTCONN},
 		{name: "WSAENETUNREACH", errno: windows.WSAENETUNREACH},
 		{name: "WSAEHOSTUNREACH", errno: windows.WSAEHOSTUNREACH},
 		{name: "WSAENETDOWN", errno: windows.WSAENETDOWN},
@@ -97,9 +106,13 @@ func TestWindowsTransientAndPermanentErrnos(t *testing.T) {
 		{name: "WSAEADDRNOTAVAIL", errno: windows.WSAEADDRNOTAVAIL},
 		{name: "WSAETIMEDOUT", errno: windows.WSAETIMEDOUT},
 		{name: "WSAEWOULDBLOCK", errno: windows.WSAEWOULDBLOCK},
+		{name: "ERROR_CONNECTION_ABORTED", errno: windows.ERROR_CONNECTION_ABORTED},
+		{name: "ERROR_NETWORK_UNREACHABLE", errno: windows.ERROR_NETWORK_UNREACHABLE},
+		{name: "ERROR_HOST_UNREACHABLE", errno: windows.ERROR_HOST_UNREACHABLE},
 		{name: "syscall_ECONNREFUSED", errno: syscall.ECONNREFUSED},
 		{name: "syscall_ECONNRESET", errno: syscall.ECONNRESET},
 		{name: "syscall_ECONNABORTED", errno: syscall.ECONNABORTED},
+		{name: "syscall_ENOTCONN", errno: syscall.ENOTCONN},
 		{name: "syscall_ENETUNREACH", errno: syscall.ENETUNREACH},
 		{name: "syscall_EHOSTUNREACH", errno: syscall.EHOSTUNREACH},
 		{name: "syscall_ENETDOWN", errno: syscall.ENETDOWN},
@@ -119,6 +132,48 @@ func TestWindowsTransientAndPermanentErrnos(t *testing.T) {
 			if got := ClassifyClientError(err); got != retryableConnection {
 				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", err, got, retryableConnection)
 			}
+			pathErr := &fs.PathError{Op: "open", Path: `\\fileserver\share\bq-sa.json`, Err: tc.errno}
+			if !IsTransientPathError(pathErr) {
+				t.Fatalf("IsTransientPathError(%v) = false, want true", pathErr)
+			}
+			if got := ClassifyClientError(pathErr); got != retryableUnavailable {
+				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", pathErr, got, retryableUnavailable)
+			}
 		})
 	}
+
+	t.Run("windows_netmount_wrapped_and_joined_disconnect_retryable", func(t *testing.T) {
+		permNotFound := &fs.PathError{Op: "open", Path: `C:\otel\missing.json`, Err: windows.ERROR_FILE_NOT_FOUND}
+		for _, tc := range []struct {
+			name  string
+			errno syscall.Errno
+		}{
+			{name: "WSAENOTCONN", errno: windows.WSAENOTCONN},
+			{name: "WSAEHOSTUNREACH", errno: windows.WSAEHOSTUNREACH},
+			{name: "WSAECONNRESET", errno: windows.WSAECONNRESET},
+			{name: "ERROR_NOT_CONNECTED", errno: windows.ERROR_NOT_CONNECTED},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				pathErr := &fs.PathError{
+					Op:   "read",
+					Path: `\\fileserver\share\bq-sa.json`,
+					Err:  os.NewSyscallError("ReadFile", tc.errno),
+				}
+				if !IsTransientPathError(pathErr) {
+					t.Fatalf("IsTransientPathError(%v) = false, want true", pathErr)
+				}
+				if got := ClassifyClientError(pathErr); got != retryableUnavailable {
+					t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", pathErr, got, retryableUnavailable)
+				}
+				for _, joined := range []error{
+					errors.Join(permNotFound, pathErr),
+					errors.Join(pathErr, permNotFound),
+				} {
+					if got := ClassifyClientError(joined); got != retryableUnavailable {
+						t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", joined, got, retryableUnavailable)
+					}
+				}
+			})
+		}
+	})
 }

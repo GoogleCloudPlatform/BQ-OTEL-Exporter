@@ -180,6 +180,108 @@ func TestClassifyDestinationPrepareErrorUnixErrnos(t *testing.T) {
 			wantLabel: bqi.LabelUnavailable,
 		},
 		{
+			name: "fs_path_error_enotconn_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/mnt/nfs/bq-sa.json",
+				Err:  syscall.ENOTCONN,
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_ehostunreach_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/mnt/nfs/bq-sa.json",
+				Err:  syscall.EHOSTUNREACH,
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_econnreset_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "read",
+				Path: "/mnt/nfs/bq-sa.json",
+				Err:  syscall.ECONNRESET,
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_wrapped_syscall_error_enotconn_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "read",
+				Path: "/mnt/nfs/bq-sa.json",
+				Err:  os.NewSyscallError("read", syscall.ENOTCONN),
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_wrapped_syscall_error_ehostunreach_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "read",
+				Path: "/mnt/nfs/bq-sa.json",
+				Err:  os.NewSyscallError("read", syscall.EHOSTUNREACH),
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "fs_path_error_wrapped_syscall_error_econnreset_stays_retryable_unavailable",
+			err: &fs.PathError{
+				Op:   "read",
+				Path: "/mnt/nfs/bq-sa.json",
+				Err:  os.NewSyscallError("read", syscall.ECONNRESET),
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "url_error_wrapped_fs_path_error_enotconn_stays_retryable_unavailable",
+			err: &url.Error{
+				Op:  "Post",
+				URL: "https://oauth2.googleapis.com/token",
+				Err: fmt.Errorf("reading credentials file: %w", &fs.PathError{
+					Op:   "open",
+					Path: "/mnt/nfs/bq-sa.json",
+					Err:  syscall.ENOTCONN,
+				}),
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "url_error_wrapped_fs_path_error_ehostunreach_stays_retryable_unavailable",
+			err: &url.Error{
+				Op:  "Post",
+				URL: "https://oauth2.googleapis.com/token",
+				Err: fmt.Errorf("reading credentials file: %w", &fs.PathError{
+					Op:   "open",
+					Path: "/mnt/nfs/bq-sa.json",
+					Err:  syscall.EHOSTUNREACH,
+				}),
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "url_error_wrapped_fs_path_error_econnreset_stays_retryable_unavailable",
+			err: &url.Error{
+				Op:  "Post",
+				URL: "https://oauth2.googleapis.com/token",
+				Err: fmt.Errorf("reading credentials file: %w", &fs.PathError{
+					Op:   "read",
+					Path: "/mnt/nfs/bq-sa.json",
+					Err:  syscall.ECONNRESET,
+				}),
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
 			name: "url_error_wrapped_fs_path_error_emfile_stays_retryable_unavailable",
 			err: &url.Error{
 				Op:  "Post",
@@ -258,6 +360,12 @@ func TestClassifyDestinationPrepareErrorUnixErrnos(t *testing.T) {
 			wantLabel: bqi.LabelConnection,
 		},
 		{
+			name:      "transient_socket_errno_enotconn_stays_retryable_connection",
+			err:       fmt.Errorf("socket read: %w", syscall.ENOTCONN),
+			wantPerm:  false,
+			wantLabel: bqi.LabelConnection,
+		},
+		{
 			name:      "non_transient_bare_errno_enoent_not_connection",
 			err:       fmt.Errorf("unexpected syscall error: %w", syscall.ENOENT),
 			wantPerm:  false,
@@ -276,6 +384,60 @@ func TestClassifyDestinationPrepareErrorUnixErrnos(t *testing.T) {
 			name: "errors_join_fs_path_emfile_and_enoent_transient_dominates",
 			err: errors.Join(
 				&fs.PathError{Op: "open", Path: "/etc/otel/bq-sa.json", Err: syscall.EMFILE},
+				&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: syscall.ENOENT},
+			),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "errors_join_fs_path_enoent_and_enotconn_transient_dominates",
+			err: errors.Join(
+				&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: syscall.ENOENT},
+				&fs.PathError{Op: "open", Path: "/mnt/nfs/bq-sa.json", Err: syscall.ENOTCONN},
+			),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "errors_join_fs_path_enotconn_and_enoent_transient_dominates",
+			err: errors.Join(
+				&fs.PathError{Op: "open", Path: "/mnt/nfs/bq-sa.json", Err: syscall.ENOTCONN},
+				&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: syscall.ENOENT},
+			),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "errors_join_fs_path_enoent_and_ehostunreach_transient_dominates",
+			err: errors.Join(
+				&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: syscall.ENOENT},
+				&fs.PathError{Op: "open", Path: "/mnt/nfs/bq-sa.json", Err: syscall.EHOSTUNREACH},
+			),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "errors_join_fs_path_ehostunreach_and_enoent_transient_dominates",
+			err: errors.Join(
+				&fs.PathError{Op: "open", Path: "/mnt/nfs/bq-sa.json", Err: syscall.EHOSTUNREACH},
+				&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: syscall.ENOENT},
+			),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "errors_join_fs_path_enoent_and_econnreset_transient_dominates",
+			err: errors.Join(
+				&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: syscall.ENOENT},
+				&fs.PathError{Op: "read", Path: "/mnt/nfs/bq-sa.json", Err: syscall.ECONNRESET},
+			),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "errors_join_fs_path_econnreset_and_enoent_transient_dominates",
+			err: errors.Join(
+				&fs.PathError{Op: "read", Path: "/mnt/nfs/bq-sa.json", Err: syscall.ECONNRESET},
 				&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: syscall.ENOENT},
 			),
 			wantPerm:  false,
@@ -331,71 +493,86 @@ func TestClassifyDestinationPrepareErrorUnixErrnos(t *testing.T) {
 }
 
 func TestDynamicRoutingPrepareUnixEMFILERecovery(t *testing.T) {
-	origAdmin := newDestinationAdmin
-	t.Cleanup(func() { newDestinationAdmin = origAdmin })
-
-	dest := bqi.DestinationKey{
-		Project: "tenant-a-proj",
-		Dataset: "otel_a",
-		Table:   "spans_a",
+	recoveryCases := []struct {
+		name  string
+		path  string
+		errno syscall.Errno
+	}{
+		{name: "EMFILE", path: "/etc/otel/bq-sa.json", errno: syscall.EMFILE},
+		{name: "ENOTCONN", path: "/mnt/nfs/bq-sa.json", errno: syscall.ENOTCONN},
+		{name: "EHOSTUNREACH", path: "/mnt/nfs/bq-sa.json", errno: syscall.EHOSTUNREACH},
+		{name: "ECONNRESET", path: "/mnt/nfs/bq-sa.json", errno: syscall.ECONNRESET},
 	}
 
-	cfg := routingTestConfig(false, false)
-	require.NoError(t, cfg.Validate())
+	for _, tc := range recoveryCases {
+		t.Run(tc.name, func(t *testing.T) {
+			origAdmin := newDestinationAdmin
+			t.Cleanup(func() { newDestinationAdmin = origAdmin })
 
-	exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
-	require.NoError(t, err)
-	enc, err := protoenc.New(exp.schema)
-	require.NoError(t, err)
-	exp.enc = enc
-	exp.router = newFakeSignalRouter()
-	exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-	t.Cleanup(func() {
-		exp.lifetimeCancel()
-		exp.destPrepareWG.Wait()
-	})
+			dest := bqi.DestinationKey{
+				Project: "tenant-a-proj",
+				Dataset: "otel_a",
+				Table:   "spans_a",
+			}
 
-	router := exp.router.(*fakeSignalRouter)
-	validMD, _, mdErr := exp.destinationMetadata()
-	require.NoError(t, mdErr)
+			cfg := routingTestConfig(false, false)
+			require.NoError(t, cfg.Validate())
 
-	var adminCalls atomic.Int32
-	newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
-		if adminCalls.Add(1) == 1 {
-			return nil, fmt.Errorf("reading credentials file: %w", &fs.PathError{
-				Op:   "open",
-				Path: "/etc/otel/bq-sa.json",
-				Err:  syscall.EMFILE,
+			exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+			require.NoError(t, err)
+			enc, err := protoenc.New(exp.schema)
+			require.NoError(t, err)
+			exp.enc = enc
+			exp.router = newFakeSignalRouter()
+			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+			t.Cleanup(func() {
+				exp.lifetimeCancel()
+				exp.destPrepareWG.Wait()
 			})
-		}
-		return &routingFakeAdmin{
-			key: project + "." + dataset,
-			onTableMetadata: func(string) (*bq.TableMetadata, error) {
-				return validMD, nil
-			},
-		}, nil
+
+			router := exp.router.(*fakeSignalRouter)
+			validMD, _, mdErr := exp.destinationMetadata()
+			require.NoError(t, mdErr)
+
+			var adminCalls atomic.Int32
+			newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+				if adminCalls.Add(1) == 1 {
+					return nil, fmt.Errorf("reading credentials file: %w", &fs.PathError{
+						Op:   "open",
+						Path: tc.path,
+						Err:  tc.errno,
+					})
+				}
+				return &routingFakeAdmin{
+					key: project + "." + dataset,
+					onTableMetadata: func(string) (*bq.TableMetadata, error) {
+						return validMD, nil
+					},
+				}, nil
+			}
+
+			err1 := exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
+			require.Error(t, err1)
+			assert.False(t, consumererror.IsPermanent(err1), "transient %s must remain retryable and not drop batch: %v", tc.name, err1)
+			perm, label := classifyDestinationPrepareError(err1)
+			assert.False(t, perm, "%s prepare error must not be permanent: %v", tc.name, err1)
+			assert.Equal(t, bqi.LabelUnavailable, label)
+
+			exp.destReadyMu.Lock()
+			_, cached := exp.destNegCache[dest]
+			exp.destReadyMu.Unlock()
+			require.False(t, cached, "transient %s must not poison destNegCache", tc.name)
+
+			require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 2)))
+			assert.Equal(t, int32(2), adminCalls.Load(), "next batch must retry destination preparation and succeed for %s", tc.name)
+
+			exp.destReadyMu.Lock()
+			ready := exp.destReady[dest]
+			exp.destReadyMu.Unlock()
+			assert.True(t, ready)
+
+			assert.Equal(t, 1, router.batchCount(dest), "recovered batch must append rows")
+			assert.Equal(t, 1, router.rowCount(dest), "recovered batch must deliver 1 span row")
+		})
 	}
-
-	err1 := exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
-	require.Error(t, err1)
-	assert.False(t, consumererror.IsPermanent(err1), "transient EMFILE must remain retryable and not drop batch: %v", err1)
-	perm, label := classifyDestinationPrepareError(err1)
-	assert.False(t, perm, "EMFILE prepare error must not be permanent: %v", err1)
-	assert.Equal(t, bqi.LabelUnavailable, label)
-
-	exp.destReadyMu.Lock()
-	_, cached := exp.destNegCache[dest]
-	exp.destReadyMu.Unlock()
-	require.False(t, cached, "transient EMFILE must not poison destNegCache")
-
-	require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 2)))
-	assert.Equal(t, int32(2), adminCalls.Load(), "next batch must retry destination preparation and succeed")
-
-	exp.destReadyMu.Lock()
-	ready := exp.destReady[dest]
-	exp.destReadyMu.Unlock()
-	assert.True(t, ready)
-
-	assert.Equal(t, 1, router.batchCount(dest), "recovered batch must append rows")
-	assert.Equal(t, 1, router.rowCount(dest), "recovered batch must deliver 1 span row")
 }
