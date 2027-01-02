@@ -41,10 +41,11 @@ const (
 )
 
 var (
-	reconcileProjectIDPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
-	reconcileTableIDPattern    = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
-	offloadedBodyDigestPattern = regexp.MustCompile(`^<offloaded:[^>]*/([0-9a-f]{64})(?:\.[A-Za-z0-9]+)?>$`)
-	reconcileQueryTimeout      = 10 * time.Minute
+	reconcileProjectIDPattern       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
+	reconcileTableIDPattern         = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+	offloadedBodyDigestPattern      = regexp.MustCompile(`^<offloaded:[^>]*/([0-9a-f]{64})(?:\.[A-Za-z0-9]+)?>$`)
+	reconcileQueryTimeout           = 10 * time.Minute
+	reconcileDatasetMetadataTimeout = 15 * time.Second
 )
 
 // BQTableReconciliation captures row-count and sampled payload checksum
@@ -79,6 +80,7 @@ type BQReconciliationSummary struct {
 	RSSDriftPct             *float64                `json:"rss_drift_pct,omitempty"`
 	UnresolvedResults       *int64                  `json:"unresolved_results,omitempty"`
 	Failures                []string                `json:"failures,omitempty"`
+	discoveredLocation      string
 }
 
 type reconcileSample struct {
@@ -1010,6 +1012,7 @@ type bqReconcileSignalInput struct {
 	UnresolvedResults       *int64
 	CollectorEndpoint       *bigqueryexporter.EndpointConfig
 	CollectorCredentials    *bigqueryexporter.CredentialsConfig
+	CollectorLocation       string
 }
 
 func dedupViewNameForSignal(signal, baseTable string) string {
@@ -1319,19 +1322,20 @@ func reconcileBigQueryREST(ctx context.Context, cfg RunnerConfig, inputs []bqRec
 	}
 
 	var (
-		adminURL string
-		creds    *bigqueryexporter.CredentialsConfig
+		epOverride *bigqueryexporter.EndpointConfig
+		creds      *bigqueryexporter.CredentialsConfig
 	)
 	for _, in := range inputs {
-		if in.CollectorEndpoint != nil && in.CollectorEndpoint.AdminURL != "" {
-			adminURL = in.CollectorEndpoint.AdminURL
+		if in.CollectorEndpoint != nil {
+			epCopy := *in.CollectorEndpoint
+			epOverride = &epCopy
 		}
 		if in.CollectorCredentials != nil {
 			creds = in.CollectorCredentials
 		}
 	}
 
-	opts, closeOpts, err := buildLiveRESTClientOptions(ctx, cfg, adminURL, creds)
+	opts, closeOpts, err := buildLiveRESTClientOptionsWithEndpoint(ctx, cfg, epOverride, creds)
 	if err != nil {
 		return nil, err
 	}
@@ -1343,12 +1347,39 @@ func reconcileBigQueryREST(ctx context.Context, cfg RunnerConfig, inputs []bqRec
 	}
 	defer closeClient()
 
+	queryLocation := strings.TrimSpace(cfg.Location)
+	if queryLocation == "" {
+		queryLocation = strings.TrimSpace(cfg.ephemeralDatasetLocation)
+	}
+	if queryLocation == "" {
+		mdCtx, mdCancel := context.WithTimeout(ctx, reconcileDatasetMetadataTimeout)
+		md, mdErr := client.Dataset(cfg.DatasetID).Metadata(mdCtx)
+		mdCancel()
+		if mdErr == nil && md != nil {
+			queryLocation = strings.TrimSpace(md.Location)
+		} else if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	if queryLocation == "" {
+		for _, in := range inputs {
+			if loc := strings.TrimSpace(in.CollectorLocation); loc != "" {
+				queryLocation = loc
+				break
+			}
+		}
+	}
+	if queryLocation == "" {
+		queryLocation = strings.TrimSpace(cfg.collectorLocation)
+	}
+
 	summary := &BQReconciliationSummary{
-		Enabled:   true,
-		Source:    "bigquery",
-		ProjectID: cfg.ProjectID,
-		DatasetID: cfg.DatasetID,
-		Tables:    make([]BQTableReconciliation, 0, len(inputs)+1),
+		Enabled:            true,
+		Source:             "bigquery",
+		ProjectID:          cfg.ProjectID,
+		DatasetID:          cfg.DatasetID,
+		Tables:             make([]BQTableReconciliation, 0, len(inputs)+1),
+		discoveredLocation: queryLocation,
 	}
 
 	var (
@@ -1376,7 +1407,7 @@ func reconcileBigQueryREST(ctx context.Context, cfg RunnerConfig, inputs []bqRec
 
 		expectedDedup := max(int64(0), in.ExpectedAdmittedRows-in.ExpectedQuarantinedRows)
 		countSQL := buildDedupRowCountSQL(cfg.ProjectID, cfg.DatasetID, dedupView, in.Signal)
-		observedDedup, qErr := runBQCountQuery(ctx, client, cfg.Location, countSQL, []bigquery.QueryParameter{
+		observedDedup, qErr := runBQCountQuery(ctx, client, queryLocation, countSQL, []bigquery.QueryParameter{
 			{Name: "window_start", Value: sigWinStart.UTC()},
 			{Name: "window_end", Value: sigWinEnd.UTC()},
 		})
@@ -1402,7 +1433,7 @@ func reconcileBigQueryREST(ctx context.Context, cfg RunnerConfig, inputs []bqRec
 				keys[i] = s.Key
 			}
 			csumSQL := buildDedupSampleChecksumsSQL(cfg.ProjectID, cfg.DatasetID, dedupView, in.Signal)
-			gotChecksums, cErr := runBQSampleChecksumQuery(ctx, client, cfg.Location, csumSQL, sigWinStart, sigWinEnd, keys)
+			gotChecksums, cErr := runBQSampleChecksumQuery(ctx, client, queryLocation, csumSQL, sigWinStart, sigWinEnd, keys)
 			if cErr != nil {
 				return nil, fmt.Errorf("reconciling %s sampled checksums: %w", dedupView, cErr)
 			}
@@ -1431,7 +1462,7 @@ func reconcileBigQueryREST(ctx context.Context, cfg RunnerConfig, inputs []bqRec
 		// quarantined), fail closed on 404 or any query error.
 		var observedSigQuarantine int64
 		qCountSQL := buildQuarantineRowCountSQL(cfg.ProjectID, cfg.DatasetID, qTbl)
-		obsQ, qCountErr := runBQCountQuery(ctx, client, cfg.Location, qCountSQL, []bigquery.QueryParameter{
+		obsQ, qCountErr := runBQCountQuery(ctx, client, queryLocation, qCountSQL, []bigquery.QueryParameter{
 			{Name: "window_start", Value: quarantineWindowStart.UTC()},
 			{Name: "window_end", Value: quarantineWindowEnd.UTC()},
 			{Name: "signal", Value: quarantineSignalValue(in.Signal)},

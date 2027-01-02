@@ -138,7 +138,7 @@ LEFT JOIN (
   AND s.start_time BETWEEN TIMESTAMP_SUB(l.timestamp, INTERVAL 24 HOUR) AND TIMESTAMP_ADD(l.timestamp, INTERVAL 1 HOUR)
 QUALIFY ROW_NUMBER() OVER (
   PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number, log_ordinal
-  ORDER BY s.end_time DESC, s.start_time DESC, s.receive_time DESC, s.name ASC
+  ORDER BY s.end_time DESC, s.start_time DESC, s.start_time_unix_nano DESC, s.receive_time DESC, s.name ASC
 ) = 1
 `
 

@@ -796,6 +796,45 @@ func TestGenAILogsSpanCanonicalizationAndDistinctLogPreservation(t *testing.T) {
 		})
 	})
 
+	t.Run("single_log_start_time_unix_nano_desc_tiebreak", func(t *testing.T) {
+		// Two same-name spans share identical microsecond end_time, start_time,
+		// and receive_time, surviving otel_spans_dedup only because
+		// start_time_unix_nano differs at sub-microsecond precision (+200ns vs
+		// +800ns). Verify both input orders deterministically select the later
+		// start_time_unix_nano span.
+		earlierNano := makeSpan("invoke_agent.same", t0.Add(200*time.Nanosecond), t0.Add(4*time.Second), t0.Add(5*time.Second), "earlier-nano-agent", "earlier-nano-tool")
+		laterNano := makeSpan("invoke_agent.same", t0.Add(800*time.Nanosecond), t0.Add(4*time.Second), t0.Add(5*time.Second), "later-nano-agent", "later-nano-tool")
+		if earlierNano["start_time"] != laterNano["start_time"] {
+			t.Fatalf("test setup error: microsecond start_time differs (%v vs %v)", earlierNano["start_time"], laterNano["start_time"])
+		}
+		if earlierNano["start_time_unix_nano"] == laterNano["start_time_unix_nano"] {
+			t.Fatalf("test setup error: start_time_unix_nano must differ")
+		}
+		rawLogs := []map[string]any{
+			makeLog(logAt, logAt.Add(time.Second), "id1:nano-tie", 750, 0.85),
+		}
+		for _, order := range []struct {
+			name  string
+			spans []map[string]any
+		}{
+			{name: "earlier_first", spans: []map[string]any{earlierNano, laterNano}},
+			{name: "later_first", spans: []map[string]any{laterNano, earlierNano}},
+		} {
+			t.Run(order.name, func(t *testing.T) {
+				checkBoth(t, rawLogs, order.spans, func(t *testing.T, surface string, rows []map[string]any) {
+					if len(rows) != 1 {
+						t.Fatalf("%s rows = %d, want 1", surface, len(rows))
+					}
+					requireCols(t, surface+" start_time_unix_nano DESC winner", rows[0], map[string]any{
+						"gen_ai_agent_name":                    "later-nano-agent",
+						"gen_ai_tool_name":                     "later-nano-tool",
+						"gen_ai_usage_cache_read_input_tokens": int64(750),
+					})
+				})
+			})
+		}
+	})
+
 	t.Run("two_null_insert_id_logs_at_same_timestamp_preserved", func(t *testing.T) {
 		rawLogs := []map[string]any{
 			makeLog(logAt, logAt.Add(time.Second), nil, 400, 0.7),

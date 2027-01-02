@@ -114,7 +114,18 @@ func rewriteBigQueryExporterMapWithLookup(bq map[string]any, exporterID, signal 
 	}
 	bq["project"] = cfg.ProjectID
 	bq["dataset"] = cfg.DatasetID
-	bq["location"] = cfg.Location
+	if cfg.Location != "" {
+		bq["location"] = cfg.Location
+		meta.effectiveLocation = strings.TrimSpace(cfg.Location)
+	} else if rawLoc, exists := bq["location"]; exists && rawLoc != nil {
+		resolvedLocAny, resErr := resolveCollectorEnvYAMLValueWithOptions(rawLoc, exporterPath+".location", lookupEnv, true)
+		if resErr != nil {
+			return resErr
+		}
+		if locStr, ok := resolvedLocAny.(string); ok {
+			meta.effectiveLocation = strings.TrimSpace(locStr)
+		}
+	}
 
 	sigMap, err := ensureInlineYAMLSubmap(bq, signal, exporterPath+"."+signal)
 	if err != nil {
@@ -433,13 +444,39 @@ func rewriteBigQueryExporterMapWithLookup(bq map[string]any, exporterID, signal 
 				rawEP.StorageURL = s
 			}
 			meta.rawCredentialSecrets = append(meta.rawCredentialSecrets, diagredact.CollectEndpointURLSecrets(rawEP)...)
+			collectEndpointTLSSecrets := func(rawTLS any) {
+				normTLS, normErr := normalizeNestedMapsToStringKeys(rawTLS)
+				if normErr != nil {
+					return
+				}
+				tlsMap, ok := normTLS.(map[string]any)
+				if !ok || tlsMap == nil {
+					return
+				}
+				for _, k := range []string{"key_pem", "key_file"} {
+					if s, ok := tlsMap[k].(string); ok && s != "" {
+						meta.rawCredentialSecrets = append(meta.rawCredentialSecrets, s)
+					}
+				}
+				if rawTPM, hasTPM := tlsMap["tpm"]; hasTPM && rawTPM != nil {
+					if tpmMap, ok := rawTPM.(map[string]any); ok && tpmMap != nil {
+						for _, k := range []string{"auth", "owner_auth"} {
+							if s, ok := tpmMap[k].(string); ok && s != "" {
+								meta.rawCredentialSecrets = append(meta.rawCredentialSecrets, s)
+							}
+						}
+					}
+				}
+			}
+			collectEndpointTLSSecrets(epMap["tls"])
 			resolvedEPAny, resErr := resolveCollectorEnvYAMLValueWithOptions(epMap, exporterPath+".endpoint", lookupEnv, true)
 			if resErr != nil {
 				return resErr
 			}
 			resolvedEPMap, _ := resolvedEPAny.(map[string]any)
 			if resolvedEPMap != nil {
-				if err := decodeCollectorEndpointMap(exporterID, exporterPath, resolvedEPMap, &defaultExpCfg.Endpoint, meta.activeExporterBodyEnvSourced); err != nil {
+				collectEndpointTLSSecrets(resolvedEPMap["tls"])
+				if err := decodeCollectorEndpointMap(exporterID, exporterPath, epMap, resolvedEPMap, &defaultExpCfg.Endpoint, meta.activeExporterBodyEnvSourced); err != nil {
 					return err
 				}
 			}
@@ -2299,8 +2336,23 @@ func validateCollectorPreflightConfigWithMeta(cfg RunnerConfig, signal string) (
 		expCfg.TimeoutSettings.Timeout = cfg.CallTimeout
 	}
 	if err := confmap.Validate(expCfg); err != nil {
-		return emptyMeta, fmt.Errorf("validating exporter config: %w", scrubInterpolatedErrorWithScopeAndForceLookup(nil, bqForDecode, resolvedBQMap, err, meta.activeExporterBodyEnvSourced, lookupEnv))
+		rawForValidateScrub := bqForDecode
+		resolvedForValidateScrub := resolvedBQMap
+		if cfg.CollectorAllowLive {
+			if rawEndpoint, hasEndpoint := bqMap["endpoint"]; hasEndpoint && rawEndpoint != nil {
+				if resolvedEPAny, epResErr := resolveCollectorEnvYAMLValueWithOptions(rawEndpoint, "exporters."+diagExporterID+".endpoint", lookupEnv, true); epResErr == nil {
+					if normEP, epNormErr := normalizeNestedMapsToStringKeys(resolvedEPAny); epNormErr == nil {
+						rawForValidateScrub = maps.Clone(bqForDecode)
+						rawForValidateScrub["endpoint"] = rawEndpoint
+						resolvedForValidateScrub = maps.Clone(resolvedBQMap)
+						resolvedForValidateScrub["endpoint"] = normEP
+					}
+				}
+			}
+		}
+		return emptyMeta, fmt.Errorf("validating exporter config: %w", scrubInterpolatedErrorWithScopeAndForceLookup(nil, rawForValidateScrub, resolvedForValidateScrub, err, meta.activeExporterBodyEnvSourced, lookupEnv))
 	}
+	meta.effectiveLocation = strings.TrimSpace(expCfg.Location)
 	meta.effectiveKMSKeyName = strings.TrimSpace(expCfg.KMSKeyName)
 	meta.effectiveLabels = maps.Clone(expCfg.Labels)
 	meta.effectiveLimits = expCfg.Limits
