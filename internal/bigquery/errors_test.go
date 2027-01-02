@@ -2072,6 +2072,316 @@ func TestIsPermanentCredentialConfigMessageGo127DotFields(t *testing.T) {
 	}
 }
 
+func TestIsTransientPathErrorMultiErrorAndBoundaryGuards(t *testing.T) {
+	permErr := errors.New("no such file or directory")
+	fileChangedErr := errors.New("file changed while opening")
+
+	cyclicSingle := &cyclicTestErr{}
+	cyclicSingle.next = cyclicSingle
+
+	cyclicMulti := &cyclicMultiTestErr{perm: permErr}
+	cyclicMulti.self = cyclicMulti
+
+	manyPermanent := make([]error, 65)
+	for i := range manyPermanent {
+		manyPermanent[i] = permErr
+	}
+
+	var (
+		typedNilSyscall *os.SyscallError
+		typedNilPath    *fs.PathError
+		typedNilURL     *url.Error
+	)
+
+	cases := []struct {
+		name string
+		err  *fs.PathError
+		want bool
+	}{
+		{
+			name: "nil_path_error",
+			err:  nil,
+			want: false,
+		},
+		{
+			name: "nil_inner_err",
+			err:  &fs.PathError{Op: "open", Path: "/etc/otel/bq-sa.json", Err: nil},
+			want: false,
+		},
+		{
+			name: "typed_nil_inner_err",
+			err:  &fs.PathError{Op: "open", Path: "/etc/otel/bq-sa.json", Err: typedNilSyscall},
+			want: false,
+		},
+		{
+			name: "joined_only_typed_nil_path_error",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  errors.Join(typedNilPath),
+			},
+			want: false,
+		},
+		{
+			name: "joined_only_multiple_typed_nils",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  errors.Join(typedNilSyscall, typedNilURL),
+			},
+			want: false,
+		},
+		{
+			name: "nested_path_with_spoofed_path_and_typed_nil_tail",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err: &fs.PathError{
+					Op:   "open",
+					Path: "/tmp/file changed while opening/creds.json",
+					Err:  typedNilSyscall,
+				},
+			},
+			want: false,
+		},
+		{
+			name: "multi_wrap_fmt_errorf_file_changed_outer_prefix",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  fmt.Errorf("file changed while opening: %w; %w", errors.New("stat1"), errors.New("stat2")),
+			},
+			want: true,
+		},
+		{
+			name: "multi_wrap_fmt_errorf_spoofed_nested_path_stays_false",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err: fmt.Errorf(
+					"outer: %w; %w",
+					&fs.PathError{Op: "open", Path: "/tmp/file changed while opening/creds.json", Err: permErr},
+					errors.New("permission denied"),
+				),
+			},
+			want: false,
+		},
+		{
+			name: "deep_url_syscall_nested_spoofed_path_stays_false",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err: &url.Error{
+					Op:  "Get",
+					URL: "https://oauth2.googleapis.com/token",
+					Err: &os.SyscallError{
+						Syscall: "open",
+						Err: &fs.PathError{
+							Op:   "open",
+							Path: "/etc/otel/inner.json",
+							Err: &fs.PathError{
+								Op:   "open",
+								Path: "/tmp/file changed while opening/creds.json",
+								Err:  permErr,
+							},
+						},
+					},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "joined_perm_then_deadline_exceeded",
+			err: &fs.PathError{
+				Op:   "read",
+				Path: "/mnt/nfs/bq-sa.json",
+				Err:  errors.Join(permErr, os.ErrDeadlineExceeded),
+			},
+			want: true,
+		},
+		{
+			name: "joined_deadline_exceeded_then_perm",
+			err: &fs.PathError{
+				Op:   "read",
+				Path: "/mnt/nfs/bq-sa.json",
+				Err:  errors.Join(os.ErrDeadlineExceeded, permErr),
+			},
+			want: true,
+		},
+		{
+			name: "joined_perm_then_file_changed",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  errors.Join(permErr, fileChangedErr),
+			},
+			want: true,
+		},
+		{
+			name: "joined_file_changed_then_perm",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  errors.Join(fileChangedErr, permErr),
+			},
+			want: true,
+		},
+		{
+			name: "joined_nested_path_perm_then_deadline_exceeded",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/outer.json",
+				Err: errors.Join(
+					&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: permErr},
+					&fs.PathError{Op: "read", Path: "/mnt/nfs/bq-sa.json", Err: os.ErrDeadlineExceeded},
+				),
+			},
+			want: true,
+		},
+		{
+			name: "joined_nested_path_deadline_exceeded_then_perm",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/outer.json",
+				Err: errors.Join(
+					&fs.PathError{Op: "read", Path: "/mnt/nfs/bq-sa.json", Err: os.ErrDeadlineExceeded},
+					&fs.PathError{Op: "open", Path: "/bad/creds.json", Err: permErr},
+				),
+			},
+			want: true,
+		},
+		{
+			name: "nested_path_with_file_changed_in_path_stays_false",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/outer.json",
+				Err: &fs.PathError{
+					Op:   "open",
+					Path: "/tmp/file changed while opening/creds.json",
+					Err:  permErr,
+				},
+			},
+			want: false,
+		},
+		{
+			name: "wrapped_nested_path_with_file_changed_in_path_stays_false",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/outer.json",
+				Err: fmt.Errorf("reading credentials: %w", &fs.PathError{
+					Op:   "open",
+					Path: "/tmp/file changed while opening/creds.json",
+					Err:  permErr,
+				}),
+			},
+			want: false,
+		},
+		{
+			name: "nested_path_with_file_changed_in_inner_err_is_true",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/outer.json",
+				Err: &fs.PathError{
+					Op:   "open",
+					Path: "/etc/otel/creds.json",
+					Err:  fileChangedErr,
+				},
+			},
+			want: true,
+		},
+		{
+			name: "cyclic_single_child_fails_open",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  cyclicSingle,
+			},
+			want: true,
+		},
+		{
+			name: "cyclic_multi_child_fails_open",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  cyclicMulti,
+			},
+			want: true,
+		},
+		{
+			name: "oversized_joined_branches_fails_open",
+			err: &fs.PathError{
+				Op:   "open",
+				Path: "/etc/otel/bq-sa.json",
+				Err:  errors.Join(manyPermanent...),
+			},
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsTransientPathError(tc.err); got != tc.want {
+				t.Fatalf("IsTransientPathError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("typed_nil_join_and_wrappers_do_not_panic_in_split_or_classify", func(t *testing.T) {
+		retryableUnknown := Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnknown}
+		permanentInvalidArg := Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument}
+
+		onlyTypedNilJoin := errors.Join(typedNilPath)
+		if got := SplitJoinedErrors(onlyTypedNilJoin); len(got) != 0 {
+			t.Fatalf("SplitJoinedErrors(errors.Join(typedNilPath)) = %v, want empty", got)
+		}
+		if got := ClassifyClientError(onlyTypedNilJoin); got != retryableUnknown {
+			t.Fatalf("ClassifyClientError(errors.Join(typedNilPath)) = %+v, want %+v", got, retryableUnknown)
+		}
+
+		pathWrappingOnlyTypedNilJoin := &fs.PathError{Op: "open", Path: "/etc/otel/bq-sa.json", Err: onlyTypedNilJoin}
+		if got := SplitJoinedErrors(pathWrappingOnlyTypedNilJoin); len(got) != 1 {
+			t.Fatalf("SplitJoinedErrors(pathWrappingOnlyTypedNilJoin) = %v, want 1 branch", got)
+		}
+		permanentAuth := Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
+		if got := ClassifyClientError(pathWrappingOnlyTypedNilJoin); got != permanentAuth {
+			t.Fatalf("ClassifyClientError(pathWrappingOnlyTypedNilJoin) = %+v, want %+v", got, permanentAuth)
+		}
+
+		mixedTypedNilJoin := errors.Join(typedNilPath, permErr)
+		grpcWrapped := &stubGRPCStatusWrapper{
+			code: codes.InvalidArgument,
+			msg:  "bad request",
+			err:  mixedTypedNilJoin,
+		}
+		if got := ClassifyClientError(grpcWrapped); got != permanentInvalidArg {
+			t.Fatalf("ClassifyClientError(grpcWrapped mixed typed-nil join) = %+v, want %+v", got, permanentInvalidArg)
+		}
+
+		delegatingWrapped := &delegatingErrWrapper{err: mixedTypedNilJoin}
+		branches := SplitJoinedErrors(delegatingWrapped)
+		if len(branches) != 1 || !errors.Is(branches[0], permErr) {
+			t.Fatalf("SplitJoinedErrors(delegatingWrapped) = %v, want [permErr]", branches)
+		}
+
+		gErr403 := &googleapi.Error{Code: http.StatusForbidden, Message: "Forbidden"}
+		apiErr403, ok := apierror.ParseError(gErr403, false)
+		if !ok {
+			t.Fatal("apierror.ParseError returned false")
+		}
+		rewrappedAPI := rewrapSplitBranch(apiErr403, mixedTypedNilJoin, permErr)
+		if got := ClassifyClientError(rewrappedAPI); got.Class != Permanent || got.Label != LabelPermission {
+			t.Fatalf("ClassifyClientError(rewrapped apiErr403 on mixed typed-nil join) = %+v, want Permanent/LabelPermission", got)
+		}
+	})
+}
+
+type delegatingErrWrapper struct {
+	err error
+}
+
+func (w *delegatingErrWrapper) Error() string { return "outer: " + w.err.Error() }
+func (w *delegatingErrWrapper) Unwrap() error { return w.err }
+
 func contains(s, sub string) bool {
 	return len(s) >= len(sub) && (func() bool {
 		for i := 0; i+len(sub) <= len(s); i++ {
