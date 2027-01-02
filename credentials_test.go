@@ -3090,3 +3090,213 @@ func TestCredentialsGDCHAmbientKeysUseStartupPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestSignalExporterMixedCaseCustomUniverseDomain(t *testing.T) {
+	const (
+		mixedUniverse    = "Apis-Tpclp.Goog"
+		universeMismatch = "does not match the universe domain found in the credentials"
+		testSTSAudience  = "https://bigquery.apis-tpclp.goog"
+	)
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey() = %v", err)
+	}
+	saKeyPath := writeAmbientServiceAccountKey(t, key, mixedUniverse)
+	saKeyBytes, err := os.ReadFile(saKeyPath)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) = %v", saKeyPath, err)
+	}
+	gdchJSON, _ := makeTestGDCHCredentials(t, "https://identity.apis-tpclp.goog/token", "", mixedUniverse)
+
+	t.Run("start_preserves_exact_mixed_case_custom_universe", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+
+		for _, tc := range []struct {
+			name         string
+			payload      string
+			yamlUniverse string
+			isGDCH       bool
+		}{
+			{
+				name:    "service_account_yaml_unset",
+				payload: string(saKeyBytes),
+			},
+			{
+				name:         "service_account_yaml_uppercase",
+				payload:      string(saKeyBytes),
+				yamlUniverse: strings.ToUpper(mixedUniverse),
+			},
+			{
+				name:         "gdch_service_account_yaml_uppercase",
+				payload:      gdchJSON,
+				yamlUniverse: strings.ToUpper(mixedUniverse),
+				isGDCH:       true,
+			},
+		} {
+			for _, source := range []string{"file", "json"} {
+				t.Run(tc.name+"/"+source, func(t *testing.T) {
+					origAdmin := newDestinationAdmin
+					origWriter := newManagedWriterClient
+					origBlob := newBlobStore
+					t.Cleanup(func() {
+						newDestinationAdmin = origAdmin
+						newManagedWriterClient = origWriter
+						newBlobStore = origBlob
+					})
+
+					var (
+						adminUniverse, writerUniverse, offloadUniverse string
+						adminCreds, writerCreds, offloadCreds          *auth.Credentials
+					)
+					newDestinationAdmin = func(
+						_ context.Context, _, _ string, opts ...option.ClientOption,
+					) (destinationAdmin, error) {
+						adminUniverse, _ = findUniverseDomainOption(opts)
+						adminCreds = findAuthCredentialsOption(opts)
+						return &fakeDestinationAdmin{
+							datasetMetadata: &bq.DatasetMetadata{},
+							tableMetadata: &bq.TableMetadata{
+								Schema: testsupport.MustBigQuerySchema(t, schema.SpansTableSchema()),
+							},
+						}, nil
+					}
+					newManagedWriterClient = func(
+						_ context.Context, _ string, opts ...option.ClientOption,
+					) (*managedwriter.Client, error) {
+						writerUniverse, _ = findUniverseDomainOption(opts)
+						writerCreds = findAuthCredentialsOption(opts)
+						return &managedwriter.Client{}, nil
+					}
+					newBlobStore = func(
+						_ context.Context, opts ...option.ClientOption,
+					) (offload.BlobStore, error) {
+						offloadUniverse, _ = findUniverseDomainOption(opts)
+						offloadCreds = findAuthCredentialsOption(opts)
+						return offload.NewMemoryBlobStore(), nil
+					}
+
+					cfg := validConfig()
+					cfg.Credentials.UniverseDomain = tc.yamlUniverse
+					if tc.isGDCH {
+						cfg.Credentials.STSAudience = testSTSAudience
+					}
+					cfg.Offload.Enabled = true
+					cfg.Offload.Bucket = "sovereign-offload-bucket"
+					if source == "file" {
+						cfg.Credentials.File = writeCredentialsFile(t, tc.payload)
+					} else {
+						cfg.Credentials.JSON = configopaque.String(tc.payload)
+					}
+
+					e := newSignalExporter(
+						component.TelemetrySettings{Logger: zap.NewNop()},
+						cfg, cfg.Traces.Table, schema.SpansTableSchema(),
+					)
+					if err := e.start(context.Background(), nil); err != nil {
+						t.Fatalf("start() error = %v", err)
+					}
+					e.client = nil
+					t.Cleanup(func() { authTestShutdownExporter(t, e, false) })
+
+					if adminUniverse != mixedUniverse || writerUniverse != mixedUniverse || offloadUniverse != mixedUniverse {
+						t.Fatalf("client universe domains = (admin=%q, writer=%q, offload=%q), want exact %q",
+							adminUniverse, writerUniverse, offloadUniverse, mixedUniverse)
+					}
+					for name, creds := range map[string]*auth.Credentials{
+						"admin":   adminCreds,
+						"writer":  writerCreds,
+						"offload": offloadCreds,
+					} {
+						if creds == nil {
+							t.Fatalf("%s client missing *auth.Credentials option", name)
+						}
+						gotUD, err := creds.UniverseDomain(context.Background())
+						if err != nil {
+							t.Fatalf("%s creds.UniverseDomain() error = %v", name, err)
+						}
+						if gotUD != mixedUniverse {
+							t.Errorf("%s creds.UniverseDomain() = %q, want exact %q", name, gotUD, mixedUniverse)
+						}
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("running_exporter_clients_validate_mixed_case_custom_universe", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			useFile      bool
+			yamlUniverse string
+			wantRejected bool
+		}{
+			{
+				name:    "explicit_file_yaml_unset",
+				useFile: true,
+			},
+			{
+				name:         "explicit_file_yaml_uppercase",
+				useFile:      true,
+				yamlUniverse: strings.ToUpper(mixedUniverse),
+			},
+			{
+				name:         "ambient_adc_exact_mixed_case_yaml",
+				yamlUniverse: mixedUniverse,
+			},
+			{
+				name:         "ambient_adc_mismatched_lowercase_yaml_fails_closed",
+				yamlUniverse: strings.ToLower(mixedUniverse),
+				wantRejected: true,
+			},
+		} {
+			for _, c := range runningExporterClients {
+				t.Run(tc.name+"/"+c.name, func(t *testing.T) {
+					t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+					t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+					if tc.useFile {
+						t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+					} else {
+						t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", saKeyPath)
+					}
+
+					api := newRecordingAPIServer(t, "{}")
+					cfg := validConfig()
+					if tc.useFile {
+						cfg.Credentials.File = saKeyPath
+					}
+					cfg.Credentials.UniverseDomain = tc.yamlUniverse
+					cfg.Endpoint.AdminURL = api.URL
+					cfg.Endpoint.StorageURL = api.URL
+
+					e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+					lifetime, cancel := context.WithCancel(context.Background())
+					e.lifetimeCtx, e.lifetimeCancel = lifetime, cancel
+					t.Cleanup(func() { exporterTestShutdownStatusCleanup(t, e) })
+
+					err := c.get(lifetime, e, api.URL)
+					if tc.wantRejected {
+						if n := api.requests.Load(); n != 0 {
+							t.Fatalf("API server received %d request(s) with Authorization %.24q (error %v); want none",
+								n, api.lastAuthorization(), err)
+						}
+						if err == nil || !strings.Contains(err.Error(), universeMismatch) {
+							t.Fatalf("error = %v, want a universe domain mismatch", err)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatalf("error = %v, want nil", err)
+					}
+					if n := api.requests.Load(); n != 1 {
+						t.Fatalf("API server received %d request(s), want 1", n)
+					}
+					if token, ok := strings.CutPrefix(api.lastAuthorization(), "Bearer "); !ok || strings.Count(token, ".") != 2 {
+						t.Fatalf("Authorization = %.24q, want a self-signed JWT bearer token", api.lastAuthorization())
+					}
+				})
+			}
+		}
+	})
+}

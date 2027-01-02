@@ -3625,3 +3625,358 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 		})
 	})
 }
+
+func TestWithResponseHeaderTimeout(t *testing.T) {
+	resetAmbientAuthEnv(t)
+
+	t.Run("sets_transport_header_timeout_without_whole_request_timeout_and_last_positive_wins", func(t *testing.T) {
+		origNewAPITransport := newAPITransport
+		t.Cleanup(func() { newAPITransport = origNewAPITransport })
+
+		var capturedBase *http.Transport
+		newAPITransport = func(ctx context.Context, base http.RoundTripper, opts ...option.ClientOption) (http.RoundTripper, error) {
+			capturedBase = base.(*http.Transport)
+			return origNewAPITransport(ctx, base, opts...)
+		}
+
+		swapped := swapDefaultTransportForTest(t, func(tr *http.Transport) {
+			tr.ResponseHeaderTimeout = 0
+		})
+
+		opts := []option.ClientOption{
+			option.WithoutAuthentication(),
+			WithResponseHeaderTimeout(5 * time.Second),
+			WithResponseHeaderTimeout(0),
+			WithResponseHeaderTimeout(-time.Second),
+			WithResponseHeaderTimeout(12 * time.Second),
+			WithResponseHeaderTimeout(0),
+			WithResponseHeaderTimeout(-time.Second),
+		}
+		if got := ConfiguredResponseHeaderTimeout(opts); got != 12*time.Second {
+			t.Fatalf("ConfiguredResponseHeaderTimeout(opts) = %v, want 12s", got)
+		}
+		client, _, cleanup, err := NewClient(context.Background(), nil, opts...)
+		if err != nil {
+			t.Fatalf("NewClient() error = %v", err)
+		}
+		defer cleanup()
+
+		if client.Timeout != 0 {
+			t.Fatalf("client.Timeout = %v, want 0", client.Timeout)
+		}
+		if capturedBase == nil {
+			t.Fatal("expected base *http.Transport to be passed to newAPITransport")
+		}
+		if capturedBase.ResponseHeaderTimeout != 12*time.Second {
+			t.Fatalf("base.ResponseHeaderTimeout = %v, want 12s", capturedBase.ResponseHeaderTimeout)
+		}
+		if swapped.ResponseHeaderTimeout != 0 {
+			t.Fatalf("DefaultTransport.ResponseHeaderTimeout mutated to %v, want 0", swapped.ResponseHeaderTimeout)
+		}
+	})
+
+	t.Run("non_positive_duration_is_noop", func(t *testing.T) {
+		origNewAPITransport := newAPITransport
+		t.Cleanup(func() { newAPITransport = origNewAPITransport })
+
+		var capturedBase *http.Transport
+		newAPITransport = func(ctx context.Context, base http.RoundTripper, opts ...option.ClientOption) (http.RoundTripper, error) {
+			capturedBase = base.(*http.Transport)
+			return origNewAPITransport(ctx, base, opts...)
+		}
+
+		swapDefaultTransportForTest(t, func(tr *http.Transport) {
+			tr.ResponseHeaderTimeout = 0
+		})
+
+		opts := []option.ClientOption{
+			option.WithoutAuthentication(),
+			WithResponseHeaderTimeout(0),
+			WithResponseHeaderTimeout(-5 * time.Second),
+		}
+		if got := ConfiguredResponseHeaderTimeout(opts); got != 0 {
+			t.Fatalf("ConfiguredResponseHeaderTimeout(non-positive) = %v, want 0", got)
+		}
+		_, _, cleanup, err := NewClient(context.Background(), nil, opts...)
+		if err != nil {
+			t.Fatalf("NewClient() error = %v", err)
+		}
+		defer cleanup()
+
+		if capturedBase.ResponseHeaderTimeout != 0 {
+			t.Fatalf("base.ResponseHeaderTimeout = %v, want 0", capturedBase.ResponseHeaderTimeout)
+		}
+	})
+
+	t.Run("rejects_combination_with_WithHTTPClient", func(t *testing.T) {
+		_, _, cleanup, err := NewClient(
+			context.Background(),
+			nil,
+			option.WithHTTPClient(&http.Client{}),
+			WithResponseHeaderTimeout(5*time.Second),
+		)
+		if cleanup != nil {
+			cleanup()
+		}
+		if err == nil || !strings.Contains(err.Error(), "WithResponseHeaderTimeout cannot be combined with option.WithHTTPClient") {
+			t.Fatalf("NewClient(WithHTTPClient + WithResponseHeaderTimeout) err = %v, want rejection", err)
+		}
+	})
+
+	t.Run("times_out_stalled_headers_while_allowing_long_streaming_body", func(t *testing.T) {
+		releaseStall := make(chan struct{})
+		t.Cleanup(func() { close(releaseStall) })
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/stall" {
+				select {
+				case <-releaseStall:
+				case <-r.Context().Done():
+				}
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			for i := range 4 {
+				if i > 0 {
+					timer := time.NewTimer(45 * time.Millisecond)
+					select {
+					case <-timer.C:
+					case <-r.Context().Done():
+						timer.Stop()
+						return
+					}
+					timer.Stop()
+				}
+				_, _ = io.WriteString(w, "chunk-")
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		client, _, cleanup, err := NewClient(
+			context.Background(),
+			nil,
+			option.WithoutAuthentication(),
+			option.WithEndpoint(srv.URL),
+			WithResponseHeaderTimeout(50*time.Millisecond),
+		)
+		if err != nil {
+			t.Fatalf("NewClient() error = %v", err)
+		}
+		defer cleanup()
+
+		stallCtx, cancelStall := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelStall()
+		reqStall, err := http.NewRequestWithContext(stallCtx, http.MethodGet, srv.URL+"/stall", nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext(stall): %v", err)
+		}
+		start := time.Now()
+		respStall, err := client.Do(reqStall)
+		if respStall != nil {
+			_ = respStall.Body.Close()
+		}
+		if err == nil {
+			t.Fatal("stalled-header request succeeded, want timeout error")
+		}
+		if stallCtx.Err() != nil {
+			t.Fatalf("stalled-header request hit outer context deadline (%v) instead of ResponseHeaderTimeout: %v", time.Since(start), err)
+		}
+
+		streamCtx, cancelStream := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancelStream()
+		reqStream, err := http.NewRequestWithContext(streamCtx, http.MethodGet, srv.URL+"/stream", nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext(stream): %v", err)
+		}
+		respStream, err := client.Do(reqStream)
+		if err != nil {
+			t.Fatalf("streaming request failed: %v", err)
+		}
+		defer func() { _ = respStream.Body.Close() }()
+		got, err := io.ReadAll(respStream.Body)
+		if err != nil {
+			t.Fatalf("reading streaming body: %v", err)
+		}
+		if want := "chunk-chunk-chunk-chunk-"; string(got) != want {
+			t.Fatalf("streaming body = %q, want %q", string(got), want)
+		}
+	})
+}
+
+func TestHasHTTPClientOption(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		opts []option.ClientOption
+		want bool
+	}{
+		{name: "empty", opts: nil, want: false},
+		{name: "nil_client", opts: []option.ClientOption{option.WithHTTPClient(nil)}, want: false},
+		{name: "non_nil_client", opts: []option.ClientOption{option.WithHTTPClient(&http.Client{})}, want: true},
+		{
+			name: "non_nil_then_nil_clears_client",
+			opts: []option.ClientOption{option.WithHTTPClient(&http.Client{}), option.WithHTTPClient(nil)},
+			want: false,
+		},
+		{
+			name: "nil_then_non_nil_sets_client",
+			opts: []option.ClientOption{option.WithHTTPClient(nil), option.WithHTTPClient(&http.Client{})},
+			want: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasHTTPClientOption(tc.opts); got != tc.want {
+				t.Fatalf("HasHTTPClientOption() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCanonicalCustomUniverseDomainCase(t *testing.T) {
+	t.Run("folds_gdu_case_insensitively_and_preserves_sovereign_exact_casing", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+
+		if got := ConfiguredUniverseDomain([]option.ClientOption{option.WithUniverseDomain("GOOGLEAPIS.COM")}); got != "googleapis.com" {
+			t.Fatalf("ConfiguredUniverseDomain(GOOGLEAPIS.COM) = %q, want %q", got, "googleapis.com")
+		}
+		if got := ConfiguredUniverseDomain([]option.ClientOption{option.WithUniverseDomain(" googleapis.com ")}); got != " googleapis.com " {
+			t.Fatalf("ConfiguredUniverseDomain(padded GDU) = %q, want unchanged padded string", got)
+		}
+		if got := ConfiguredUniverseDomain([]option.ClientOption{option.WithUniverseDomain("Apis-Tpclp.Goog")}); got != "Apis-Tpclp.Goog" {
+			t.Fatalf("ConfiguredUniverseDomain(Apis-Tpclp.Goog) = %q, want exact casing %q", got, "Apis-Tpclp.Goog")
+		}
+		if got := ConfiguredUniverseDomain([]option.ClientOption{option.WithUniverseDomain("SOVEREIGN.EXAMPLE")}); got != "SOVEREIGN.EXAMPLE" {
+			t.Fatalf("ConfiguredUniverseDomain(SOVEREIGN.EXAMPLE) = %q, want exact casing %q", got, "SOVEREIGN.EXAMPLE")
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		// GDU folds case-insensitively between client option and ADC credentials.
+		credsGDU := auth.NewCredentials(&auth.CredentialsOptions{
+			TokenProvider: tokenProviderFunc(func(context.Context) (*auth.Token, error) {
+				return &auth.Token{Value: "gdu-token", Type: "Bearer"}, nil
+			}),
+			UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+				return "googleapis.com", nil
+			}),
+		})
+		client, _, cleanup, err := NewClient(
+			context.Background(),
+			[]string{"https://www.googleapis.com/auth/devstorage.read_only"},
+			option.WithEndpoint(srv.URL),
+			option.WithUniverseDomain("GOOGLEAPIS.COM"),
+			option.WithAuthCredentials(credsGDU),
+		)
+		if err != nil {
+			t.Fatalf("NewClient(GOOGLEAPIS.COM) error = %v", err)
+		}
+		defer cleanup()
+
+		resp, err := client.Get(srv.URL + "/ok")
+		if err != nil {
+			t.Fatalf("client.Get(GOOGLEAPIS.COM vs googleapis.com ADC) error = %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+
+		// Non-default sovereign ADC JSON preserves exact JSON casing via CredentialsForUniverse.
+		adcJSON := []byte(`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok","universe_domain":"Apis-Tpclp.Goog"}`)
+		credsSov, credsCleanup, err := CredentialsForUniverse(
+			credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+			adcJSON,
+			nil,
+			"Apis-Tpclp.Goog",
+		)
+		if err != nil {
+			t.Fatalf("CredentialsForUniverse(mixed-case sovereign ADC JSON) error = %v", err)
+		}
+		defer credsCleanup()
+		gotU, err := credsSov.UniverseDomain(context.Background())
+		if err != nil {
+			t.Fatalf("credsSov.UniverseDomain() error = %v", err)
+		}
+		if gotU != "Apis-Tpclp.Goog" {
+			t.Fatalf("credsSov.UniverseDomain() = %q, want exact JSON casing %q", gotU, "Apis-Tpclp.Goog")
+		}
+	})
+
+	t.Run("metadata_server_gdu_folds_and_sovereign_enforces_exact_casing", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		emptyHome := t.TempDir()
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+		t.Setenv("HOME", emptyHome)
+		t.Setenv("APPDATA", emptyHome)
+		t.Setenv("CLOUDSDK_CONFIG", emptyHome)
+		origDetect := detectDefaultCredentials
+		t.Cleanup(func() { detectDefaultCredentials = origDetect })
+
+		var mdsUniverse string
+		detectDefaultCredentials = func(*credentials.DetectOptions) (*auth.Credentials, error) {
+			return auth.NewCredentials(&auth.CredentialsOptions{
+				TokenProvider: tokenProviderFunc(func(context.Context) (*auth.Token, error) {
+					return &auth.Token{
+						Value:    "mds-token",
+						Type:     "Bearer",
+						Metadata: map[string]any{"auth.google.tokenSource": "compute-metadata"},
+					}, nil
+				}),
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					return mdsUniverse, nil
+				}),
+			}), nil
+		}
+
+		// GDU folds case-insensitively on metadata-server credentials.
+		mdsUniverse = "googleapis.com"
+		gduCreds, gduCleanup, err := CredentialsForUniverse(
+			credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+			nil, nil, "GOOGLEAPIS.COM",
+		)
+		if err != nil {
+			t.Fatalf("CredentialsForUniverse(MDS GDU) error = %v", err)
+		}
+		defer gduCleanup()
+		tok, err := gduCreds.Token(context.Background())
+		if err != nil || tok.Value != "mds-token" {
+			t.Fatalf("gduCreds.Token() = (%v, %v), want mds-token", tok, err)
+		}
+
+		// Exact-casing sovereign metadata-server credentials succeed.
+		mdsUniverse = "Apis-Tpclp.Goog"
+		exactCreds, exactCleanup, err := CredentialsForUniverse(
+			credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+			nil, nil, "Apis-Tpclp.Goog",
+		)
+		if err != nil {
+			t.Fatalf("CredentialsForUniverse(MDS exact sovereign) error = %v", err)
+		}
+		defer exactCleanup()
+		tok, err = exactCreds.Token(context.Background())
+		if err != nil || tok.Value != "mds-token" {
+			t.Fatalf("exactCreds.Token() = (%v, %v), want mds-token", tok, err)
+		}
+
+		// Differing sovereign casing fails closed without silently folding non-GDU domains.
+		mismatchCreds, mismatchCleanup, err := CredentialsForUniverse(
+			credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+			nil, nil, "apis-tpclp.goog",
+		)
+		if err != nil {
+			t.Fatalf("CredentialsForUniverse(MDS mismatched sovereign) error = %v", err)
+		}
+		defer mismatchCleanup()
+		if _, err := mismatchCreds.Token(context.Background()); err == nil || !strings.Contains(err.Error(), "does not match") {
+			t.Fatalf("mismatchCreds.Token() error = %v, want universe mismatch error", err)
+		}
+	})
+}
