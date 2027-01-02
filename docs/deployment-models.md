@@ -57,7 +57,9 @@ strict data-locality requirements.
 (default, for example with `replicaCount: 1`) or a `StatefulSet` (when
 `persistentQueue.enabled: true`). Running a per-pod sidecar or node-local
 `DaemonSet` requires a custom manifest or the upstream
-`opentelemetry-collector` chart wrapping the `otelcol-bq` image.
+`opentelemetry-collector` chart configured with the
+`ghcr.io/googlecloudplatform/bq-otel-collector` image and
+`command.name: otelcol-bq`.
 
 ## Model B: Collector Gateway / DaemonSet
 
@@ -78,8 +80,9 @@ telemetry to the Service, which load-balances across Collector instances.
 **Template:** `deploy/helm/bigquery-otel-collector/` deploys the gateway as a
 `Deployment` (default, with `replicaCount: N`) or a `StatefulSet` (when
 `persistentQueue.enabled: true`). Running a node-local `DaemonSet` requires a
-custom manifest or the upstream `opentelemetry-collector` chart wrapping the
-`otelcol-bq` image.
+custom manifest or the upstream `opentelemetry-collector` chart configured
+with the `ghcr.io/googlecloudplatform/bq-otel-collector` image and
+`command.name: otelcol-bq`.
 
 ## Model C: Cloud Run
 
