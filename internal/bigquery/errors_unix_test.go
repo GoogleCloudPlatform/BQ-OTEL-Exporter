@@ -78,6 +78,7 @@ func TestClassifyClientErrorUnixPathAndSocketErrnos(t *testing.T) {
 	}{
 		{name: "ENOTCONN", errno: syscall.ENOTCONN},
 		{name: "EHOSTUNREACH", errno: syscall.EHOSTUNREACH},
+		{name: "EHOSTDOWN", errno: syscall.EHOSTDOWN},
 		{name: "ECONNRESET", errno: syscall.ECONNRESET},
 	}
 	for _, tc := range netMountDisconnectErrnos {
@@ -130,6 +131,16 @@ func TestClassifyClientErrorUnixPathAndSocketErrnos(t *testing.T) {
 			t.Fatal("IsTransientSocketErrno(ENOTCONN) = false, want true")
 		}
 		err := fmt.Errorf("socket read: %w", syscall.ENOTCONN)
+		if got := ClassifyClientError(err); got != retryableConnection {
+			t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", err, got, retryableConnection)
+		}
+	})
+
+	t.Run("bare_ehostdown_retryable_connection", func(t *testing.T) {
+		if !IsTransientSocketErrno(syscall.EHOSTDOWN) {
+			t.Fatal("IsTransientSocketErrno(EHOSTDOWN) = false, want true")
+		}
+		err := fmt.Errorf("socket read: %w", syscall.EHOSTDOWN)
 		if got := ClassifyClientError(err); got != retryableConnection {
 			t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", err, got, retryableConnection)
 		}
