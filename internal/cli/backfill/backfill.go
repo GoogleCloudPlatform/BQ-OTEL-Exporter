@@ -51,10 +51,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -1023,7 +1025,10 @@ func openSinks(cfg Config) (map[string]*sink, func(), error) {
 	opts := cfg.WriteClientOptions
 	closeCreds := func() {}
 	if opts == nil {
-		universe := strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN"))
+		universe, err := resolveUniverseDomainEnv()
+		if err != nil {
+			return nil, nil, err
+		}
 		// Leave DetectOptions.UniverseDomain empty so ADC keeps its declared
 		// universe_domain and fails closed on mismatch; pass universe as
 		// clientUniverse so metadata-server credentials verify it too.
@@ -1711,8 +1716,8 @@ func (r *run) appendRows(ctx context.Context, sk *sink, rows [][]byte) (acked, r
 		if ackedNow > 0 {
 			rebuilds = 0
 		}
-		if v := out.Verdict; out.Err != nil && v.Class == bqi.Permanent {
-			if v.StreamRecreate && rebuilds < maxRebuilds && len(pending) > 0 && !sk.writer.ImmediateStreamRecreatesExhausted() {
+		if v := out.Verdict; out.Err != nil && (v.Class == bqi.Permanent || (out.SingleRecreateExhausted && ackedNow == 0)) {
+			if v.Class == bqi.Permanent && v.StreamRecreate && rebuilds < maxRebuilds && len(pending) > 0 && !sk.writer.ImmediateStreamRecreatesExhausted() {
 				if cerr := ctx.Err(); cerr != nil {
 					return acked, refused, cerr
 				}
@@ -1758,15 +1763,16 @@ func sleep(ctx context.Context, d time.Duration) error {
 
 // gcsStore is an ObjectStore over the Cloud Storage JSON API.
 type gcsStore struct {
-	client               *http.Client
-	baseURL              string
-	cleanup              func()
-	attempts             int
-	backoff              time.Duration
-	maxBackoff           time.Duration
-	listMaxResponseBytes int64
-	listPageTimeout      time.Duration
-	openHeaderTimeout    time.Duration
+	client                      *http.Client
+	baseURL                     string
+	cleanup                     func()
+	attempts                    int
+	backoff                     time.Duration
+	maxBackoff                  time.Duration
+	listMaxResponseBytes        int64
+	listPageTimeout             time.Duration
+	openHeaderTimeout           time.Duration
+	ownedTransportHeaderTimeout bool
 }
 
 type gcsListPage struct {
@@ -1778,13 +1784,43 @@ type gcsListPage struct {
 	NextPageToken string `json:"nextPageToken"`
 }
 
-func hasHTTPClientOption(opts []option.ClientOption) bool {
+// universeDomainPattern matches bare domain names accepted for
+// GOOGLE_CLOUD_UNIVERSE_DOMAIN (mirroring internal/cliauth).
+var universeDomainPattern = regexp.MustCompile(`^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$`)
+
+func resolveUniverseDomainEnv() (string, error) {
+	raw := os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN")
+	if raw == "" {
+		return "", nil
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN: value must not be blank")
+	}
+	if !universeDomainPattern.MatchString(trimmed) {
+		return "", fmt.Errorf("invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN %q: expected a bare domain name such as googleapis.com", raw)
+	}
+	return strings.ToLower(trimmed), nil
+}
+
+func explicitUniverseDomainOpt(opts []option.ClientOption) (string, bool) {
+	var (
+		universe string
+		found    bool
+	)
 	for _, opt := range opts {
-		if typ := reflect.TypeOf(opt); typ != nil && typ.Name() == "withHTTPClient" {
-			return true
+		if rt := reflect.TypeOf(opt); rt != nil && rt.PkgPath() == "google.golang.org/api/option" &&
+			rt.Name() == "withUniverseDomain" && rt.Kind() == reflect.String {
+			u := strings.TrimSpace(reflect.ValueOf(opt).String())
+			universe = u
+			found = u != ""
 		}
 	}
-	return false
+	return universe, found
+}
+
+func hasHTTPClientOption(opts []option.ClientOption) bool {
+	return googlehttp.HasHTTPClientOption(opts)
 }
 
 func newGCSStore(ctx context.Context, cfg Config, opts ...option.ClientOption) (*gcsStore, error) {
@@ -1792,10 +1828,22 @@ func newGCSStore(ctx context.Context, cfg Config, opts ...option.ClientOption) (
 	if d := googlehttp.ConfiguredResponseHeaderTimeout(opts); d > 0 {
 		openHeaderTimeout = d
 	}
-	allOpts := make([]option.ClientOption, 0, len(opts)+2)
+	hasCustomHTTPClient := hasHTTPClientOption(opts)
+	resolvedUniverse, hasExplicitUniverse := explicitUniverseDomainOpt(opts)
+	if !hasExplicitUniverse {
+		envUniverse, err := resolveUniverseDomainEnv()
+		if err != nil {
+			return nil, err
+		}
+		resolvedUniverse = envUniverse
+	}
+	allOpts := make([]option.ClientOption, 0, len(opts)+3)
 	allOpts = append(allOpts, option.WithUserAgent(backfillClientAgent()))
-	if !hasHTTPClientOption(opts) {
+	if !hasCustomHTTPClient {
 		allOpts = append(allOpts, googlehttp.WithResponseHeaderTimeout(defaultGCSOpenResponseHeaderTimeout))
+		if !hasExplicitUniverse && resolvedUniverse != "" {
+			allOpts = append(allOpts, option.WithUniverseDomain(resolvedUniverse))
+		}
 	}
 	allOpts = append(allOpts, opts...)
 	client, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{gcsReadOnlyScope}, allOpts...)
@@ -1805,35 +1853,25 @@ func newGCSStore(ctx context.Context, cfg Config, opts ...option.ClientOption) (
 	base := strings.TrimRight(endpoint, "/")
 	switch {
 	case base == "":
-		base = defaultGCSBaseURL(allOpts)
+		base = defaultGCSBaseURL(resolvedUniverse)
 	case !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://"):
 		base = "https://" + base
 	}
 	return &gcsStore{
-		client:               client,
-		baseURL:              base,
-		cleanup:              cleanup,
-		attempts:             cfg.MaxAttempts,
-		backoff:              cfg.RetryBackoff,
-		maxBackoff:           cfg.RetryMaxBackoff,
-		listMaxResponseBytes: defaultGCSListMaxResponseBytes,
-		listPageTimeout:      defaultGCSListPageTimeout,
-		openHeaderTimeout:    openHeaderTimeout,
+		client:                      client,
+		baseURL:                     base,
+		cleanup:                     cleanup,
+		attempts:                    cfg.MaxAttempts,
+		backoff:                     cfg.RetryBackoff,
+		maxBackoff:                  cfg.RetryMaxBackoff,
+		listMaxResponseBytes:        defaultGCSListMaxResponseBytes,
+		listPageTimeout:             defaultGCSListPageTimeout,
+		openHeaderTimeout:           openHeaderTimeout,
+		ownedTransportHeaderTimeout: !hasCustomHTTPClient,
 	}, nil
 }
 
-func defaultGCSBaseURL(opts []option.ClientOption) string {
-	var universe string
-	for _, opt := range opts {
-		if rt := reflect.TypeOf(opt); rt != nil && rt.Name() == "withUniverseDomain" {
-			if u := strings.TrimSpace(reflect.ValueOf(opt).String()); u != "" {
-				universe = u
-			}
-		}
-	}
-	if universe == "" {
-		universe = strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN"))
-	}
+func defaultGCSBaseURL(universe string) string {
 	if universe != "" && !strings.EqualFold(universe, "googleapis.com") {
 		return "https://storage." + strings.ToLower(universe)
 	}
@@ -2077,9 +2115,11 @@ func (s *gcsStore) getWithAttemptTimeout(
 						attempt, totalAttempts, attemptTimeout, attemptErr,
 					)
 				}
-			case errors.Is(err, context.DeadlineExceeded):
-				timeout := s.effectiveTransportHeaderTimeout(attemptTimeout, headersOnly)
+			case isResponseHeaderTimeout(err):
+				timeout := s.effectiveTransportHeaderTimeout(attemptTimeout)
 				err = formatHeaderTimeoutError(attempt, totalAttempts, timeout, err, lastStatusErr)
+			case errors.Is(err, context.DeadlineExceeded) || isNetTimeout(err):
+				err = formatTransportTimeoutError(attempt, totalAttempts, err, lastStatusErr)
 			}
 		case resp.StatusCode >= 200 && resp.StatusCode < 300:
 			if disarmHeaderTimer() {
@@ -2142,9 +2182,9 @@ func retryableStatus(code int) bool {
 	return false
 }
 
-func (s *gcsStore) effectiveTransportHeaderTimeout(attemptTimeout time.Duration, headersOnly bool) time.Duration {
-	timeout := attemptTimeout
-	if !headersOnly && s.openHeaderTimeout > 0 && (timeout == 0 || s.openHeaderTimeout < timeout) {
+func (s *gcsStore) effectiveTransportHeaderTimeout(attemptTimeout time.Duration) time.Duration {
+	var timeout time.Duration
+	if s.ownedTransportHeaderTimeout && s.openHeaderTimeout > 0 {
 		timeout = s.openHeaderTimeout
 	}
 	if s.client != nil {
@@ -2156,7 +2196,29 @@ func (s *gcsStore) effectiveTransportHeaderTimeout(attemptTimeout time.Duration,
 			timeout = s.client.Timeout
 		}
 	}
+	if timeout > 0 && attemptTimeout > 0 && attemptTimeout < timeout {
+		timeout = attemptTimeout
+	}
 	return timeout
+}
+
+func isNetTimeout(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func isResponseHeaderTimeout(err error) bool {
+	return isNetTimeout(err) && strings.Contains(err.Error(), "timeout awaiting response headers")
+}
+
+func formatTransportTimeoutError(attempt, totalAttempts int, cause, lastStatusErr error) error {
+	if attempt >= totalAttempts && lastStatusErr != nil {
+		return fmt.Errorf(
+			"attempt %d/%d timed out: %w (last HTTP error: %w)",
+			attempt, totalAttempts, cause, lastStatusErr,
+		)
+	}
+	return fmt.Errorf("attempt %d/%d timed out: %w", attempt, totalAttempts, cause)
 }
 
 func formatHeaderTimeoutError(attempt, totalAttempts int, timeout time.Duration, cause, lastStatusErr error) error {

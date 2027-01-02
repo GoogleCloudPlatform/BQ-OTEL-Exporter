@@ -3649,6 +3649,8 @@ func TestWithResponseHeaderTimeout(t *testing.T) {
 			WithResponseHeaderTimeout(0),
 			WithResponseHeaderTimeout(-time.Second),
 			WithResponseHeaderTimeout(12 * time.Second),
+			WithResponseHeaderTimeout(0),
+			WithResponseHeaderTimeout(-time.Second),
 		}
 		if got := ConfiguredResponseHeaderTimeout(opts); got != 12*time.Second {
 			t.Fatalf("ConfiguredResponseHeaderTimeout(opts) = %v, want 12s", got)
@@ -3800,6 +3802,149 @@ func TestWithResponseHeaderTimeout(t *testing.T) {
 		}
 		if want := "chunk-chunk-chunk-chunk-"; string(got) != want {
 			t.Fatalf("streaming body = %q, want %q", string(got), want)
+		}
+	})
+}
+
+func TestHasHTTPClientOption(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		opts []option.ClientOption
+		want bool
+	}{
+		{name: "empty", opts: nil, want: false},
+		{name: "nil_client", opts: []option.ClientOption{option.WithHTTPClient(nil)}, want: false},
+		{name: "non_nil_client", opts: []option.ClientOption{option.WithHTTPClient(&http.Client{})}, want: true},
+		{
+			name: "non_nil_then_nil_clears_client",
+			opts: []option.ClientOption{option.WithHTTPClient(&http.Client{}), option.WithHTTPClient(nil)},
+			want: false,
+		},
+		{
+			name: "nil_then_non_nil_sets_client",
+			opts: []option.ClientOption{option.WithHTTPClient(nil), option.WithHTTPClient(&http.Client{})},
+			want: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasHTTPClientOption(tc.opts); got != tc.want {
+				t.Fatalf("HasHTTPClientOption() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCanonicalCustomUniverseDomainCase(t *testing.T) {
+	t.Run("configured_and_adc_custom_tpc_domains_match_case_insensitively", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+
+		if got := ConfiguredUniverseDomain([]option.ClientOption{option.WithUniverseDomain("SOVEREIGN.EXAMPLE")}); got != "sovereign.example" {
+			t.Fatalf("ConfiguredUniverseDomain(SOVEREIGN.EXAMPLE) = %q, want %q", got, "sovereign.example")
+		}
+		if got := ConfiguredUniverseDomain([]option.ClientOption{option.WithUniverseDomain("  SOVEREIGN.EXAMPLE  ")}); got != "  SOVEREIGN.EXAMPLE  " {
+			t.Fatalf("ConfiguredUniverseDomain(padded) = %q, want unchanged padded string", got)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		// ADC declares lowercase custom TPC universe while client configures uppercase.
+		credsLower := auth.NewCredentials(&auth.CredentialsOptions{
+			TokenProvider: tokenProviderFunc(func(context.Context) (*auth.Token, error) {
+				return &auth.Token{Value: "tpc-token", Type: "Bearer"}, nil
+			}),
+			UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+				return "sovereign.example", nil
+			}),
+		})
+		client, _, cleanup, err := NewClient(
+			context.Background(),
+			[]string{"https://www.googleapis.com/auth/devstorage.read_only"},
+			option.WithEndpoint(srv.URL),
+			option.WithUniverseDomain("SOVEREIGN.EXAMPLE"),
+			option.WithAuthCredentials(credsLower),
+		)
+		if err != nil {
+			t.Fatalf("NewClient(uppercase TPC option) error = %v", err)
+		}
+		defer cleanup()
+
+		resp, err := client.Get(srv.URL + "/ok")
+		if err != nil {
+			t.Fatalf("client.Get(uppercase TPC option vs lowercase ADC) error = %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+
+		// ADC JSON declaring uppercase TPC universe canonicalizes to lowercase via CredentialsForUniverse.
+		adcJSON := []byte(`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok","universe_domain":"Apis-Tpclp.Goog"}`)
+		credsUpper, credsCleanup, err := CredentialsForUniverse(
+			credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+			adcJSON,
+			nil,
+			"apis-tpclp.goog",
+		)
+		if err != nil {
+			t.Fatalf("CredentialsForUniverse(uppercase ADC JSON) error = %v", err)
+		}
+		defer credsCleanup()
+		gotU, err := credsUpper.UniverseDomain(context.Background())
+		if err != nil {
+			t.Fatalf("credsUpper.UniverseDomain() error = %v", err)
+		}
+		if gotU != "apis-tpclp.goog" {
+			t.Fatalf("credsUpper.UniverseDomain() = %q, want %q", gotU, "apis-tpclp.goog")
+		}
+	})
+
+	t.Run("metadata_server_custom_tpc_universe_matches_case_insensitively", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		emptyHome := t.TempDir()
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+		t.Setenv("HOME", emptyHome)
+		t.Setenv("APPDATA", emptyHome)
+		t.Setenv("CLOUDSDK_CONFIG", emptyHome)
+		origDetect := detectDefaultCredentials
+		t.Cleanup(func() { detectDefaultCredentials = origDetect })
+		detectDefaultCredentials = func(*credentials.DetectOptions) (*auth.Credentials, error) {
+			return auth.NewCredentials(&auth.CredentialsOptions{
+				TokenProvider: tokenProviderFunc(func(context.Context) (*auth.Token, error) {
+					return &auth.Token{
+						Value:    "mds-tpc-token",
+						Type:     "Bearer",
+						Metadata: map[string]any{"auth.google.tokenSource": "compute-metadata"},
+					}, nil
+				}),
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					return "sovereign.example", nil
+				}),
+			}), nil
+		}
+
+		creds, cleanup, err := CredentialsForUniverse(
+			credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+			nil,
+			nil,
+			"SOVEREIGN.EXAMPLE",
+		)
+		if err != nil {
+			t.Fatalf("CredentialsForUniverse(MDS uppercase TPC) error = %v", err)
+		}
+		defer cleanup()
+
+		tok, err := creds.Token(context.Background())
+		if err != nil {
+			t.Fatalf("creds.Token(MDS lowercase vs client uppercase TPC) error = %v", err)
+		}
+		if tok.Value != "mds-tpc-token" {
+			t.Fatalf("token = %q, want %q", tok.Value, "mds-tpc-token")
 		}
 	})
 }

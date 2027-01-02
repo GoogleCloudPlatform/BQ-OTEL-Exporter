@@ -431,7 +431,8 @@ type streamCreation struct {
 	// verdict classifies err when the factory itself failed. The other
 	// creation errors (errWriterClosed, errStreamRetired, the lifecycle
 	// context's error) are classified before it is consulted.
-	verdict Verdict
+	verdict         Verdict
+	singleExhausted bool
 	// recreateEpoch is the writer's recreation epoch when this creation was
 	// admitted, and probe whether the governor admitted it as the streak's
 	// probe. Neither ever changes.
@@ -893,14 +894,14 @@ func (w *Writer) acquireSlotStream(
 				return nil, nil, ctx.Err()
 			case <-done:
 				slot.mu.Lock()
-				err, verdict := creation.err, creation.verdict
+				err, verdict, singleExhausted := creation.err, creation.verdict, creation.singleExhausted
 				slot.mu.Unlock()
 				if err != nil {
 					if errors.Is(err, errStreamRetired) {
 						continue
 					}
 					return nil, nil, &streamCreationError{
-						table: w.opts.TableID(), verdict: verdict, err: err,
+						table: w.opts.TableID(), verdict: verdict, singleExhausted: singleExhausted, err: err,
 					}
 				}
 				continue
@@ -955,7 +956,7 @@ func (w *Writer) startSlotStreamCreationLocked(slot *streamSlot, admission strea
 		// Settle with the governor before taking slot.mu and checking for an
 		// abort: a failure counts and a probe makes way for the next creation
 		// even when the slot no longer waits for this one.
-		verdict := w.settleStreamCreation(creation, err)
+		verdict, singleExhausted := w.settleStreamCreation(creation, err)
 		var (
 			discard      stream
 			cancelCreate bool
@@ -975,6 +976,7 @@ func (w *Writer) startSlotStreamCreationLocked(slot *streamSlot, admission strea
 		case err != nil:
 			creation.err = err
 			creation.verdict = verdict
+			creation.singleExhausted = singleExhausted
 			slot.activeGenerations--
 			cancelCreate = true
 		case slot.closed || slot.retiring || ownedCtx.Err() != nil:
@@ -1987,6 +1989,13 @@ func (w *Writer) finishResult(
 func (w *Writer) classifyFailure(
 	ctx context.Context, err error, slot *streamSlot, gen *streamGeneration, req requestSlice, postDispatch bool,
 ) (Verdict, bool, bool, bool) {
+	verdict, attemptEnded, siblingTeardown, shouldRetire, _ := w.classifyFailureOutcome(ctx, err, slot, gen, req, postDispatch)
+	return verdict, attemptEnded, siblingTeardown, shouldRetire
+}
+
+func (w *Writer) classifyFailureOutcome(
+	ctx context.Context, err error, slot *streamSlot, gen *streamGeneration, req requestSlice, postDispatch bool,
+) (Verdict, bool, bool, bool, bool) {
 	verdict, attemptEnded := w.classifyAppendFailure(ctx, err, req)
 	siblingTeardown := false
 	if !attemptEnded && verdict.Label != LabelShutdown && isTeardown(err) && w.isRetired(slot, gen) {
@@ -2006,15 +2015,16 @@ func (w *Writer) classifyFailure(
 		verdict.Class = Uncertain
 	}
 	retireForRecreate := verdict.StreamRecreate
+	singleExhausted := false
 	if retireForRecreate {
 		var epoch uint64
 		if gen != nil {
 			epoch = gen.recreateEpoch
 		}
-		verdict, retireForRecreate = w.governRecreate(verdict, epoch)
+		verdict, retireForRecreate, singleExhausted = w.governRecreateOutcome(verdict, epoch)
 	}
 	shouldRetire := retireForRecreate || attemptEnded || verdict.Class == Uncertain
-	return verdict, attemptEnded, siblingTeardown, shouldRetire
+	return verdict, attemptEnded, siblingTeardown, shouldRetire, singleExhausted
 }
 
 // classifyDispatchFailure classifies the failure of a request whose
@@ -2029,12 +2039,20 @@ func (w *Writer) classifyFailure(
 func (w *Writer) classifyDispatchFailure(
 	ctx context.Context, err error, slot *streamSlot, gen *streamGeneration, req requestSlice,
 ) (Verdict, bool, bool, bool) {
-	verdict, attemptEnded, siblingTeardown, shouldRetire := w.classifyFailure(ctx, err, slot, gen, req, false)
+	verdict, attemptEnded, siblingTeardown, shouldRetire, _ := w.classifyDispatchFailureOutcome(ctx, err, slot, gen, req)
+	return verdict, attemptEnded, siblingTeardown, shouldRetire
+}
+
+func (w *Writer) classifyDispatchFailureOutcome(
+	ctx context.Context, err error, slot *streamSlot, gen *streamGeneration, req requestSlice,
+) (Verdict, bool, bool, bool, bool) {
+	verdict, attemptEnded, siblingTeardown, shouldRetire, singleExhausted := w.classifyFailureOutcome(ctx, err, slot, gen, req, false)
 	if !attemptEnded && verdict.Class == Retryable && verdict.Label == LabelShutdown {
 		verdict.Class = Uncertain
 		shouldRetire = true
+		singleExhausted = false
 	}
-	return verdict, attemptEnded, siblingTeardown, shouldRetire
+	return verdict, attemptEnded, siblingTeardown, shouldRetire, singleExhausted
 }
 
 // deliveryRank orders verdicts by what a batch still owes its rows:
@@ -2111,7 +2129,7 @@ func (w *Writer) isShutdownTeardown(ctx context.Context, err error) bool {
 	return isTeardown(err) && w.lifecycleEnded()
 }
 
-func (w *Writer) classifyPreDispatchFailure(ctx context.Context, err error) Verdict {
+func (w *Writer) classifyPreDispatchFailure(ctx context.Context, err error) (Verdict, bool) {
 	var (
 		refusal     *recreateRefusal
 		creationErr *streamCreationError
@@ -2120,19 +2138,19 @@ func (w *Writer) classifyPreDispatchFailure(ctx context.Context, err error) Verd
 	case errors.Is(err, errWriterClosed) || w.isShutdownTeardown(ctx, err):
 		// Nothing was sent. The batch goes back to exporterhelper: a permanent
 		// verdict would drop telemetry the persistent queue could keep.
-		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelShutdown}
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelShutdown}, false
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelCanceled}
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelCanceled}, false
 	case errors.Is(err, errStreamRetired):
-		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelInvalidStream}
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelInvalidStream}, false
 	case errors.As(err, &refusal):
-		return refusal.verdict
+		return refusal.verdict, refusal.singleExhausted
 	case errors.As(err, &creationErr) && creationErr.verdict != (Verdict{}):
 		// The governor classified the factory's error, and counted it against
 		// the failure streak, when the creation finished.
-		return creationErr.verdict
+		return creationErr.verdict, creationErr.singleExhausted
 	default:
-		return Classify(err)
+		return Classify(err), false
 	}
 }
 
@@ -2243,12 +2261,13 @@ const (
 // does not admit, and carries the verdict for the refused batch along with
 // any warning deferred until the refusal actually terminates dispatch.
 type recreateRefusal struct {
-	verdict   Verdict
-	msg       string
-	warnKind  recreateRefusalWarnKind
-	streakID  uint64
-	notBefore time.Time
-	warn      *recreateWarning
+	verdict         Verdict
+	singleExhausted bool
+	msg             string
+	warnKind        recreateRefusalWarnKind
+	streakID        uint64
+	notBefore       time.Time
+	warn            *recreateWarning
 }
 
 func (r *recreateRefusal) Error() string { return r.msg }
@@ -2256,9 +2275,10 @@ func (r *recreateRefusal) Error() string { return r.msg }
 // streamCreationError reports a failed stream creation with the verdict the
 // governor reached for it when the factory returned.
 type streamCreationError struct {
-	table   string
-	verdict Verdict
-	err     error
+	table           string
+	verdict         Verdict
+	singleExhausted bool
+	err             error
 }
 
 func (e *streamCreationError) Error() string {
@@ -2318,13 +2338,15 @@ func (w *Writer) admitStreamCreation() (streamAdmission, *recreateRefusal) {
 	table, consecutive := w.opts.TableID(), g.consecutiveRecreateFailures
 	streakID, notBefore := g.recreateStreakID, g.recreateNotBefore
 	outage := g.outageLocked(now)
+	singleExhausted := g.singleRecreateExhausted && g.recreateLastSingle
 	terminal := func(msg string, kind recreateRefusalWarnKind, warning string) (streamAdmission, *recreateRefusal) {
 		return streamAdmission{}, &recreateRefusal{
-			verdict:  Verdict{Class: Permanent, Owner: OwnerExporter, Label: label},
-			msg:      msg,
-			warnKind: kind,
-			streakID: streakID,
-			warn:     &recreateWarning{msg: warning, label: label, consecutive: consecutive, outage: outage},
+			verdict:         Verdict{Class: Permanent, Owner: OwnerExporter, Label: label},
+			singleExhausted: singleExhausted,
+			msg:             msg,
+			warnKind:        kind,
+			streakID:        streakID,
+			warn:            &recreateWarning{msg: warning, label: label, consecutive: consecutive, outage: outage},
 		}
 	}
 	switch {
@@ -2339,14 +2361,16 @@ func (w *Writer) admitStreamCreation() (streamAdmission, *recreateRefusal) {
 			table, consecutive), recreateRefusalWarnSingleRecreate, singleRecreateWarning)
 	case !coolingDown:
 		return streamAdmission{}, &recreateRefusal{
-			verdict: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: label},
+			verdict:         Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: label},
+			singleExhausted: singleExhausted,
 			msg: fmt.Sprintf("write stream recreation for %s is waiting on another stream creation after %d consecutive failures",
 				table, consecutive),
 		}
 	}
 	wait := notBefore.Sub(now)
 	return streamAdmission{}, &recreateRefusal{
-		verdict: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: label},
+		verdict:         Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: label},
+		singleExhausted: singleExhausted,
 		msg: fmt.Sprintf("write stream recreation for %s is cooling down after %d consecutive failures; retry in %s",
 			table, consecutive, wait),
 		warnKind:  recreateRefusalWarnCoolingDown,
@@ -2437,6 +2461,20 @@ func (w *Writer) ImmediateStreamRecreatesExhausted() bool {
 	return exhausted
 }
 
+// singleRecreateExhaustedActive reports whether the governor is still in the
+// exhausted bare-precondition state (not cleared by a clean acknowledgement or
+// superseded by a non-SingleRecreate failure).
+func (w *Writer) singleRecreateExhaustedActive() bool {
+	g := w.gov()
+	if !g.recreateStreak.Load() {
+		return false
+	}
+	g.recreateMu.Lock()
+	active := g.singleRecreateExhausted && g.recreateLastSingle
+	g.recreateMu.Unlock()
+	return active
+}
+
 // creationRefusalWait reports whether the governor refuses stream creation now
 // and, when a cooldown alone is holding creations back (no probe in flight),
 // how long remains until that cooldown expires.
@@ -2476,19 +2514,26 @@ func (w *Writer) horizonExpiredLocked(g *recreateGovernor, now time.Time) bool {
 // creation was admitted at genEpoch. It returns the verdict for the failed
 // batch and whether the stream must still be retired.
 func (w *Writer) governRecreate(v Verdict, genEpoch uint64) (Verdict, bool) {
-	now := w.now()
-	g := w.gov()
-	g.recreateMu.Lock()
-	v, retire, warn := w.governRecreateLocked(g, v, genEpoch, now)
-	g.recreateMu.Unlock()
-	w.logRecreateWarning(warn)
+	v, retire, _ := w.governRecreateOutcome(v, genEpoch)
 	return v, retire
 }
 
-// governRecreateLocked is governRecreate for a caller that holds g.recreateMu.
-// It also returns the warning to log once g.recreateMu is released.
-func (w *Writer) governRecreateLocked(g *recreateGovernor, v Verdict, genEpoch uint64, now time.Time) (Verdict, bool, *recreateWarning) {
+func (w *Writer) governRecreateOutcome(v Verdict, genEpoch uint64) (Verdict, bool, bool) {
+	now := w.now()
+	g := w.gov()
+	g.recreateMu.Lock()
+	v, retire, singleExhausted, warn := w.governRecreateLocked(g, v, genEpoch, now)
+	g.recreateMu.Unlock()
+	w.logRecreateWarning(warn)
+	return v, retire, singleExhausted
+}
+
+// governRecreateLocked is governRecreateOutcome for a caller that holds
+// g.recreateMu. It also returns the warning to log once g.recreateMu is
+// released.
+func (w *Writer) governRecreateLocked(g *recreateGovernor, v Verdict, genEpoch uint64, now time.Time) (Verdict, bool, bool, *recreateWarning) {
 	retire := true
+	singleExhausted := false
 	var warn *recreateWarning
 	counted := g.consecutiveRecreateFailures == 0 || genEpoch == g.recreateEpoch
 	if counted {
@@ -2516,6 +2561,7 @@ func (w *Writer) governRecreateLocked(g *recreateGovernor, v Verdict, genEpoch u
 				}
 			}
 			retire = false
+			singleExhausted = true
 			// The stream is kept either way. The batch fails permanently
 			// only when the caller quarantines it, or once the streak has
 			// outlived the retry horizon.
@@ -2566,7 +2612,7 @@ func (w *Writer) governRecreateLocked(g *recreateGovernor, v Verdict, genEpoch u
 		warn.consecutive = g.consecutiveRecreateFailures
 		warn.outage = g.outageLocked(now)
 	}
-	return v, retire, warn
+	return v, retire, singleExhausted, warn
 }
 
 // settleStreamCreation reports a stream creation to the governor as soon as
@@ -2580,10 +2626,11 @@ func (w *Writer) governRecreateLocked(g *recreateGovernor, v Verdict, genEpoch u
 // even in an earlier streak, restarts nothing: whatever advanced the epoch is
 // newer news of the outage, and the streak's latest counted failure already
 // set the cooldown. It returns the verdict for a non-nil err.
-func (w *Writer) settleStreamCreation(creation *streamCreation, err error) Verdict {
+func (w *Writer) settleStreamCreation(creation *streamCreation, err error) (Verdict, bool) {
 	var (
-		v       Verdict
-		dialErr *slotDialError
+		v               Verdict
+		singleExhausted bool
+		dialErr         *slotDialError
 	)
 	switch {
 	case errors.As(err, &dialErr):
@@ -2592,7 +2639,7 @@ func (w *Writer) settleStreamCreation(creation *streamCreation, err error) Verdi
 		v = Classify(err)
 	}
 	if !v.StreamRecreate && !creation.probe {
-		return v
+		return v, false
 	}
 	now := w.now()
 	var warn *recreateWarning
@@ -2600,7 +2647,7 @@ func (w *Writer) settleStreamCreation(creation *streamCreation, err error) Verdi
 	g.recreateMu.Lock()
 	switch {
 	case v.StreamRecreate:
-		v, _, warn = w.governRecreateLocked(g, v, creation.recreateEpoch, now)
+		v, _, singleExhausted, warn = w.governRecreateLocked(g, v, creation.recreateEpoch, now)
 	case err != nil && (!creation.aborted.Load() || v.Label != LabelCanceled) &&
 		creation.recreateEpoch == g.recreateEpoch &&
 		g.consecutiveRecreateFailures > 0 && !now.Before(g.recreateNotBefore):
@@ -2612,7 +2659,7 @@ func (w *Writer) settleStreamCreation(creation *streamCreation, err error) Verdi
 	}
 	g.recreateMu.Unlock()
 	w.logRecreateWarning(warn)
-	return v
+	return v, singleExhausted
 }
 
 // noteRecreateSuccess ends the failure streak on a clean acknowledgement. The
@@ -2702,6 +2749,12 @@ type AppendOutcome struct {
 	Verdict Verdict
 	// Err is the first transport-level error, kept for diagnosis.
 	Err error
+	// SingleRecreateExhausted reports that a generic FailedPrecondition
+	// (Verdict.SingleRecreate) also failed the streak's single fresh stream,
+	// or was refused by the governor while that streak remains exhausted, even
+	// when Verdict.Class stays Retryable because QuarantineEnabled is false
+	// and RetryHorizon has not expired.
+	SingleRecreateExhausted bool
 }
 
 // IsAcked reports whether rowIndex (in the batch passed to Append) belongs to a
@@ -3088,7 +3141,8 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 	}
 	slots, err := w.beginAppend()
 	if err != nil {
-		return AppendOutcome{Verdict: w.classifyPreDispatchFailure(ctx, err), Err: err}
+		v, singleExhausted := w.classifyPreDispatchFailure(ctx, err)
+		return AppendOutcome{Verdict: v, Err: err, SingleRecreateExhausted: singleExhausted}
 	}
 	defer w.appendWG.Done()
 
@@ -3108,9 +3162,11 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 	if len(slots) == 1 {
 		gen, serr := w.ensureSlotStream(ctx, slots[0])
 		if serr != nil {
+			v, singleExhausted := w.classifyPreDispatchFailure(ctx, serr)
 			return AppendOutcome{
-				Verdict: w.classifyPreDispatchFailure(ctx, serr),
-				Err:     MarkEndedBeforeSend(ctx, serr),
+				Verdict:                 v,
+				Err:                     MarkEndedBeforeSend(ctx, serr),
+				SingleRecreateExhausted: singleExhausted,
 			}
 		}
 		slotGens[0] = gen
@@ -3126,14 +3182,22 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 	// across every request: the exporter drops all rows of a permanent batch,
 	// so one request's permanent rejection must not decide for rows another
 	// request still owes.
-	fail := func(v Verdict, err error) {
+	fail := func(v Verdict, err error, singleExhausted bool) {
 		if out.Err == nil {
 			out.Err = err
 			out.Verdict = v
+			out.SingleRecreateExhausted = singleExhausted
 			return
 		}
-		if deliveryRank(v) > deliveryRank(out.Verdict) {
+		rank, curRank := deliveryRank(v), deliveryRank(out.Verdict)
+		switch {
+		case rank > curRank:
 			out.Verdict = v
+			out.SingleRecreateExhausted = singleExhausted
+		case rank == curRank && singleExhausted && !out.SingleRecreateExhausted:
+			out.Verdict = v
+			out.Err = err
+			out.SingleRecreateExhausted = true
 		}
 	}
 	// Once the batch must be replayed anyway, dispatching more of it would
@@ -3234,13 +3298,13 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 			return
 		}
 		if rerr != nil {
-			v, attemptEnded, siblingTeardown, shouldRetire := w.classifyFailure(ctx, rerr, p.slot, p.gen, p.req, true)
+			v, attemptEnded, siblingTeardown, shouldRetire, singleExhausted := w.classifyFailureOutcome(ctx, rerr, p.slot, p.gen, p.req, true)
 			if invalidRowErrs > 0 && !attemptEnded && !siblingTeardown && v.Class != Uncertain {
 				var epoch uint64
 				if p.gen != nil {
 					epoch = p.gen.recreateEpoch
 				}
-				v, shouldRetire = w.governRecreate(Verdict{
+				v, shouldRetire, singleExhausted = w.governRecreateOutcome(Verdict{
 					Class:          Retryable,
 					Owner:          OwnerExporterHelper,
 					Label:          LabelInternal,
@@ -3255,6 +3319,7 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 				// stream meanwhile leaves it no less doomed.
 				if doomedV, ok := doomedVerdict(p.gen); ok {
 					v = doomedV
+					singleExhausted = false
 				}
 			}
 			if attemptEnded {
@@ -3275,7 +3340,7 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 			}
 			w.recordFailureFeedback(v, attemptEnded, siblingTeardown, elapsed)
 			// Keep draining all other results already dispatched by this call.
-			fail(v, rerr)
+			fail(v, rerr, singleExhausted)
 			return
 		}
 		w.finishResult(p.slot, p.gen, p.reqBytes, elapsed)
@@ -3339,7 +3404,8 @@ dispatch:
 					if errors.As(serr, &refusal) {
 						if len(slots) > 1 && anyLiveStream(slots) {
 							if err := ctx.Err(); err != nil {
-								fail(w.classifyPreDispatchFailure(ctx, err), err)
+								v, se := w.classifyPreDispatchFailure(ctx, err)
+								fail(v, err, se)
 								break dispatch
 							}
 							kicked = nil
@@ -3347,7 +3413,8 @@ dispatch:
 						}
 						w.logRecreateRefusal(refusal)
 					}
-					fail(w.classifyPreDispatchFailure(ctx, serr), serr)
+					v, se := w.classifyPreDispatchFailure(ctx, serr)
+					fail(v, serr, se)
 					break dispatch
 				}
 				if gen == nil {
@@ -3366,7 +3433,8 @@ dispatch:
 					w.releaseRetiredSlotGens(slots, slotGens)
 					continue
 				}
-				fail(w.classifyPreDispatchFailure(ctx, acquireErr), acquireErr)
+				v, se := w.classifyPreDispatchFailure(ctx, acquireErr)
+				fail(v, acquireErr, se)
 				break dispatch
 			}
 			if acquired {
@@ -3382,13 +3450,15 @@ dispatch:
 			w.releaseRetiredSlotGens(slots, slotGens)
 			if len(slots) > 1 {
 				if waitErr := w.waitForAnySlotOrBytes(ctx, slots, reqBytes); waitErr != nil {
-					fail(w.classifyPreDispatchFailure(ctx, waitErr), waitErr)
+					v, se := w.classifyPreDispatchFailure(ctx, waitErr)
+					fail(v, waitErr, se)
 					break dispatch
 				}
 				continue
 			}
 			if acquireErr := w.waitForDispatchSlot(ctx, slot, gen, reqBytes); acquireErr != nil {
-				fail(w.classifyPreDispatchFailure(ctx, acquireErr), acquireErr)
+				v, se := w.classifyPreDispatchFailure(ctx, acquireErr)
+				fail(v, acquireErr, se)
 				break dispatch
 			}
 			break
@@ -3418,7 +3488,7 @@ dispatch:
 			// teardown completes before a sibling slot can reuse those bytes.
 			// A terminal verdict instead waits while the batch has requests
 			// in flight on the stream (see retire).
-			v, attemptEnded, siblingTeardown, shouldRetire := w.classifyDispatchFailure(ctx, aerr, slot, gen, req)
+			v, attemptEnded, siblingTeardown, shouldRetire, singleExhausted := w.classifyDispatchFailureOutcome(ctx, aerr, slot, gen, req)
 			if shouldRetire && retire(slot, gen, v) {
 				w.waitGenerationTeardown(ctx, gen)
 			}
@@ -3427,7 +3497,7 @@ dispatch:
 			}
 			w.releaseDispatchSlot(slot, gen, reqBytes)
 			w.recordFailureFeedback(v, attemptEnded, siblingTeardown, w.now().Sub(dispatched))
-			fail(v, aerr)
+			fail(v, aerr, singleExhausted)
 			continue
 		}
 		w.registerResult(slot, gen)
@@ -3455,6 +3525,9 @@ dispatch:
 	}
 	if !sent {
 		out.Err = MarkEndedBeforeSend(ctx, out.Err)
+	}
+	if out.SingleRecreateExhausted && (out.AcknowledgedRows > 0 || !w.singleRecreateExhaustedActive()) {
+		out.SingleRecreateExhausted = false
 	}
 	return out
 }

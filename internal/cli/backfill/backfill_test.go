@@ -2940,6 +2940,12 @@ func TestBackfillStreamPoolSizeWithCallerWriteClientOptions(t *testing.T) {
 	}
 }
 
+type staticTestTokenProvider string
+
+func (p staticTestTokenProvider) Token(context.Context) (*auth.Token, error) {
+	return &auth.Token{Value: string(p), Type: "Bearer"}, nil
+}
+
 func TestNewGCSStoreUniverseDomainResolution(t *testing.T) {
 	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
 
@@ -2969,6 +2975,109 @@ func TestNewGCSStoreUniverseDomainResolution(t *testing.T) {
 		defer store.close()
 		if store.baseURL != defaultGCSEndpoint {
 			t.Errorf("baseURL = %q, want %q", store.baseURL, defaultGCSEndpoint)
+		}
+	})
+
+	t.Run("rejects blank and malformed GOOGLE_CLOUD_UNIVERSE_DOMAIN including dry run", func(t *testing.T) {
+		for _, raw := range []string{
+			"   ",
+			"\t\n",
+			"googleapis.com.",
+			"sovereign.example.",
+			"attacker.example/hijack?",
+			"https://sovereign.example",
+			"sovereign.example:443",
+			"sovereign.example#frag",
+			"localhost",
+		} {
+			t.Run(fmt.Sprintf("%q", raw), func(t *testing.T) {
+				t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", raw)
+
+				if _, err := newGCSStore(context.Background(), Config{MaxAttempts: 1}, option.WithoutAuthentication()); err == nil || !strings.Contains(err.Error(), "invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN") {
+					t.Fatalf("newGCSStore(raw=%q) error = %v, want invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN", raw, err)
+				}
+				if _, err := Run(context.Background(), Config{
+					Source:  testSource,
+					Project: testProject,
+					Dataset: testDataset,
+					Signal:  SignalTraces,
+					DryRun:  true,
+				}); err == nil || !strings.Contains(err.Error(), "invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN") {
+					t.Fatalf("Run(DryRun=true, raw=%q) error = %v, want invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN", raw, err)
+				}
+			})
+		}
+	})
+
+	t.Run("padded_and_mixed_case_env_matches_gcs_auth_and_base_url", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			rawEnv      string
+			credDomain  string
+			wantBaseURL string
+		}{
+			{
+				name:        "padded_mixed_case_gdu",
+				rawEnv:      "  GoogleAPIs.com  ",
+				credDomain:  "googleapis.com",
+				wantBaseURL: defaultGCSEndpoint,
+			},
+			{
+				name:        "padded_uppercase_tpc",
+				rawEnv:      "  SOVEREIGN.EXAMPLE  ",
+				credDomain:  "sovereign.example",
+				wantBaseURL: "https://storage.sovereign.example",
+			},
+			{
+				name:        "mixed_case_tpc_with_hyphen",
+				rawEnv:      "Apis-Tpclp.Goog",
+				credDomain:  "apis-tpclp.goog",
+				wantBaseURL: "https://storage.apis-tpclp.goog",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.rawEnv)
+
+				// Base URL derivation without custom endpoint.
+				storeNoEP, err := newGCSStore(context.Background(), Config{MaxAttempts: 1}, option.WithoutAuthentication())
+				if err != nil {
+					t.Fatalf("newGCSStore(WithoutAuthentication): %v", err)
+				}
+				defer storeNoEP.close()
+				if storeNoEP.baseURL != tc.wantBaseURL {
+					t.Fatalf("baseURL = %q, want %q", storeNoEP.baseURL, tc.wantBaseURL)
+				}
+
+				// Real authenticated transport request validates universe domain
+				// consistently with canonicalized env (no split-brain with openSinks).
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"items":[]}`)
+				}))
+				defer srv.Close()
+
+				creds := auth.NewCredentials(&auth.CredentialsOptions{
+					TokenProvider: staticTestTokenProvider("gcs-tok"),
+					UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+						return tc.credDomain, nil
+					}),
+				})
+				storeAuth, err := newGCSStore(
+					context.Background(),
+					Config{MaxAttempts: 1, RetryBackoff: time.Millisecond, RetryMaxBackoff: time.Millisecond},
+					option.WithEndpoint(srv.URL),
+					option.WithAuthCredentials(creds),
+				)
+				if err != nil {
+					t.Fatalf("newGCSStore(auth): %v", err)
+				}
+				defer storeAuth.close()
+
+				if err := storeAuth.List(context.Background(), "b", "exports/", func(Object) error { return nil }); err != nil {
+					t.Fatalf("List(rawEnv=%q, credDomain=%q) error = %v", tc.rawEnv, tc.credDomain, err)
+				}
+			})
 		}
 	})
 }
@@ -3573,6 +3682,49 @@ func TestRunMultiStreamPoolRecoversExpiredIdleSlotsAndFailsOnPersistentError(t *
 		}
 	})
 
+	t.Run("partially_warm_pool_persistent_bare_failed_precondition_aborts_with_PermanentError", func(t *testing.T) {
+		srv, writeOpts := newExpiringPoolWriteServer(t)
+		srv.barePrecond = true
+		store := &memStore{objects: map[string][]byte{}}
+		for i := 1; i <= 5; i++ {
+			store.objects[fmt.Sprintf("exports/%02d.jsonl", i)] = jsonl(spansLine(t, 1, fmt.Sprintf("s%d", i), spanStart))
+		}
+		rep, err := Run(context.Background(), Config{
+			Source:             testSource,
+			Project:            testProject,
+			Dataset:            testDataset,
+			Signal:             SignalTraces,
+			BatchSize:          1,
+			MaxWorkers:         1,
+			StreamPoolSize:     3,
+			MaxAttempts:        5,
+			RetryBackoff:       time.Millisecond,
+			RetryMaxBackoff:    time.Millisecond,
+			Store:              store,
+			WriteClientOptions: writeOpts,
+			OnObject: func(res ObjectResult) {
+				if strings.HasSuffix(res.Object, "/exports/02.jsonl") {
+					srv.setExpireAll(true)
+				}
+			},
+		})
+		var permanent *PermanentError
+		if !errors.As(err, &permanent) || permanent.Label != bqi.LabelInvalidStream || permanent.Table != DefaultTracesTable {
+			t.Fatalf("Run() error = %v, want *PermanentError labeled %s on %s", err, bqi.LabelInvalidStream, DefaultTracesTable)
+		}
+		if rep == nil || rep.Complete() || rep.FailedObjects != 0 || rep.Error != err.Error() {
+			t.Fatalf("report = %+v, want aborted on object 3 with 0 transient FailedObjects", rep)
+		}
+		if got := signalReport(t, rep, SignalTraces); got.Appended != 2 || got.Unwritten != 1 {
+			t.Fatalf("traces report = %+v, want Appended=2 Unwritten=1", got)
+		}
+		streamsOpened, appendCalls, ackedRows := srv.counts()
+		if streamsOpened != 4 || appendCalls != 6 || ackedRows != 2 {
+			t.Fatalf("server counts = (streams=%d, calls=%d, acked=%d), want (4, 6, 2)",
+				streamsOpened, appendCalls, ackedRows)
+		}
+	})
+
 	t.Run("cold_pool_schema_mismatch_returns_PermanentError_and_aborts", func(t *testing.T) {
 		e := newTestEnv(t)
 		for i := 1; i <= 3; i++ {
@@ -3783,6 +3935,69 @@ func TestRunMultiStreamPoolRecoversExpiredIdleSlotsAndFailsOnPersistentError(t *
 	})
 }
 
+func findTransportResponseHeaderTimeout(rt http.RoundTripper) (time.Duration, bool) {
+	seen := map[uintptr]bool{}
+	rtType := reflect.TypeFor[http.RoundTripper]()
+	httpTrType := reflect.TypeFor[*http.Transport]()
+	var walk func(reflect.Value) (time.Duration, bool)
+	walk = func(v reflect.Value) (time.Duration, bool) {
+		if !v.IsValid() {
+			return 0, false
+		}
+		for v.Kind() == reflect.Interface {
+			if v.IsNil() {
+				return 0, false
+			}
+			v = v.Elem()
+		}
+		if v.Type() == httpTrType {
+			if v.IsNil() {
+				return 0, false
+			}
+			f := v.Elem().FieldByName("ResponseHeaderTimeout")
+			if f.IsValid() && f.Kind() == reflect.Int64 {
+				return time.Duration(f.Int()), true
+			}
+			return 0, false
+		}
+		if v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				return 0, false
+			}
+			ptr := v.Pointer()
+			if seen[ptr] {
+				return 0, false
+			}
+			seen[ptr] = true
+			v = v.Elem()
+		}
+		if v.Kind() != reflect.Struct {
+			return 0, false
+		}
+		for i := range v.NumField() {
+			f := v.Field(i)
+			if !f.Type().Implements(rtType) {
+				continue
+			}
+			if d, ok := walk(f); ok {
+				return d, true
+			}
+		}
+		return 0, false
+	}
+	return walk(reflect.ValueOf(rt))
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type testNetTimeoutError struct{ msg string }
+
+func (e testNetTimeoutError) Error() string   { return e.msg }
+func (e testNetTimeoutError) Timeout() bool   { return true }
+func (e testNetTimeoutError) Temporary() bool { return true }
+
 func TestGCSStoreOpenResponseHeaderTimeoutAndStreamingBody(t *testing.T) {
 	t.Run("newGCSStore_defaults_header_timeout_and_allows_WithHTTPClient", func(t *testing.T) {
 		gs, err := newGCSStore(
@@ -3800,6 +4015,17 @@ func TestGCSStoreOpenResponseHeaderTimeoutAndStreamingBody(t *testing.T) {
 		if gs.openHeaderTimeout != defaultGCSOpenResponseHeaderTimeout {
 			t.Fatalf("newGCSStore openHeaderTimeout = %v, want %v", gs.openHeaderTimeout, defaultGCSOpenResponseHeaderTimeout)
 		}
+		if !gs.ownedTransportHeaderTimeout {
+			t.Fatal("newGCSStore ownedTransportHeaderTimeout = false, want true")
+		}
+		defaultHeaderTimeout, ok := findTransportResponseHeaderTimeout(gs.client.Transport)
+		if !ok {
+			t.Fatalf("could not unwrap *http.Transport from %T", gs.client.Transport)
+		}
+		if defaultHeaderTimeout != defaultGCSOpenResponseHeaderTimeout {
+			t.Fatalf("default base transport ResponseHeaderTimeout = %v, want %v",
+				defaultHeaderTimeout, defaultGCSOpenResponseHeaderTimeout)
+		}
 
 		gsCustomTimeout, err := newGCSStore(
 			context.Background(),
@@ -3814,11 +4040,42 @@ func TestGCSStoreOpenResponseHeaderTimeoutAndStreamingBody(t *testing.T) {
 		if gsCustomTimeout.openHeaderTimeout != 15*time.Second {
 			t.Fatalf("openHeaderTimeout = %v, want 15s", gsCustomTimeout.openHeaderTimeout)
 		}
+		customHeaderTimeout, ok := findTransportResponseHeaderTimeout(gsCustomTimeout.client.Transport)
+		if !ok {
+			t.Fatalf("could not unwrap *http.Transport from %T", gsCustomTimeout.client.Transport)
+		}
+		if customHeaderTimeout != 15*time.Second {
+			t.Fatalf("custom timeout base transport ResponseHeaderTimeout = %v, want 15s",
+				customHeaderTimeout)
+		}
 
+		gsNilClient, err := newGCSStore(
+			context.Background(),
+			Config{MaxAttempts: 1, RetryBackoff: time.Millisecond, RetryMaxBackoff: time.Millisecond},
+			option.WithoutAuthentication(),
+			option.WithHTTPClient(nil),
+		)
+		if err != nil {
+			t.Fatalf("newGCSStore(WithHTTPClient(nil)): %v", err)
+		}
+		defer gsNilClient.close()
+		if !gsNilClient.ownedTransportHeaderTimeout {
+			t.Fatal("WithHTTPClient(nil) ownedTransportHeaderTimeout = false, want true")
+		}
+		nilClientHeaderTimeout, ok := findTransportResponseHeaderTimeout(gsNilClient.client.Transport)
+		if !ok {
+			t.Fatalf("could not unwrap *http.Transport from %T", gsNilClient.client.Transport)
+		}
+		if nilClientHeaderTimeout != defaultGCSOpenResponseHeaderTimeout {
+			t.Fatalf("WithHTTPClient(nil) base transport ResponseHeaderTimeout = %v, want %v",
+				nilClientHeaderTimeout, defaultGCSOpenResponseHeaderTimeout)
+		}
+
+		customTr := &http.Transport{ResponseHeaderTimeout: 90 * time.Second}
 		gsCustomClient, err := newGCSStore(
 			context.Background(),
 			Config{MaxAttempts: 1, RetryBackoff: time.Millisecond, RetryMaxBackoff: time.Millisecond},
-			option.WithHTTPClient(&http.Client{}),
+			option.WithHTTPClient(&http.Client{Transport: customTr}),
 		)
 		if err != nil {
 			t.Fatalf("newGCSStore(WithHTTPClient): %v", err)
@@ -3826,6 +4083,12 @@ func TestGCSStoreOpenResponseHeaderTimeoutAndStreamingBody(t *testing.T) {
 		defer gsCustomClient.close()
 		if gsCustomClient.openHeaderTimeout != defaultGCSOpenResponseHeaderTimeout {
 			t.Fatalf("openHeaderTimeout with custom client = %v, want %v", gsCustomClient.openHeaderTimeout, defaultGCSOpenResponseHeaderTimeout)
+		}
+		if gsCustomClient.ownedTransportHeaderTimeout {
+			t.Fatal("WithHTTPClient(custom) ownedTransportHeaderTimeout = true, want false")
+		}
+		if got := gsCustomClient.effectiveTransportHeaderTimeout(120 * time.Second); got != 90*time.Second {
+			t.Fatalf("custom client effectiveTransportHeaderTimeout(120s) = %v, want 90s (must not clamp to uninstalled 60s openHeaderTimeout)", got)
 		}
 	})
 
@@ -4165,6 +4428,281 @@ func TestGCSStoreOpenResponseHeaderTimeoutAndStreamingBody(t *testing.T) {
 				t.Fatalf("Open() error = %q, want preserved last HTTP 503 error", err.Error())
 			}
 		})
+
+		t.Run("custom_http_client_list_does_not_clamp_to_uninstalled_open_header_timeout", func(t *testing.T) {
+			var attempts atomic.Int32
+			releaseStall := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if attempts.Add(1) == 1 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, `{"error":{"message":"custom busy"}}`)
+					return
+				}
+				select {
+				case <-releaseStall:
+				case <-r.Context().Done():
+				}
+			}))
+			t.Cleanup(srv.Close)
+			t.Cleanup(func() { close(releaseStall) })
+
+			tr := srv.Client().Transport.(*http.Transport).Clone()
+			tr.ResponseHeaderTimeout = 75 * time.Millisecond
+			t.Cleanup(tr.CloseIdleConnections)
+
+			gs, err := newGCSStore(
+				context.Background(),
+				Config{MaxAttempts: 2, RetryBackoff: time.Millisecond, RetryMaxBackoff: time.Millisecond},
+				option.WithEndpoint(srv.URL),
+				option.WithHTTPClient(&http.Client{Transport: tr}),
+			)
+			if err != nil {
+				t.Fatalf("newGCSStore(WithHTTPClient): %v", err)
+			}
+			defer gs.close()
+			gs.listPageTimeout = 90 * time.Second
+			gs.openHeaderTimeout = 20 * time.Millisecond
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			err = gs.List(ctx, "b", "exports/", func(Object) error { return nil })
+			if err == nil {
+				t.Fatal("List() error = nil, want timeout error")
+			}
+			if !strings.Contains(err.Error(), "attempt 2/2 timed out awaiting response headers after 75ms") {
+				t.Fatalf("List() error = %q, want 75ms transport header timeout (must not clamp to uninstalled 20ms openHeaderTimeout)", err.Error())
+			}
+			if !strings.Contains(err.Error(), "(last HTTP error: HTTP 503: custom busy)") {
+				t.Fatalf("List() error = %q, want preserved last HTTP 503 error", err.Error())
+			}
+		})
+
+		t.Run("non_header_deadline_exceeded_formats_as_generic_timeout", func(t *testing.T) {
+			var attempts atomic.Int32
+			oauthTimeoutErr := fmt.Errorf("oauth2: token fetch: %w", context.DeadlineExceeded)
+			store := &gcsStore{
+				client: &http.Client{
+					Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+						if attempts.Add(1) == 1 {
+							return &http.Response{
+								StatusCode: http.StatusServiceUnavailable,
+								Header:     http.Header{"Content-Type": []string{"application/json"}},
+								Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"oauth retry"}}`)),
+							}, nil
+						}
+						return nil, oauthTimeoutErr
+					}),
+				},
+				baseURL:           "https://storage.example",
+				cleanup:           func() {},
+				attempts:          2,
+				backoff:           time.Millisecond,
+				maxBackoff:        time.Millisecond,
+				listPageTimeout:   90 * time.Second,
+				openHeaderTimeout: 60 * time.Second,
+			}
+
+			rc, err := store.Open(context.Background(), "b", Object{Name: "token-timeout.jsonl"})
+			if rc != nil {
+				_ = rc.Close()
+			}
+			if err == nil {
+				t.Fatal("Open() error = nil, want generic timeout error")
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Open() error = %v, want wrapped context.DeadlineExceeded", err)
+			}
+			if strings.Contains(err.Error(), "awaiting response headers") {
+				t.Fatalf("Open() error = %q, must not label non-header DeadlineExceeded as awaiting response headers", err.Error())
+			}
+			if !strings.Contains(err.Error(), "attempt 2/2 timed out:") {
+				t.Fatalf("Open() error = %q, want generic attempt timeout formatting", err.Error())
+			}
+			if !strings.Contains(err.Error(), "(last HTTP error: HTTP 503: oauth retry)") {
+				t.Fatalf("Open() error = %q, want preserved last HTTP 503 error", err.Error())
+			}
+		})
+
+		t.Run("wrapped_custom_transport_header_timeout_omits_inaccurate_duration", func(t *testing.T) {
+			var attempts atomic.Int32
+			customClient := &http.Client{
+				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					if attempts.Add(1) == 1 {
+						return &http.Response{
+							StatusCode: http.StatusServiceUnavailable,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"wrapped busy"}}`)),
+						}, nil
+					}
+					return nil, testNetTimeoutError{msg: "net/http: timeout awaiting response headers"}
+				}),
+			}
+			gs, err := newGCSStore(
+				context.Background(),
+				Config{MaxAttempts: 2, RetryBackoff: time.Millisecond, RetryMaxBackoff: time.Millisecond},
+				option.WithEndpoint("https://storage.example"),
+				option.WithHTTPClient(customClient),
+			)
+			if err != nil {
+				t.Fatalf("newGCSStore(WithHTTPClient): %v", err)
+			}
+			defer gs.close()
+
+			rc, err := gs.Open(context.Background(), "b", Object{Name: "wrapped-header-timeout.jsonl"})
+			if rc != nil {
+				_ = rc.Close()
+			}
+			if err == nil {
+				t.Fatal("Open() error = nil, want header timeout error")
+			}
+			if !strings.Contains(err.Error(), "attempt 2/2 timed out awaiting response headers:") {
+				t.Fatalf("Open() error = %q, want header timeout without inaccurate duration", err.Error())
+			}
+			if strings.Contains(err.Error(), "after ") {
+				t.Fatalf("Open() error = %q, must omit inaccurate 'after <duration>' for wrapped non-*http.Transport", err.Error())
+			}
+			if !strings.Contains(err.Error(), "(last HTTP error: HTTP 503: wrapped busy)") {
+				t.Fatalf("Open() error = %q, want preserved last HTTP 503 error", err.Error())
+			}
+		})
+
+		t.Run("http2_transport_header_timeout_preserves_attempt_and_last_status_error", func(t *testing.T) {
+			var attempts atomic.Int32
+			releaseStall := make(chan struct{})
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.ProtoMajor != 2 {
+					t.Errorf("request ProtoMajor = %d, want 2 (HTTP/2)", r.ProtoMajor)
+				}
+				if attempts.Add(1) == 1 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, `{"error":{"message":"h2 overloaded"}}`)
+					return
+				}
+				select {
+				case <-releaseStall:
+				case <-r.Context().Done():
+				}
+			}))
+			srv.EnableHTTP2 = true
+			srv.StartTLS()
+			t.Cleanup(srv.Close)
+			t.Cleanup(func() { close(releaseStall) })
+
+			tr := srv.Client().Transport.(*http.Transport).Clone()
+			tr.ResponseHeaderTimeout = 40 * time.Millisecond
+			t.Cleanup(tr.CloseIdleConnections)
+
+			store := &gcsStore{
+				client:            &http.Client{Transport: tr},
+				baseURL:           srv.URL,
+				cleanup:           func() {},
+				attempts:          2,
+				backoff:           time.Millisecond,
+				maxBackoff:        time.Millisecond,
+				listPageTimeout:   5 * time.Second,
+				openHeaderTimeout: 5 * time.Second,
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			err := store.List(ctx, "b", "exports/", func(Object) error { return nil })
+			if err == nil {
+				t.Fatal("List() error = nil, want HTTP/2 transport header timeout error")
+			}
+			var netErr net.Error
+			if !errors.As(err, &netErr) || !netErr.Timeout() {
+				t.Fatalf("List() error = %v, want wrapped net.Error timeout", err)
+			}
+			if !strings.Contains(err.Error(), "attempt 2/2 timed out awaiting response headers after 40ms") {
+				t.Fatalf("List() error = %q, want formatted attempt + header timeout duration", err.Error())
+			}
+			if !strings.Contains(err.Error(), "(last HTTP error: HTTP 503: h2 overloaded)") {
+				t.Fatalf("List() error = %q, want preserved last HTTP 503 error", err.Error())
+			}
+		})
+
+		t.Run("generic_net_timeout_preserves_attempt_and_last_status_error", func(t *testing.T) {
+			var attempts atomic.Int32
+			store := &gcsStore{
+				client: &http.Client{
+					Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+						if attempts.Add(1) == 1 {
+							return &http.Response{
+								StatusCode: http.StatusServiceUnavailable,
+								Header:     http.Header{"Content-Type": []string{"application/json"}},
+								Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"tls stall"}}`)),
+							}, nil
+						}
+						return nil, testNetTimeoutError{msg: "net/http: TLS handshake timeout"}
+					}),
+				},
+				baseURL:           "https://storage.example",
+				cleanup:           func() {},
+				attempts:          2,
+				backoff:           time.Millisecond,
+				maxBackoff:        time.Millisecond,
+				listPageTimeout:   5 * time.Second,
+				openHeaderTimeout: 5 * time.Second,
+			}
+			err := store.List(context.Background(), "b", "exports/", func(Object) error { return nil })
+			if err == nil {
+				t.Fatal("List() error = nil, want net timeout error")
+			}
+			if !strings.Contains(err.Error(), "attempt 2/2 timed out:") {
+				t.Fatalf("List() error = %q, want attempt count on net timeout", err.Error())
+			}
+			if !strings.Contains(err.Error(), "(last HTTP error: HTTP 503: tls stall)") {
+				t.Fatalf("List() error = %q, want preserved last HTTP 503 error", err.Error())
+			}
+		})
+	})
+
+	t.Run("open_close_cancels_per_attempt_context", func(t *testing.T) {
+		var reqCtx context.Context
+		store := &gcsStore{
+			client: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					reqCtx = r.Context()
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("stream-body")),
+					}, nil
+				}),
+			},
+			baseURL:           "https://storage.example",
+			cleanup:           func() {},
+			attempts:          1,
+			backoff:           time.Millisecond,
+			maxBackoff:        time.Millisecond,
+			openHeaderTimeout: 5 * time.Second,
+		}
+
+		rc, err := store.Open(context.Background(), "b", Object{Name: "stream.jsonl"})
+		if err != nil {
+			t.Fatalf("Open() error = %v", err)
+		}
+		if reqCtx == nil {
+			t.Fatal("RoundTrip did not capture request context")
+		}
+		if err := reqCtx.Err(); err != nil {
+			t.Fatalf("per-attempt request context canceled before Close(): %v", err)
+		}
+		body, err := io.ReadAll(rc)
+		if err != nil || string(body) != "stream-body" {
+			t.Fatalf("ReadAll = (%q, %v), want (%q, nil)", string(body), err, "stream-body")
+		}
+		if err := reqCtx.Err(); err != nil {
+			t.Fatalf("per-attempt request context canceled before Close(): %v", err)
+		}
+		if err := rc.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		if !errors.Is(reqCtx.Err(), context.Canceled) {
+			t.Fatalf("per-attempt request context Err() after Close() = %v, want context.Canceled", reqCtx.Err())
+		}
 	})
 }
 
@@ -4253,51 +4791,190 @@ func TestOpenSinksPropagatesUniverseDomainFromEnv(t *testing.T) {
 		}
 	})
 
-	t.Run("omits_universe_domain_when_env_unset_or_blank", func(t *testing.T) {
-		for _, raw := range []string{"", "   "} {
-			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", raw)
+	t.Run("canonicalizes_default_googleapis_universe_domain_case", func(t *testing.T) {
+		for _, raw := range []string{"GOOGLEAPIS.COM", "  GoogleAPIs.com  ", "googleapis.com"} {
+			t.Run(strings.TrimSpace(raw), func(t *testing.T) {
+				t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", raw)
 
-			var (
-				gotClientUniverse string
-				capturedOpts      []option.ClientOption
-			)
-			origCreds := newWriteCredentials
-			newWriteCredentials = func(
-				_ credentials.DetectOptions,
-				_ []byte,
-				_ googlehttp.CredentialsPolicy,
-				clientUniverse string,
-			) (*auth.Credentials, func(), error) {
-				gotClientUniverse = clientUniverse
-				return auth.NewCredentials(&auth.CredentialsOptions{}), func() {}, nil
-			}
-			sentinel := errors.New("stop-after-capture")
-			origClient := newWriteClient
-			newWriteClient = func(_ context.Context, _ string, opts ...option.ClientOption) (*managedwriter.Client, error) {
-				capturedOpts = slices.Clone(opts)
-				return nil, sentinel
-			}
+				var (
+					gotClientUniverse string
+					capturedOpts      []option.ClientOption
+				)
+				origCreds := newWriteCredentials
+				t.Cleanup(func() { newWriteCredentials = origCreds })
+				newWriteCredentials = func(
+					_ credentials.DetectOptions,
+					_ []byte,
+					_ googlehttp.CredentialsPolicy,
+					clientUniverse string,
+				) (*auth.Credentials, func(), error) {
+					gotClientUniverse = clientUniverse
+					return auth.NewCredentials(&auth.CredentialsOptions{}), func() {}, nil
+				}
+				sentinel := errors.New("stop-after-capture")
+				origClient := newWriteClient
+				t.Cleanup(func() { newWriteClient = origClient })
+				newWriteClient = func(_ context.Context, _ string, opts ...option.ClientOption) (*managedwriter.Client, error) {
+					capturedOpts = slices.Clone(opts)
+					return nil, sentinel
+				}
 
-			_, _, err := openSinks(Config{
-				Source:         testSource,
-				Project:        testProject,
-				Dataset:        testDataset,
-				Signal:         SignalTraces,
-				TracesTable:    DefaultTracesTable,
-				StreamPoolSize: 1,
+				_, _, err := openSinks(Config{
+					Source:         testSource,
+					Project:        testProject,
+					Dataset:        testDataset,
+					Signal:         SignalTraces,
+					TracesTable:    DefaultTracesTable,
+					StreamPoolSize: 1,
+				})
+				if !errors.Is(err, sentinel) {
+					t.Fatalf("raw=%q: openSinks() error = %v, want sentinel", raw, err)
+				}
+				if gotClientUniverse != "googleapis.com" {
+					t.Fatalf("raw=%q: clientUniverse = %q, want %q", raw, gotClientUniverse, "googleapis.com")
+				}
+				gotOptUniverse, found := explicitUniverseDomainOption(capturedOpts)
+				if !found || gotOptUniverse != "googleapis.com" {
+					t.Fatalf("raw=%q: explicit option.WithUniverseDomain = (%q, %v), want (%q, true)",
+						raw, gotOptUniverse, found, "googleapis.com")
+				}
 			})
-			newWriteCredentials = origCreds
-			newWriteClient = origClient
+		}
+	})
 
-			if !errors.Is(err, sentinel) {
-				t.Fatalf("raw=%q: openSinks() error = %v, want sentinel", raw, err)
-			}
-			if gotClientUniverse != "" {
-				t.Fatalf("raw=%q: clientUniverse = %q, want empty", raw, gotClientUniverse)
-			}
-			if gotOptUniverse, found := explicitUniverseDomainOption(capturedOpts); found {
-				t.Fatalf("raw=%q: unexpected explicit option.WithUniverseDomain(%q)", raw, gotOptUniverse)
-			}
+	t.Run("omits_universe_domain_when_env_unset", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+		var (
+			gotClientUniverse string
+			capturedOpts      []option.ClientOption
+		)
+		origCreds := newWriteCredentials
+		t.Cleanup(func() { newWriteCredentials = origCreds })
+		newWriteCredentials = func(
+			_ credentials.DetectOptions,
+			_ []byte,
+			_ googlehttp.CredentialsPolicy,
+			clientUniverse string,
+		) (*auth.Credentials, func(), error) {
+			gotClientUniverse = clientUniverse
+			return auth.NewCredentials(&auth.CredentialsOptions{}), func() {}, nil
+		}
+		sentinel := errors.New("stop-after-capture")
+		origClient := newWriteClient
+		t.Cleanup(func() { newWriteClient = origClient })
+		newWriteClient = func(_ context.Context, _ string, opts ...option.ClientOption) (*managedwriter.Client, error) {
+			capturedOpts = slices.Clone(opts)
+			return nil, sentinel
+		}
+
+		_, _, err := openSinks(Config{
+			Source:         testSource,
+			Project:        testProject,
+			Dataset:        testDataset,
+			Signal:         SignalTraces,
+			TracesTable:    DefaultTracesTable,
+			StreamPoolSize: 1,
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("openSinks() error = %v, want sentinel", err)
+		}
+		if gotClientUniverse != "" {
+			t.Fatalf("clientUniverse = %q, want empty", gotClientUniverse)
+		}
+		if gotOptUniverse, found := explicitUniverseDomainOption(capturedOpts); found {
+			t.Fatalf("unexpected explicit option.WithUniverseDomain(%q)", gotOptUniverse)
+		}
+	})
+
+	t.Run("rejects_whitespace_only_and_malformed_universe_domain_env", func(t *testing.T) {
+		for _, raw := range []string{
+			"   ",
+			"\t\n",
+			"googleapis.com.",
+			"attacker.example/hijack?",
+			"https://sovereign.example",
+			"sovereign.example:443",
+		} {
+			t.Run(fmt.Sprintf("%q", raw), func(t *testing.T) {
+				t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", raw)
+
+				origCreds := newWriteCredentials
+				t.Cleanup(func() { newWriteCredentials = origCreds })
+				newWriteCredentials = func(
+					credentials.DetectOptions,
+					[]byte,
+					googlehttp.CredentialsPolicy,
+					string,
+				) (*auth.Credentials, func(), error) {
+					t.Fatalf("newWriteCredentials should not be called for invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN %q", raw)
+					return nil, nil, nil
+				}
+				origClient := newWriteClient
+				t.Cleanup(func() { newWriteClient = origClient })
+				newWriteClient = func(context.Context, string, ...option.ClientOption) (*managedwriter.Client, error) {
+					t.Fatalf("newWriteClient should not be called for invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN %q", raw)
+					return nil, nil
+				}
+
+				_, _, err := openSinks(Config{
+					Source:         testSource,
+					Project:        testProject,
+					Dataset:        testDataset,
+					Signal:         SignalTraces,
+					TracesTable:    DefaultTracesTable,
+					StreamPoolSize: 1,
+				})
+				if err == nil || !strings.Contains(err.Error(), "invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN") {
+					t.Fatalf("openSinks(raw=%q) error = %v, want invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN", raw, err)
+				}
+			})
+		}
+	})
+
+	t.Run("canonicalizes_uppercase_custom_tpc_universe_domain", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "  SOVEREIGN.EXAMPLE  ")
+
+		var (
+			gotClientUniverse string
+			capturedOpts      []option.ClientOption
+		)
+		origCreds := newWriteCredentials
+		t.Cleanup(func() { newWriteCredentials = origCreds })
+		newWriteCredentials = func(
+			_ credentials.DetectOptions,
+			_ []byte,
+			_ googlehttp.CredentialsPolicy,
+			clientUniverse string,
+		) (*auth.Credentials, func(), error) {
+			gotClientUniverse = clientUniverse
+			return auth.NewCredentials(&auth.CredentialsOptions{}), func() {}, nil
+		}
+		sentinel := errors.New("stop-after-capture")
+		origClient := newWriteClient
+		t.Cleanup(func() { newWriteClient = origClient })
+		newWriteClient = func(_ context.Context, _ string, opts ...option.ClientOption) (*managedwriter.Client, error) {
+			capturedOpts = slices.Clone(opts)
+			return nil, sentinel
+		}
+
+		_, _, err := openSinks(Config{
+			Source:         testSource,
+			Project:        testProject,
+			Dataset:        testDataset,
+			Signal:         SignalTraces,
+			TracesTable:    DefaultTracesTable,
+			StreamPoolSize: 1,
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("openSinks() error = %v, want sentinel", err)
+		}
+		if gotClientUniverse != "sovereign.example" {
+			t.Fatalf("clientUniverse = %q, want %q", gotClientUniverse, "sovereign.example")
+		}
+		gotOptUniverse, found := explicitUniverseDomainOption(capturedOpts)
+		if !found || gotOptUniverse != "sovereign.example" {
+			t.Fatalf("explicit option.WithUniverseDomain = (%q, %v), want (%q, true)", gotOptUniverse, found, "sovereign.example")
 		}
 	})
 

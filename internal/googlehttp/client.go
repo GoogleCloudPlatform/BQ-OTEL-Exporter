@@ -193,8 +193,8 @@ func CredentialsForUniverse(
 }
 
 func canonicalUniverseDomain(u string) string {
-	if strings.EqualFold(u, "googleapis.com") {
-		return "googleapis.com"
+	if strings.TrimSpace(u) == u {
+		return strings.ToLower(u)
 	}
 	return u
 }
@@ -1176,6 +1176,13 @@ func WithResponseHeaderTimeout(d time.Duration) option.ClientOption {
 // via WithResponseHeaderTimeout in opts, or 0 when unset.
 func ConfiguredResponseHeaderTimeout(opts []option.ClientOption) time.Duration {
 	return extractResponseHeaderTimeout(opts)
+}
+
+// HasHTTPClientOption reports whether opts configures a non-nil
+// option.WithHTTPClient, matching NewClient's DialSettings evaluation.
+func HasHTTPClientOption(opts []option.ClientOption) bool {
+	dsVal, ok := applyDialSettings(nil, opts)
+	return ok && dialSettingsNonNilField(dsVal, "HTTPClient")
 }
 
 func extractResponseHeaderTimeout(opts []option.ClientOption) time.Duration {
