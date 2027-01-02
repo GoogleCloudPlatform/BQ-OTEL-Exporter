@@ -109,7 +109,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (retErr e
 	fs.BoolVar(&cfg.AllowPartialFailures, "allow-partial-failures", false, "Allow non-zero failed batches, rejected/quarantined/replayed rows, delivery shortfalls, collector warmup gate failures, steady-state drain timeouts, and non-fatal BigQuery reconciliation failures when at least one batch succeeds, at least one row is delivered/acknowledged, and (for reconciled runs) at least one submitted row identity matches (matched_rows > 0)")
 	fs.StringVar(&cfg.ProjectID, "project", "", "GCP project ID (required when --mode=live)")
 	fs.StringVar(&cfg.DatasetID, "dataset", "", "BigQuery dataset ID (required when --mode=live and --ephemeral-dataset=false; must be empty when --ephemeral-dataset=true)")
-	fs.StringVar(&cfg.Location, "location", "US", "BigQuery dataset location")
+	fs.StringVar(&cfg.Location, "location", "", "BigQuery dataset location (optional; preserves Collector YAML location or discovers existing dataset location; defaults to US when creating an ephemeral dataset)")
 	fs.BoolVar(&cfg.EphemeralDataset, "ephemeral-dataset", false, "Auto-create a unique otel_bench_<timestamp>_<random_hex> dataset in live mode and delete it on teardown")
 	fs.StringVar(&format, "format", "both", "Output format: markdown, json, or both")
 	fs.StringVar(&jsonOut, "json-out", "", "Optional file path to write JSON benchmark report")

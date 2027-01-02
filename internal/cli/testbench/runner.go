@@ -9,6 +9,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
@@ -49,6 +50,7 @@ import (
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configoptional"
+	"go.opentelemetry.io/collector/config/configtls"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -63,6 +65,7 @@ import (
 	bigqueryapi "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
+	"google.golang.org/api/option/internaloption"
 )
 
 const (
@@ -177,8 +180,11 @@ type RunnerConfig struct {
 	ProjectID string `json:"project_id"`
 	// DatasetID is the target BigQuery dataset ("otel_bench" in bqfake mode).
 	DatasetID string `json:"dataset_id"`
-	// Location is the BigQuery dataset location (default "US").
-	Location string `json:"location"`
+	// Location is the optional BigQuery dataset location override.
+	// When empty, collector mode preserves the Collector YAML location, live
+	// storage/reconciliation queries discover an existing dataset's location
+	// from metadata, and ephemeral dataset creation defaults to "US".
+	Location string `json:"location,omitempty"`
 	// EphemeralDataset provisions a unique otel_bench_<timestamp>_<random_hex>
 	// dataset and tables automatically in live mode and deletes the dataset with
 	// all contents on teardown. Must not be combined with an explicit DatasetID.
@@ -222,6 +228,9 @@ type RunnerConfig struct {
 	workerHook                func(workerID, seq int)
 	collectorAdminURL         string
 	collectorWithoutAuth      bool
+	collectorEndpoint         bigqueryexporter.EndpointConfig
+	collectorLocation         string
+	ephemeralDatasetLocation  string
 	collectorCredentials      bigqueryexporter.CredentialsConfig
 	collectorDatasetKMSKey    string
 	collectorDatasetLabels    map[string]string
@@ -482,9 +491,6 @@ func (c *RunnerConfig) Normalize() error {
 	}
 	if (c.OffloadDir != "" || c.OffloadGCSBucket != "") && c.OffloadThresholdBytes <= 0 {
 		c.OffloadThresholdBytes = 4096
-	}
-	if c.Location == "" {
-		c.Location = "US"
 	}
 	if c.EphemeralDataset && !c.ephemeralDatasetGenerated && strings.TrimSpace(c.DatasetID) != "" {
 		return errors.New("dataset_id must not be set when ephemeral_dataset is true; a unique otel_bench_<timestamp>_<random_hex> dataset is generated automatically")
@@ -865,7 +871,75 @@ func validatePrebuiltBatchBudget(c RunnerConfig) error {
 }
 
 func hasUnroutedCustomCollectorEndpoint(ep bigqueryexporter.EndpointConfig) bool {
-	return (ep.WithoutAuthentication || strings.TrimSpace(ep.URL) != "") && strings.TrimSpace(ep.AdminURL) == ""
+	return (ep.WithoutAuthentication || strings.TrimSpace(ep.URL) != "" || ep.Insecure || ep.TLS.Insecure || ep.TLS.InsecureSkipVerify) &&
+		strings.TrimSpace(ep.AdminURL) == ""
+}
+
+func resolveReportEffectiveLocation(cfg RunnerConfig, results []SignalResult, rec *BQReconciliationSummary) string {
+	if loc := strings.TrimSpace(cfg.Location); loc != "" {
+		return loc
+	}
+	if !isLiveSinkConfig(cfg) {
+		return ""
+	}
+	if loc := strings.TrimSpace(cfg.ephemeralDatasetLocation); loc != "" {
+		return loc
+	}
+	if rec != nil {
+		if loc := strings.TrimSpace(rec.discoveredLocation); loc != "" {
+			return loc
+		}
+	}
+	for _, res := range results {
+		if res.BQReconciliation != nil {
+			if loc := strings.TrimSpace(res.BQReconciliation.discoveredLocation); loc != "" {
+				return loc
+			}
+		}
+		if res.ByteLayers != nil {
+			if loc := strings.TrimSpace(res.ByteLayers.discoveredLocation); loc != "" {
+				return loc
+			}
+		}
+	}
+	return strings.TrimSpace(cfg.collectorLocation)
+}
+
+func effectiveLiveDatasetLocation(cfg RunnerConfig) string {
+	if loc := strings.TrimSpace(cfg.Location); loc != "" {
+		return loc
+	}
+	if loc := strings.TrimSpace(cfg.collectorLocation); loc != "" {
+		return loc
+	}
+	return strings.TrimSpace(cfg.ephemeralDatasetLocation)
+}
+
+func effectiveEphemeralDatasetLocation(cfg RunnerConfig) string {
+	if loc := effectiveLiveDatasetLocation(cfg); loc != "" {
+		return loc
+	}
+	return "US"
+}
+
+func endpointTLSEqual(a, b configtls.ClientConfig) bool {
+	return a.Insecure == b.Insecure &&
+		a.InsecureSkipVerify == b.InsecureSkipVerify &&
+		a.ServerName == b.ServerName &&
+		a.CAFile == b.CAFile &&
+		a.CAPem == b.CAPem &&
+		a.CertFile == b.CertFile &&
+		a.CertPem == b.CertPem &&
+		a.KeyFile == b.KeyFile &&
+		a.KeyPem == b.KeyPem &&
+		a.MinVersion == b.MinVersion &&
+		a.MaxVersion == b.MaxVersion &&
+		a.IncludeInsecureCipherSuites == b.IncludeInsecureCipherSuites &&
+		a.IncludeSystemCACertsPool == b.IncludeSystemCACertsPool &&
+		a.ReloadInterval == b.ReloadInterval &&
+		a.TPMConfig == b.TPMConfig &&
+		slices.Equal(a.CipherSuites, b.CipherSuites) &&
+		slices.Equal(a.CurvePreferences, b.CurvePreferences)
 }
 
 func buildExporterConfig(cfg RunnerConfig, signal, fakeAddr string) (*bigqueryexporter.Config, error) {
@@ -1014,6 +1088,11 @@ func validateRunConfig(ctx context.Context, cfg *RunnerConfig, poolSizes []int) 
 	}
 	cfg.collectorAdminURL = ""
 	cfg.collectorWithoutAuth = false
+	cfg.collectorEndpoint = bigqueryexporter.EndpointConfig{}
+	cfg.collectorLocation = ""
+	if !isLiveSinkConfig(*cfg) || !cfg.EphemeralDataset || !cfg.KeepEphemeralDataset {
+		cfg.ephemeralDatasetLocation = ""
+	}
 	cfg.collectorCredentials = bigqueryexporter.CredentialsConfig{}
 	cfg.collectorDatasetKMSKey = ""
 	cfg.collectorDatasetLabels = nil
@@ -1046,6 +1125,9 @@ func validateRunConfig(ctx context.Context, cfg *RunnerConfig, poolSizes []int) 
 		collectorAdmin       string
 		collectorAdminSignal string
 		collectorNoAuth      bool
+		collectorEndpoint    bigqueryexporter.EndpointConfig
+		collectorLocation    string
+		collectorLocSignal   string
 		collectorCreds       bigqueryexporter.CredentialsConfig
 		collectorKMSKey      string
 		collectorLabels      map[string]string
@@ -1067,14 +1149,28 @@ func validateRunConfig(ctx context.Context, cfg *RunnerConfig, poolSizes []int) 
 					return err
 				}
 				if stepCfg.CollectorAllowLive {
-					if stepCfg.EphemeralDataset && hasUnroutedCustomCollectorEndpoint(meta.effectiveEndpoint) {
-						return fmt.Errorf(
-							"collector exporter %q sets endpoint.url or endpoint.without_authentication without endpoint.admin_url; ephemeral_dataset requires endpoint.admin_url so dataset creation and cleanup target the same BigQuery endpoint",
-							meta.exporterDiagnosticID(),
-						)
+					if hasUnroutedCustomCollectorEndpoint(meta.effectiveEndpoint) {
+						switch {
+						case stepCfg.EphemeralDataset && stepCfg.ReconcileBQ:
+							return fmt.Errorf(
+								"collector exporter %q sets endpoint.url, endpoint.without_authentication, or relaxed endpoint.tls without endpoint.admin_url; ephemeral_dataset and reconcile_bq require endpoint.admin_url so BigQuery REST requests target the same endpoint",
+								meta.exporterDiagnosticID(),
+							)
+						case stepCfg.EphemeralDataset:
+							return fmt.Errorf(
+								"collector exporter %q sets endpoint.url, endpoint.without_authentication, or relaxed endpoint.tls without endpoint.admin_url; ephemeral_dataset requires endpoint.admin_url so dataset creation and cleanup target the same BigQuery endpoint",
+								meta.exporterDiagnosticID(),
+							)
+						case stepCfg.ReconcileBQ:
+							return fmt.Errorf(
+								"collector exporter %q sets endpoint.url, endpoint.without_authentication, or relaxed endpoint.tls without endpoint.admin_url; reconcile_bq requires endpoint.admin_url so BigQuery reconciliation targets the same endpoint",
+								meta.exporterDiagnosticID(),
+							)
+						}
 					}
 					sigAdmin := strings.TrimSpace(meta.effectiveEndpoint.AdminURL)
 					sigNoAuth := meta.effectiveEndpoint.WithoutAuthentication
+					sigLocation := strings.TrimSpace(meta.effectiveLocation)
 					sigKMS := strings.TrimSpace(meta.effectiveKMSKeyName)
 					sigLabels := meta.effectiveLabels
 					if !sawCollectorLive {
@@ -1082,6 +1178,9 @@ func validateRunConfig(ctx context.Context, cfg *RunnerConfig, poolSizes []int) 
 						collectorAdmin = sigAdmin
 						collectorAdminSignal = sig
 						collectorNoAuth = sigNoAuth
+						collectorEndpoint = meta.effectiveEndpoint
+						collectorLocation = sigLocation
+						collectorLocSignal = sig
 						collectorCreds = meta.effectiveCredentials
 						collectorKMSKey = sigKMS
 						collectorLabels = maps.Clone(sigLabels)
@@ -1091,6 +1190,17 @@ func validateRunConfig(ctx context.Context, cfg *RunnerConfig, poolSizes []int) 
 						}
 						if sigNoAuth != collectorNoAuth {
 							return fmt.Errorf("conflicting collector endpoint.without_authentication across signals (%t vs %t); all benchmarked signals must share identical endpoint authentication settings", collectorNoAuth, sigNoAuth)
+						}
+						if meta.effectiveEndpoint.Insecure != collectorEndpoint.Insecure || !endpointTLSEqual(meta.effectiveEndpoint.TLS, collectorEndpoint.TLS) {
+							return fmt.Errorf("conflicting collector endpoint.tls across signals (%q vs %q); all benchmarked signals must share identical endpoint TLS settings", collectorAdminSignal, sig)
+						}
+						if sigLocation != "" {
+							if collectorLocation == "" {
+								collectorLocation = sigLocation
+								collectorLocSignal = sig
+							} else if !strings.EqualFold(sigLocation, collectorLocation) {
+								return fmt.Errorf("conflicting collector location across signals (%q vs %q); all benchmarked signals must share the same dataset location", collectorLocSignal, sig)
+							}
 						}
 						if !credentialsEqual(meta.effectiveCredentials, collectorCreds) {
 							return fmt.Errorf("conflicting collector exporter credentials across signals (exporter %q for signal %q); all benchmarked signals must share identical credentials configuration", meta.exporterDiagnosticID(), sig)
@@ -1219,6 +1329,8 @@ func validateRunConfig(ctx context.Context, cfg *RunnerConfig, poolSizes []int) 
 	if sawCollectorLive {
 		cfg.collectorAdminURL = collectorAdmin
 		cfg.collectorWithoutAuth = collectorNoAuth
+		cfg.collectorEndpoint = collectorEndpoint
+		cfg.collectorLocation = collectorLocation
 		cfg.collectorCredentials = collectorCreds
 		if cfg.EphemeralDataset {
 			cfg.collectorDatasetKMSKey = collectorKMSKey
@@ -1374,6 +1486,7 @@ type BenchmarkReport struct {
 	NumCPU                  int                      `json:"num_cpu"`
 	GOMAXPROCS              int                      `json:"gomaxprocs,omitempty"`
 	Config                  RunnerConfig             `json:"config"`
+	EffectiveLocation       string                   `json:"effective_location,omitempty"`
 	EphemeralDatasetDeleted bool                     `json:"ephemeral_dataset_deleted,omitempty"`
 	Results                 []SignalResult           `json:"results"`
 	BQReconciliation        *BQReconciliationSummary `json:"bq_reconciliation,omitempty"`
@@ -1400,16 +1513,18 @@ func Run(ctx context.Context, cfg RunnerConfig) (report *BenchmarkReport, retErr
 	}
 
 	if isLiveSinkConfig(cfg) && cfg.EphemeralDataset && !cfg.KeepEphemeralDataset {
+		ephemeralLoc := effectiveEphemeralDatasetLocation(cfg)
 		if err := func() error {
 			createOpts, closeCreateOpts, optErr := buildLiveRESTClientOptions(ctx, cfg, "", nil)
 			if optErr != nil {
 				return ensureSanitizedAdminError(optErr, "client configuration failed")
 			}
 			defer closeCreateOpts()
-			return createEphemeralDatasetWithMetadata(ctx, cfg.ProjectID, cfg.DatasetID, cfg.Location, cfg.collectorDatasetKMSKey, cfg.collectorDatasetLabels, createOpts...)
+			return createEphemeralDatasetWithMetadata(ctx, cfg.ProjectID, cfg.DatasetID, ephemeralLoc, cfg.collectorDatasetKMSKey, cfg.collectorDatasetLabels, createOpts...)
 		}(); err != nil {
 			return nil, ensureSanitizedAdminError(err, "creating ephemeral dataset failed")
 		}
+		cfg.ephemeralDatasetLocation = ephemeralLoc
 		owned := true
 		if owned {
 			defer func() {
@@ -1483,6 +1598,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (report *BenchmarkReport, retErr
 			runErr = fmt.Errorf("BigQuery reconciliation failed: %s", strings.Join(report.BQReconciliation.Failures, "; "))
 		}
 	}
+	report.EffectiveLocation = resolveReportEffectiveLocation(cfg, report.Results, report.BQReconciliation)
 	if runErr != nil {
 		return report, runErr
 	}
@@ -1611,16 +1727,18 @@ func RunStreamPoolSweep(ctx context.Context, cfg RunnerConfig, streamPoolSizes [
 	}
 
 	if isLiveSinkConfig(cfg) && cfg.EphemeralDataset && !cfg.KeepEphemeralDataset {
+		ephemeralLoc := effectiveEphemeralDatasetLocation(cfg)
 		if err := func() error {
 			createOpts, closeCreateOpts, optErr := buildLiveRESTClientOptions(ctx, cfg, "", nil)
 			if optErr != nil {
 				return ensureSanitizedAdminError(optErr, "client configuration failed")
 			}
 			defer closeCreateOpts()
-			return createEphemeralDatasetWithMetadata(ctx, cfg.ProjectID, cfg.DatasetID, cfg.Location, cfg.collectorDatasetKMSKey, cfg.collectorDatasetLabels, createOpts...)
+			return createEphemeralDatasetWithMetadata(ctx, cfg.ProjectID, cfg.DatasetID, ephemeralLoc, cfg.collectorDatasetKMSKey, cfg.collectorDatasetLabels, createOpts...)
 		}(); err != nil {
 			return nil, ensureSanitizedAdminError(err, "creating ephemeral dataset failed")
 		}
+		cfg.ephemeralDatasetLocation = ephemeralLoc
 		owned := true
 		if owned {
 			defer func() {
@@ -1672,6 +1790,7 @@ func RunStreamPoolSweep(ctx context.Context, cfg RunnerConfig, streamPoolSizes [
 	if cfg.ReconcileBQ {
 		combined.BQReconciliation = aggregateBQReconciliations(cfg, combined.Results)
 	}
+	combined.EffectiveLocation = resolveReportEffectiveLocation(cfg, combined.Results, combined.BQReconciliation)
 	return combined, nil
 }
 
@@ -1844,6 +1963,7 @@ func loadLiveRESTGDCHCredentials(
 	effectiveUniverse string,
 	envUniverse string,
 	stsAudience string,
+	disableAmbientClientCert bool,
 ) (*auth.Credentials, func(), string, error) {
 	if stsAudience == "" {
 		return nil, nil, "", fmt.Errorf("loading %s: credentials.sts_audience must be set when using gdch_service_account credentials", source)
@@ -1851,12 +1971,22 @@ func loadLiveRESTGDCHCredentials(
 	if err := validateLiveRESTGDCHPayload(rawJSON); err != nil {
 		return nil, nil, "", fmt.Errorf("loading %s: invalid or rejected credentials", source)
 	}
-	creds, closeAuth, err := googlehttp.Credentials(credentials.DetectOptions{
+	detectOpts := credentials.DetectOptions{
 		Scopes:           scopes,
 		UseSelfSignedJWT: true,
 		UniverseDomain:   effectiveUniverse,
 		STSAudience:      stsAudience,
-	}, rawJSON)
+	}
+	var (
+		creds     *auth.Credentials
+		closeAuth func()
+		err       error
+	)
+	if disableAmbientClientCert {
+		creds, closeAuth, err = googlehttp.CredentialsForUniverseWithoutAmbientClientCert(detectOpts, rawJSON, nil, "")
+	} else {
+		creds, closeAuth, err = googlehttp.Credentials(detectOpts, rawJSON)
+	}
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("loading %s: invalid or rejected credentials", source)
 	}
@@ -1980,17 +2110,82 @@ func buildLiveRESTClientOptionsWithAuth(
 	withoutAuthOverride *bool,
 	credsOverride *bigqueryexporter.CredentialsConfig,
 ) ([]option.ClientOption, func(), error) {
-	adminURL := strings.TrimSpace(adminURLOverride)
-	if adminURL == "" {
-		adminURL = strings.TrimSpace(cfg.collectorAdminURL)
+	var epOverride *bigqueryexporter.EndpointConfig
+	if strings.TrimSpace(adminURLOverride) != "" || withoutAuthOverride != nil {
+		ep := cfg.collectorEndpoint
+		if strings.TrimSpace(ep.AdminURL) == "" {
+			ep.AdminURL = cfg.collectorAdminURL
+		}
+		if !ep.WithoutAuthentication && cfg.collectorWithoutAuth {
+			ep.WithoutAuthentication = true
+		}
+		if strings.TrimSpace(adminURLOverride) != "" {
+			ep.AdminURL = adminURLOverride
+		}
+		if withoutAuthOverride != nil {
+			ep.WithoutAuthentication = *withoutAuthOverride
+		}
+		epOverride = &ep
 	}
-	withoutAuth := cfg.collectorWithoutAuth
-	if withoutAuthOverride != nil {
-		withoutAuth = *withoutAuthOverride
+	return buildLiveRESTClientOptionsWithEndpoint(ctx, cfg, epOverride, credsOverride)
+}
+
+func buildLiveRESTClientOptionsWithEndpoint(
+	ctx context.Context,
+	cfg RunnerConfig,
+	endpointOverride *bigqueryexporter.EndpointConfig,
+	credsOverride *bigqueryexporter.CredentialsConfig,
+) ([]option.ClientOption, func(), error) {
+	ep := cfg.collectorEndpoint
+	if strings.TrimSpace(ep.AdminURL) == "" {
+		ep.AdminURL = cfg.collectorAdminURL
+	}
+	if !ep.WithoutAuthentication && cfg.collectorWithoutAuth {
+		ep.WithoutAuthentication = true
+	}
+	if endpointOverride != nil {
+		ep = *endpointOverride
+		if strings.TrimSpace(ep.AdminURL) == "" {
+			ep.AdminURL = cfg.collectorAdminURL
+		}
+	}
+	adminURL := strings.TrimSpace(ep.AdminURL)
+	withoutAuth := ep.WithoutAuthentication
+	if hasUnroutedCustomCollectorEndpoint(ep) {
+		return nil, func() {}, errors.New("collector endpoint sets custom endpoint.url, without_authentication, or relaxed endpoint.tls without endpoint.admin_url; refusing to target default BigQuery REST endpoint")
 	}
 	credsCfg := cfg.collectorCredentials
 	if credsOverride != nil {
 		credsCfg = *credsOverride
+	}
+
+	var (
+		endpointTLS           *tls.Config
+		hasExplicitClientCert bool
+	)
+	if !ep.Insecure && !ep.TLS.Insecure && ep.HasTLSConfig() {
+		tlsCfg, tlsErr := ep.TLS.LoadTLSConfig(ctx)
+		if tlsErr != nil {
+			if safeReason := sanitizePathErrorReason(tlsErr); safeReason != nil {
+				return nil, func() {}, fmt.Errorf("loading endpoint.tls config: %w", safeReason)
+			}
+			return nil, func() {}, errors.New("loading endpoint.tls config: invalid or unreadable TLS configuration")
+		}
+		if tlsCfg != nil {
+			tlsCfg = googlehttp.CloneTLSConfigWithFloor(tlsCfg)
+			endpointTLS = tlsCfg
+			hasExplicitClientCert = googlehttp.ExplicitClientCertSourceFromTLS(tlsCfg) != nil
+		}
+		if ep.TLS.CertFile != "" || ep.TLS.CertPem != "" {
+			hasExplicitClientCert = true
+		}
+	}
+
+	credsWithPolicy := func(detect credentials.DetectOptions, data []byte, policy googlehttp.CredentialsPolicy) (*auth.Credentials, func(), error) {
+		if hasExplicitClientCert {
+			return googlehttp.CredentialsForUniverseWithoutAmbientClientCert(detect, data, policy, "")
+		}
+		return googlehttp.CredentialsWithPolicy(detect, data, policy)
 	}
 
 	scopes := []string{bigquery.Scope}
@@ -2066,6 +2261,7 @@ func buildLiveRESTClientOptionsWithAuth(
 				creds, closeAuth, gdchUniverse, gdchErr := loadLiveRESTGDCHCredentials(
 					ctx, "credentials.json", rawJSON, scopes,
 					effectiveUniverse, envUniverse, credsCfg.STSAudience,
+					hasExplicitClientCert,
 				)
 				if gdchErr != nil {
 					cleanupFn()
@@ -2083,7 +2279,7 @@ func buildLiveRESTClientOptionsWithAuth(
 				cleanupFn()
 				return nil, func() {}, errors.New("loading credentials.json: invalid or rejected credentials")
 			}
-			creds, closeAuth, err := googlehttp.CredentialsWithPolicy(credentials.DetectOptions{
+			creds, closeAuth, err := credsWithPolicy(credentials.DetectOptions{
 				Scopes:           scopes,
 				UseSelfSignedJWT: true,
 				UniverseDomain:   effectiveUniverse,
@@ -2131,6 +2327,7 @@ func buildLiveRESTClientOptionsWithAuth(
 				creds, closeAuth, gdchUniverse, gdchErr := loadLiveRESTGDCHCredentials(
 					ctx, "credentials.file", data, scopes,
 					effectiveUniverse, envUniverse, credsCfg.STSAudience,
+					hasExplicitClientCert,
 				)
 				if gdchErr != nil {
 					cleanupFn()
@@ -2148,7 +2345,7 @@ func buildLiveRESTClientOptionsWithAuth(
 				cleanupFn()
 				return nil, func() {}, errors.New("loading credentials.file: invalid or rejected credentials")
 			}
-			creds, closeAuth, err := googlehttp.CredentialsWithPolicy(credentials.DetectOptions{
+			creds, closeAuth, err := credsWithPolicy(credentials.DetectOptions{
 				Scopes:           scopes,
 				UseSelfSignedJWT: true,
 				UniverseDomain:   effectiveUniverse,
@@ -2163,7 +2360,7 @@ func buildLiveRESTClientOptionsWithAuth(
 
 		case credsCfg.ImpersonateServiceAccount != "":
 			srcScopes := []string{bigqueryapi.CloudPlatformScope}
-			srcCreds, closeAuth, err := googlehttp.CredentialsWithPolicy(credentials.DetectOptions{
+			srcCreds, closeAuth, err := credsWithPolicy(credentials.DetectOptions{
 				Scopes:           srcScopes,
 				UseSelfSignedJWT: true,
 				UniverseDomain:   effectiveUniverse,
@@ -2177,6 +2374,9 @@ func buildLiveRESTClientOptionsWithAuth(
 			srcOpts := []option.ClientOption{option.WithAuthCredentials(srcCreds)}
 			if effectiveUniverse != "" {
 				srcOpts = append(srcOpts, option.WithUniverseDomain(effectiveUniverse))
+			}
+			if hasExplicitClientCert {
+				srcOpts = append(srcOpts, googlehttp.WithoutAmbientClientCert())
 			}
 			srcClient, _, closeSrcClient, err := newTestbenchImpersonationClient(ctx, srcScopes, srcOpts...)
 			if err != nil {
@@ -2204,7 +2404,7 @@ func buildLiveRESTClientOptionsWithAuth(
 
 		default:
 			if credsCfg.STSAudience != "" {
-				creds, closeAuth, err := googlehttp.CredentialsWithPolicy(credentials.DetectOptions{
+				creds, closeAuth, err := credsWithPolicy(credentials.DetectOptions{
 					Scopes:           scopes,
 					UseSelfSignedJWT: true,
 					UniverseDomain:   effectiveUniverse,
@@ -2228,6 +2428,12 @@ func buildLiveRESTClientOptionsWithAuth(
 	}
 	if adminURL != "" {
 		opts = append(opts, option.WithEndpoint(adminURL))
+	}
+	if endpointTLS != nil {
+		opts = append(opts, googlehttp.WithTLSConfig(endpointTLS))
+	}
+	if hasExplicitClientCert {
+		opts = append(opts, googlehttp.WithoutAmbientClientCert())
 	}
 	opts = append(opts, cfg.ClientOptions...)
 	return opts, cleanupFn, nil
@@ -2432,21 +2638,59 @@ func wrapBigQueryAdminError(prefix string, err error, fallback string) error {
 	}
 }
 
+const (
+	bigQueryDefaultEndpoint         = "https://bigquery.googleapis.com/bigquery/v2/"
+	bigQueryDefaultEndpointTemplate = "https://bigquery.UNIVERSE_DOMAIN/bigquery/v2/"
+	bigQueryDefaultMTLSEndpoint     = "https://bigquery.mtls.googleapis.com/bigquery/v2/"
+)
+
+func noOpBigQueryClientCertSource(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	return &tls.Certificate{}, nil
+}
+
 func newBigQueryClient(ctx context.Context, projectID string, opts ...option.ClientOption) (*bigquery.Client, func(), error) {
 	if newBigQueryClientHook != nil {
 		if err := newBigQueryClientHook(projectID); err != nil {
 			return nil, nil, err
 		}
 	}
-	httpClient, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{bigquery.Scope}, opts...)
+	clientOpts := make([]option.ClientOption, 0, len(opts)+3)
+	clientOpts = append(clientOpts,
+		internaloption.WithDefaultEndpointTemplate(bigQueryDefaultEndpointTemplate),
+		internaloption.WithDefaultMTLSEndpoint(bigQueryDefaultMTLSEndpoint),
+	)
+	if googlehttp.ConfiguredUniverseDomain(opts) == "" {
+		if universe := extractUniverseDomain(ctx, opts); universe != "" {
+			clientOpts = append(clientOpts, option.WithUniverseDomain(universe))
+		}
+	}
+	clientOpts = append(clientOpts, opts...)
+	httpClient, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{bigquery.Scope}, clientOpts...)
 	if err != nil {
 		return nil, nil, wrapBigQueryAdminError("creating bigquery HTTP client", err, "client initialization failed")
 	}
-	bqOpts := []option.ClientOption{option.WithHTTPClient(httpClient)}
-	if endpoint != "" {
-		bqOpts = append(bqOpts, option.WithEndpoint(endpoint))
-	} else if universe := extractUniverseDomain(ctx, opts); universe != "" {
-		bqOpts = append(bqOpts, option.WithUniverseDomain(universe))
+	if endpoint == "" {
+		universe := extractUniverseDomain(ctx, opts)
+		if universe == "" {
+			universe = googlehttp.ConfiguredUniverseDomain(opts)
+		}
+		if universe == "" {
+			universe = "googleapis.com"
+		}
+		endpoint = "https://bigquery." + universe + "/bigquery/v2/"
+		if universe == "googleapis.com" && googlehttp.IsMTLSAlwaysMode() {
+			endpoint = bigQueryDefaultMTLSEndpoint
+		}
+	}
+	// googlehttp.NewClient already built httpClient with all TLS/mTLS,
+	// credential, and endpoint/universe behavior. Pass a no-op ClientCertSource
+	// with SkipDialSettingsValidation so bigquery.NewClient -> htransport.NewClient
+	// never invokes legacy cert.DefaultSource() before returning httpClient.
+	bqOpts := []option.ClientOption{
+		option.WithHTTPClient(httpClient),
+		option.WithEndpoint(endpoint),
+		option.WithClientCertSource(noOpBigQueryClientCertSource),
+		internaloption.SkipDialSettingsValidation(),
 	}
 	client, err := bigquery.NewClient(ctx, projectID, bqOpts...)
 	if err != nil {
@@ -2522,6 +2766,9 @@ func createEphemeralDatasetWithMetadata(
 		labels[k] = v
 	}
 	labels[ephemeralOwnerLabelKey] = ownerToken
+	if strings.TrimSpace(location) == "" {
+		location = "US"
+	}
 	mdCreate := &bigquery.DatasetMetadata{
 		Location:    location,
 		Description: "bq-otel-testbench ephemeral dataset owner=" + ownerToken,

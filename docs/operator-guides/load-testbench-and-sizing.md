@@ -47,7 +47,7 @@ OpenTelemetry Collector subprocess (`collector`).
 | `-allow-partial-failures` | bool | `false` | Allow non-zero failed batches, rejected/quarantined/replayed rows, delivery shortfalls or surplus rows, collector warmup gate failures, and steady-state drain timeouts when at least one batch succeeds, at least one row is delivered/acknowledged, and (for reconciled runs) at least one submitted row identity matches (`matched_rows > 0`; strict mode requires exact submitted-vs-delivered/acknowledged equality). |
 | `-project` | string | `""` | GCP project ID (required when `-mode=live` or `-mode=collector -collector-allow-live`; defaults to loopback `bench-project` when `-mode=collector` without `-collector-allow-live`). |
 | `-dataset` | string | `""` | BigQuery dataset ID (required when `-mode=live` or `-mode=collector -collector-allow-live` and `-ephemeral-dataset=false`; must be empty when `-ephemeral-dataset=true`; defaults to loopback `otel_bench` when `-mode=collector` without `-collector-allow-live`). |
-| `-location` | string | `US` | BigQuery dataset location. |
+| `-location` | string | `""` | Optional BigQuery dataset location override (preserves Collector YAML `location` or discovers an existing dataset's location from BigQuery metadata; defaults to `US` when creating an ephemeral dataset). |
 | `-ephemeral-dataset` | bool | `false` | Auto-create a unique `otel_bench_<timestamp>_<random_hex>` dataset in live mode and delete it on teardown. |
 | `-format` | string | `both` | Output format: markdown, json, or both. |
 | `-json-out` | string | `""` | Optional file path to write JSON benchmark report. |

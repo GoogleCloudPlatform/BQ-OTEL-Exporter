@@ -1363,3 +1363,54 @@ func TestCLICollectorConfigFlagUsageDocumentsLimit(t *testing.T) {
 		t.Fatalf("-help output missing collector-config regular file/4 MiB limit: %q", usage)
 	}
 }
+
+func TestCLILocationFlagDefaultsEmptyAndAllowsExplicitOverride(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("omitted_location_stays_empty", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := run(ctx, []string{
+			"-mode=bqfake",
+			"-signals=traces",
+			"-duration=100ms",
+			"-batch-size=10",
+			"-workers=1",
+			"-stream-pool-size=1",
+			"-format=json",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("run() error = %v (stderr=%s)", err, stderr.String())
+		}
+		var report testbench.BenchmarkReport
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatalf("unmarshal report: %v", err)
+		}
+		if report.Config.Location != "" {
+			t.Fatalf("report.Config.Location = %q, want empty when -location is omitted", report.Config.Location)
+		}
+	})
+
+	t.Run("explicit_location_preserved", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := run(ctx, []string{
+			"-mode=bqfake",
+			"-signals=traces",
+			"-duration=100ms",
+			"-batch-size=10",
+			"-workers=1",
+			"-stream-pool-size=1",
+			"-location=europe-west1",
+			"-format=json",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("run() error = %v (stderr=%s)", err, stderr.String())
+		}
+		var report testbench.BenchmarkReport
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatalf("unmarshal report: %v", err)
+		}
+		if report.Config.Location != "europe-west1" {
+			t.Fatalf("report.Config.Location = %q, want europe-west1", report.Config.Location)
+		}
+	})
+}
