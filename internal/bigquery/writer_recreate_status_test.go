@@ -347,4 +347,98 @@ func TestWriterSingleRecreateExhaustedMultiSubrequest(t *testing.T) {
 				out.Verdict, out.SingleRecreateExhausted, out.Err)
 		}
 	})
+
+	t.Run("mixed_not_found_probe_then_kept_slot_precondition_preserves_single_recreate_exhausted", func(t *testing.T) {
+		clock := newRecreateClock()
+		f := &outageFactory{clock: clock, appendErr: status.Error(codes.FailedPrecondition, "bare precondition")}
+		w := newOutageWriter(clock, f, 0)
+		w.opts.StreamPoolSize = 2
+		w.opts.QuarantineEnabled = false
+		defer closeWriterBounded(t, w)
+		ctx := context.Background()
+
+		// 1. Slot 0 fails initial bare FailedPrecondition (retires slot 0, spends single fresh stream).
+		out1 := w.Append(ctx, [][]byte{{1}})
+		if out1.Err == nil || out1.Verdict.Class != Permanent || !out1.Verdict.SingleRecreate {
+			t.Fatalf("append 1 = (%+v, err=%v), want Permanent+SingleRecreate", out1.Verdict, out1.Err)
+		}
+
+		// 2. Slot 1 opens the fresh stream at epoch 1 and fails bare FailedPrecondition:
+		// singleRecreateExhausted becomes true and slot 1's stream is kept alive (retire=false).
+		out2 := w.Append(ctx, [][]byte{{1}})
+		if out2.Err == nil || !out2.SingleRecreateExhausted {
+			t.Fatalf("append 2 = (%+v, exhausted=%v), want exhausted=true", out2.Verdict, out2.SingleRecreateExhausted)
+		}
+
+		// 3. After cooldown, slot 0 opens a probe stream at epoch 2 and fails with a
+		// non-SingleRecreate NotFound (retires slot 0, sets recreateLastSingle=false).
+		clock.Advance(streamRecreateCooldownBase)
+		f.setAppendErr(tableNotFoundErr(t))
+		out3 := w.Append(ctx, [][]byte{{1}})
+		if out3.Err == nil || out3.Verdict.SingleRecreate {
+			t.Fatalf("append 3 (NotFound probe) = (%+v, err=%v), want non-SingleRecreate NotFound", out3.Verdict, out3.Err)
+		}
+
+		// 4. Next append lands on slot 1's kept-alive stream (genEpoch=1 < recreateEpoch=3,
+		// so counted=false) and fails with bare FailedPrecondition. The exhausted branch
+		// must restore recreateLastSingle=true so Append preserves SingleRecreateExhausted.
+		f.setAppendErr(status.Error(codes.FailedPrecondition, "persistent bare precondition"))
+		out4 := w.Append(ctx, [][]byte{{1}})
+		if out4.Err == nil || out4.Verdict.Class != Retryable || out4.Verdict.Label != LabelInvalidStream || !out4.SingleRecreateExhausted {
+			t.Fatalf("append 4 (kept-alive slot bare FailedPrecondition after NotFound probe) = (%+v, exhausted=%v, err=%v), want Retryable/invalid_stream+exhausted=true",
+				out4.Verdict, out4.SingleRecreateExhausted, out4.Err)
+		}
+	})
+
+	t.Run("schema_mismatch_probe_then_kept_slot_precondition_restores_recreate_label_on_refusal", func(t *testing.T) {
+		clock := newRecreateClock()
+		f := &outageFactory{clock: clock, appendErr: status.Error(codes.FailedPrecondition, "bare precondition")}
+		w := newOutageWriter(clock, f, 0)
+		w.opts.StreamPoolSize = 2
+		w.opts.QuarantineEnabled = true
+		defer closeWriterBounded(t, w)
+		ctx := context.Background()
+
+		// 1. Slot 0 fails initial bare FailedPrecondition (retires slot 0, spends single fresh stream).
+		out1 := w.Append(ctx, [][]byte{{1}})
+		if out1.Err == nil || out1.Verdict.Class != Permanent || !out1.Verdict.SingleRecreate {
+			t.Fatalf("append 1 = (%+v, err=%v), want Permanent+SingleRecreate", out1.Verdict, out1.Err)
+		}
+
+		// 2. Slot 1 opens the fresh stream at epoch 1 and fails bare FailedPrecondition:
+		// singleRecreateExhausted becomes true and slot 1's stream is kept alive (retire=false).
+		out2 := w.Append(ctx, [][]byte{{1}})
+		if out2.Err == nil || out2.Verdict.Class != Permanent || !out2.SingleRecreateExhausted {
+			t.Fatalf("append 2 = (%+v, exhausted=%v), want Permanent+exhausted=true", out2.Verdict, out2.SingleRecreateExhausted)
+		}
+
+		// 3. After cooldown, slot 0 opens a probe stream and fails with a distinct
+		// non-SingleRecreate label (LabelSchemaMismatch), setting recreateLabel=schema_mismatch
+		// and recreateLastSingle=false.
+		clock.Advance(streamRecreateCooldownBase)
+		f.setAppendErr(mustStatusWithStorageError(t, codes.InvalidArgument, "extra fields present", storagepb.StorageError_SCHEMA_MISMATCH_EXTRA_FIELDS))
+		out3 := w.Append(ctx, [][]byte{{1}})
+		if out3.Err == nil || out3.Verdict.Label != LabelSchemaMismatch || out3.Verdict.SingleRecreate {
+			t.Fatalf("append 3 (schema mismatch probe) = (%+v, err=%v), want non-SingleRecreate schema_mismatch", out3.Verdict, out3.Err)
+		}
+
+		// 4. Next append lands on slot 1's kept-alive stream (counted=false) and fails
+		// with bare FailedPrecondition, which must restore both recreateLabel=invalid_stream
+		// and recreateLastSingle=true so subsequent quarantined refusals report the latest label.
+		f.setAppendErr(status.Error(codes.FailedPrecondition, "persistent bare precondition"))
+		out4 := w.Append(ctx, [][]byte{{1}})
+		if out4.Err == nil || out4.Verdict.Class != Permanent || out4.Verdict.Label != LabelInvalidStream || !out4.SingleRecreateExhausted {
+			t.Fatalf("append 4 = (%+v, exhausted=%v, err=%v), want Permanent/invalid_stream+exhausted=true",
+				out4.Verdict, out4.SingleRecreateExhausted, out4.Err)
+		}
+
+		_, refusal := w.admitStreamCreation()
+		if refusal == nil {
+			t.Fatal("admitStreamCreation() refusal = nil, want Permanent single-recreate refusal")
+		}
+		if refusal.verdict.Class != Permanent || refusal.verdict.Label != LabelInvalidStream || !refusal.singleExhausted {
+			t.Fatalf("admitStreamCreation() refusal = (verdict=%+v, singleExhausted=%v), want Permanent/invalid_stream+singleExhausted=true",
+				refusal.verdict, refusal.singleExhausted)
+		}
+	})
 }

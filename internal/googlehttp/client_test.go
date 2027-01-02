@@ -3838,14 +3838,20 @@ func TestHasHTTPClientOption(t *testing.T) {
 }
 
 func TestCanonicalCustomUniverseDomainCase(t *testing.T) {
-	t.Run("configured_and_adc_custom_tpc_domains_match_case_insensitively", func(t *testing.T) {
+	t.Run("folds_gdu_case_insensitively_and_preserves_sovereign_exact_casing", func(t *testing.T) {
 		resetAmbientAuthEnv(t)
 
-		if got := ConfiguredUniverseDomain([]option.ClientOption{option.WithUniverseDomain("SOVEREIGN.EXAMPLE")}); got != "sovereign.example" {
-			t.Fatalf("ConfiguredUniverseDomain(SOVEREIGN.EXAMPLE) = %q, want %q", got, "sovereign.example")
+		if got := ConfiguredUniverseDomain([]option.ClientOption{option.WithUniverseDomain("GOOGLEAPIS.COM")}); got != "googleapis.com" {
+			t.Fatalf("ConfiguredUniverseDomain(GOOGLEAPIS.COM) = %q, want %q", got, "googleapis.com")
 		}
-		if got := ConfiguredUniverseDomain([]option.ClientOption{option.WithUniverseDomain("  SOVEREIGN.EXAMPLE  ")}); got != "  SOVEREIGN.EXAMPLE  " {
-			t.Fatalf("ConfiguredUniverseDomain(padded) = %q, want unchanged padded string", got)
+		if got := ConfiguredUniverseDomain([]option.ClientOption{option.WithUniverseDomain(" googleapis.com ")}); got != " googleapis.com " {
+			t.Fatalf("ConfiguredUniverseDomain(padded GDU) = %q, want unchanged padded string", got)
+		}
+		if got := ConfiguredUniverseDomain([]option.ClientOption{option.WithUniverseDomain("Apis-Tpclp.Goog")}); got != "Apis-Tpclp.Goog" {
+			t.Fatalf("ConfiguredUniverseDomain(Apis-Tpclp.Goog) = %q, want exact casing %q", got, "Apis-Tpclp.Goog")
+		}
+		if got := ConfiguredUniverseDomain([]option.ClientOption{option.WithUniverseDomain("SOVEREIGN.EXAMPLE")}); got != "SOVEREIGN.EXAMPLE" {
+			t.Fatalf("ConfiguredUniverseDomain(SOVEREIGN.EXAMPLE) = %q, want exact casing %q", got, "SOVEREIGN.EXAMPLE")
 		}
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -3853,58 +3859,58 @@ func TestCanonicalCustomUniverseDomainCase(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		// ADC declares lowercase custom TPC universe while client configures uppercase.
-		credsLower := auth.NewCredentials(&auth.CredentialsOptions{
+		// GDU folds case-insensitively between client option and ADC credentials.
+		credsGDU := auth.NewCredentials(&auth.CredentialsOptions{
 			TokenProvider: tokenProviderFunc(func(context.Context) (*auth.Token, error) {
-				return &auth.Token{Value: "tpc-token", Type: "Bearer"}, nil
+				return &auth.Token{Value: "gdu-token", Type: "Bearer"}, nil
 			}),
 			UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
-				return "sovereign.example", nil
+				return "googleapis.com", nil
 			}),
 		})
 		client, _, cleanup, err := NewClient(
 			context.Background(),
 			[]string{"https://www.googleapis.com/auth/devstorage.read_only"},
 			option.WithEndpoint(srv.URL),
-			option.WithUniverseDomain("SOVEREIGN.EXAMPLE"),
-			option.WithAuthCredentials(credsLower),
+			option.WithUniverseDomain("GOOGLEAPIS.COM"),
+			option.WithAuthCredentials(credsGDU),
 		)
 		if err != nil {
-			t.Fatalf("NewClient(uppercase TPC option) error = %v", err)
+			t.Fatalf("NewClient(GOOGLEAPIS.COM) error = %v", err)
 		}
 		defer cleanup()
 
 		resp, err := client.Get(srv.URL + "/ok")
 		if err != nil {
-			t.Fatalf("client.Get(uppercase TPC option vs lowercase ADC) error = %v", err)
+			t.Fatalf("client.Get(GOOGLEAPIS.COM vs googleapis.com ADC) error = %v", err)
 		}
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("status = %d, want 200", resp.StatusCode)
 		}
 
-		// ADC JSON declaring uppercase TPC universe canonicalizes to lowercase via CredentialsForUniverse.
+		// Non-default sovereign ADC JSON preserves exact JSON casing via CredentialsForUniverse.
 		adcJSON := []byte(`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok","universe_domain":"Apis-Tpclp.Goog"}`)
-		credsUpper, credsCleanup, err := CredentialsForUniverse(
+		credsSov, credsCleanup, err := CredentialsForUniverse(
 			credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
 			adcJSON,
 			nil,
-			"apis-tpclp.goog",
+			"Apis-Tpclp.Goog",
 		)
 		if err != nil {
-			t.Fatalf("CredentialsForUniverse(uppercase ADC JSON) error = %v", err)
+			t.Fatalf("CredentialsForUniverse(mixed-case sovereign ADC JSON) error = %v", err)
 		}
 		defer credsCleanup()
-		gotU, err := credsUpper.UniverseDomain(context.Background())
+		gotU, err := credsSov.UniverseDomain(context.Background())
 		if err != nil {
-			t.Fatalf("credsUpper.UniverseDomain() error = %v", err)
+			t.Fatalf("credsSov.UniverseDomain() error = %v", err)
 		}
-		if gotU != "apis-tpclp.goog" {
-			t.Fatalf("credsUpper.UniverseDomain() = %q, want %q", gotU, "apis-tpclp.goog")
+		if gotU != "Apis-Tpclp.Goog" {
+			t.Fatalf("credsSov.UniverseDomain() = %q, want exact JSON casing %q", gotU, "Apis-Tpclp.Goog")
 		}
 	})
 
-	t.Run("metadata_server_custom_tpc_universe_matches_case_insensitively", func(t *testing.T) {
+	t.Run("metadata_server_gdu_folds_and_sovereign_enforces_exact_casing", func(t *testing.T) {
 		resetAmbientAuthEnv(t)
 		emptyHome := t.TempDir()
 		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
@@ -3913,38 +3919,64 @@ func TestCanonicalCustomUniverseDomainCase(t *testing.T) {
 		t.Setenv("CLOUDSDK_CONFIG", emptyHome)
 		origDetect := detectDefaultCredentials
 		t.Cleanup(func() { detectDefaultCredentials = origDetect })
+
+		var mdsUniverse string
 		detectDefaultCredentials = func(*credentials.DetectOptions) (*auth.Credentials, error) {
 			return auth.NewCredentials(&auth.CredentialsOptions{
 				TokenProvider: tokenProviderFunc(func(context.Context) (*auth.Token, error) {
 					return &auth.Token{
-						Value:    "mds-tpc-token",
+						Value:    "mds-token",
 						Type:     "Bearer",
 						Metadata: map[string]any{"auth.google.tokenSource": "compute-metadata"},
 					}, nil
 				}),
 				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
-					return "sovereign.example", nil
+					return mdsUniverse, nil
 				}),
 			}), nil
 		}
 
-		creds, cleanup, err := CredentialsForUniverse(
+		// GDU folds case-insensitively on metadata-server credentials.
+		mdsUniverse = "googleapis.com"
+		gduCreds, gduCleanup, err := CredentialsForUniverse(
 			credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
-			nil,
-			nil,
-			"SOVEREIGN.EXAMPLE",
+			nil, nil, "GOOGLEAPIS.COM",
 		)
 		if err != nil {
-			t.Fatalf("CredentialsForUniverse(MDS uppercase TPC) error = %v", err)
+			t.Fatalf("CredentialsForUniverse(MDS GDU) error = %v", err)
 		}
-		defer cleanup()
+		defer gduCleanup()
+		tok, err := gduCreds.Token(context.Background())
+		if err != nil || tok.Value != "mds-token" {
+			t.Fatalf("gduCreds.Token() = (%v, %v), want mds-token", tok, err)
+		}
 
-		tok, err := creds.Token(context.Background())
+		// Exact-casing sovereign metadata-server credentials succeed.
+		mdsUniverse = "Apis-Tpclp.Goog"
+		exactCreds, exactCleanup, err := CredentialsForUniverse(
+			credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+			nil, nil, "Apis-Tpclp.Goog",
+		)
 		if err != nil {
-			t.Fatalf("creds.Token(MDS lowercase vs client uppercase TPC) error = %v", err)
+			t.Fatalf("CredentialsForUniverse(MDS exact sovereign) error = %v", err)
 		}
-		if tok.Value != "mds-tpc-token" {
-			t.Fatalf("token = %q, want %q", tok.Value, "mds-tpc-token")
+		defer exactCleanup()
+		tok, err = exactCreds.Token(context.Background())
+		if err != nil || tok.Value != "mds-token" {
+			t.Fatalf("exactCreds.Token() = (%v, %v), want mds-token", tok, err)
+		}
+
+		// Differing sovereign casing fails closed without silently folding non-GDU domains.
+		mismatchCreds, mismatchCleanup, err := CredentialsForUniverse(
+			credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+			nil, nil, "apis-tpclp.goog",
+		)
+		if err != nil {
+			t.Fatalf("CredentialsForUniverse(MDS mismatched sovereign) error = %v", err)
+		}
+		defer mismatchCleanup()
+		if _, err := mismatchCreds.Token(context.Background()); err == nil || !strings.Contains(err.Error(), "does not match") {
+			t.Fatalf("mismatchCreds.Token() error = %v, want universe mismatch error", err)
 		}
 	})
 }

@@ -1800,7 +1800,10 @@ func resolveUniverseDomainEnv() (string, error) {
 	if !universeDomainPattern.MatchString(trimmed) {
 		return "", fmt.Errorf("invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN %q: expected a bare domain name such as googleapis.com", raw)
 	}
-	return strings.ToLower(trimmed), nil
+	if strings.EqualFold(trimmed, "googleapis.com") {
+		return "googleapis.com", nil
+	}
+	return trimmed, nil
 }
 
 func explicitUniverseDomainOpt(opts []option.ClientOption) (string, bool) {
@@ -2191,9 +2194,6 @@ func (s *gcsStore) effectiveTransportHeaderTimeout(attemptTimeout time.Duration)
 		if tr, ok := s.client.Transport.(*http.Transport); ok && tr.ResponseHeaderTimeout > 0 &&
 			(timeout == 0 || tr.ResponseHeaderTimeout < timeout) {
 			timeout = tr.ResponseHeaderTimeout
-		}
-		if s.client.Timeout > 0 && (timeout == 0 || s.client.Timeout < timeout) {
-			timeout = s.client.Timeout
 		}
 	}
 	if timeout > 0 && attemptTimeout > 0 && attemptTimeout < timeout {

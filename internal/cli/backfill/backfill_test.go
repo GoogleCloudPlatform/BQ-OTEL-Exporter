@@ -2946,6 +2946,17 @@ func (p staticTestTokenProvider) Token(context.Context) (*auth.Token, error) {
 	return &auth.Token{Value: string(p), Type: "Bearer"}, nil
 }
 
+type trackingReadCloser struct {
+	r      io.Reader
+	closed *atomic.Bool
+}
+
+func (t *trackingReadCloser) Read(p []byte) (int, error) { return t.r.Read(p) }
+func (t *trackingReadCloser) Close() error {
+	t.closed.Store(true)
+	return nil
+}
+
 func TestNewGCSStoreUniverseDomainResolution(t *testing.T) {
 	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
 
@@ -3023,15 +3034,15 @@ func TestNewGCSStoreUniverseDomainResolution(t *testing.T) {
 				wantBaseURL: defaultGCSEndpoint,
 			},
 			{
-				name:        "padded_uppercase_tpc",
+				name:        "padded_uppercase_tpc_exact_casing",
 				rawEnv:      "  SOVEREIGN.EXAMPLE  ",
-				credDomain:  "sovereign.example",
+				credDomain:  "SOVEREIGN.EXAMPLE",
 				wantBaseURL: "https://storage.sovereign.example",
 			},
 			{
-				name:        "mixed_case_tpc_with_hyphen",
+				name:        "mixed_case_tpc_with_hyphen_exact_casing",
 				rawEnv:      "Apis-Tpclp.Goog",
-				credDomain:  "apis-tpclp.goog",
+				credDomain:  "Apis-Tpclp.Goog",
 				wantBaseURL: "https://storage.apis-tpclp.goog",
 			},
 		}
@@ -4525,44 +4536,121 @@ func TestGCSStoreOpenResponseHeaderTimeoutAndStreamingBody(t *testing.T) {
 		})
 
 		t.Run("wrapped_custom_transport_header_timeout_omits_inaccurate_duration", func(t *testing.T) {
-			var attempts atomic.Int32
-			customClient := &http.Client{
-				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-					if attempts.Add(1) == 1 {
-						return &http.Response{
-							StatusCode: http.StatusServiceUnavailable,
-							Header:     http.Header{"Content-Type": []string{"application/json"}},
-							Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"wrapped busy"}}`)),
-						}, nil
+			cases := []struct {
+				name          string
+				clientTimeout time.Duration
+				errMsg        string
+			}{
+				{
+					name:          "zero_client_timeout_http1",
+					clientTimeout: 0,
+					errMsg:        "net/http: timeout awaiting response headers",
+				},
+				{
+					name:          "positive_client_timeout_http2",
+					clientTimeout: 500 * time.Millisecond,
+					errMsg:        "http2: timeout awaiting response headers",
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					var attempts atomic.Int32
+					customClient := &http.Client{
+						Timeout: tc.clientTimeout,
+						Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+							if attempts.Add(1) == 1 {
+								return &http.Response{
+									StatusCode: http.StatusServiceUnavailable,
+									Header:     http.Header{"Content-Type": []string{"application/json"}},
+									Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"wrapped busy"}}`)),
+								}, nil
+							}
+							return nil, testNetTimeoutError{msg: tc.errMsg}
+						}),
 					}
-					return nil, testNetTimeoutError{msg: "net/http: timeout awaiting response headers"}
-				}),
-			}
-			gs, err := newGCSStore(
-				context.Background(),
-				Config{MaxAttempts: 2, RetryBackoff: time.Millisecond, RetryMaxBackoff: time.Millisecond},
-				option.WithEndpoint("https://storage.example"),
-				option.WithHTTPClient(customClient),
-			)
-			if err != nil {
-				t.Fatalf("newGCSStore(WithHTTPClient): %v", err)
-			}
-			defer gs.close()
+					gs, err := newGCSStore(
+						context.Background(),
+						Config{MaxAttempts: 2, RetryBackoff: time.Millisecond, RetryMaxBackoff: time.Millisecond},
+						option.WithEndpoint("https://storage.example"),
+						option.WithHTTPClient(customClient),
+					)
+					if err != nil {
+						t.Fatalf("newGCSStore(WithHTTPClient): %v", err)
+					}
+					defer gs.close()
 
-			rc, err := gs.Open(context.Background(), "b", Object{Name: "wrapped-header-timeout.jsonl"})
+					rc, err := gs.Open(context.Background(), "b", Object{Name: "wrapped-header-timeout.jsonl"})
+					if rc != nil {
+						_ = rc.Close()
+					}
+					if err == nil {
+						t.Fatal("Open() error = nil, want header timeout error")
+					}
+					if !strings.Contains(err.Error(), "attempt 2/2 timed out awaiting response headers:") {
+						t.Fatalf("Open() error = %q, want header timeout without inaccurate duration", err.Error())
+					}
+					if strings.Contains(err.Error(), "after ") {
+						t.Fatalf("Open() error = %q, must omit inaccurate 'after <duration>' for wrapped non-*http.Transport", err.Error())
+					}
+					if !strings.Contains(err.Error(), "(last HTTP error: HTTP 503: wrapped busy)") {
+						t.Fatalf("Open() error = %q, want preserved last HTTP 503 error", err.Error())
+					}
+				})
+			}
+		})
+
+		t.Run("header_timer_firing_before_2xx_return_closes_body_and_retries", func(t *testing.T) {
+			var (
+				attempts   atomic.Int32
+				bodyClosed atomic.Bool
+			)
+			store := &gcsStore{
+				client: &http.Client{
+					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						if attempts.Add(1) == 1 {
+							return &http.Response{
+								StatusCode: http.StatusServiceUnavailable,
+								Header:     http.Header{"Content-Type": []string{"application/json"}},
+								Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"late 200 retry"}}`)),
+							}, nil
+						}
+						// Wait for headerTimer's attemptCancel() so headerTimedOut is
+						// guaranteed true before returning a 200 OK response.
+						<-r.Context().Done()
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       &trackingReadCloser{r: strings.NewReader("late-body"), closed: &bodyClosed},
+						}, nil
+					}),
+				},
+				baseURL:           "https://storage.example",
+				cleanup:           func() {},
+				attempts:          2,
+				backoff:           time.Millisecond,
+				maxBackoff:        time.Millisecond,
+				openHeaderTimeout: 10 * time.Millisecond,
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			rc, err := store.Open(ctx, "b", Object{Name: "late-200.jsonl"})
 			if rc != nil {
 				_ = rc.Close()
 			}
 			if err == nil {
-				t.Fatal("Open() error = nil, want header timeout error")
+				t.Fatal("Open() error = nil, want header timeout error when headerTimer fired before 2xx return")
 			}
-			if !strings.Contains(err.Error(), "attempt 2/2 timed out awaiting response headers:") {
-				t.Fatalf("Open() error = %q, want header timeout without inaccurate duration", err.Error())
+			if !bodyClosed.Load() {
+				t.Fatal("200 response body was not closed after disarmHeaderTimer() returned true")
 			}
-			if strings.Contains(err.Error(), "after ") {
-				t.Fatalf("Open() error = %q, must omit inaccurate 'after <duration>' for wrapped non-*http.Transport", err.Error())
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Open() error = %v, want wrapped context.DeadlineExceeded", err)
 			}
-			if !strings.Contains(err.Error(), "(last HTTP error: HTTP 503: wrapped busy)") {
+			if !strings.Contains(err.Error(), "attempt 2/2 timed out awaiting response headers after 10ms") {
+				t.Fatalf("Open() error = %q, want formatted header timeout after 10ms", err.Error())
+			}
+			if !strings.Contains(err.Error(), "(last HTTP error: HTTP 503: late 200 retry)") {
 				t.Fatalf("Open() error = %q, want preserved last HTTP 503 error", err.Error())
 			}
 		})
@@ -4932,23 +5020,32 @@ func TestOpenSinksPropagatesUniverseDomainFromEnv(t *testing.T) {
 		}
 	})
 
-	t.Run("canonicalizes_uppercase_custom_tpc_universe_domain", func(t *testing.T) {
-		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "  SOVEREIGN.EXAMPLE  ")
+	t.Run("preserves_non_default_sovereign_casing_for_exact_adc_match", func(t *testing.T) {
+		credsPath := filepath.Join(t.TempDir(), "sovereign-adc.json")
+		adcJSON := `{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok","universe_domain":"Apis-Tpclp.Goog"}`
+		if err := os.WriteFile(credsPath, []byte(adcJSON), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credsPath)
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "  Apis-Tpclp.Goog  ")
 
 		var (
 			gotClientUniverse string
+			capturedCreds     *auth.Credentials
 			capturedOpts      []option.ClientOption
 		)
 		origCreds := newWriteCredentials
 		t.Cleanup(func() { newWriteCredentials = origCreds })
 		newWriteCredentials = func(
-			_ credentials.DetectOptions,
-			_ []byte,
-			_ googlehttp.CredentialsPolicy,
+			detect credentials.DetectOptions,
+			data []byte,
+			policy googlehttp.CredentialsPolicy,
 			clientUniverse string,
 		) (*auth.Credentials, func(), error) {
 			gotClientUniverse = clientUniverse
-			return auth.NewCredentials(&auth.CredentialsOptions{}), func() {}, nil
+			creds, cleanup, err := origCreds(detect, data, policy, clientUniverse)
+			capturedCreds = creds
+			return creds, cleanup, err
 		}
 		sentinel := errors.New("stop-after-capture")
 		origClient := newWriteClient
@@ -4969,12 +5066,22 @@ func TestOpenSinksPropagatesUniverseDomainFromEnv(t *testing.T) {
 		if !errors.Is(err, sentinel) {
 			t.Fatalf("openSinks() error = %v, want sentinel", err)
 		}
-		if gotClientUniverse != "sovereign.example" {
-			t.Fatalf("clientUniverse = %q, want %q", gotClientUniverse, "sovereign.example")
+		if gotClientUniverse != "Apis-Tpclp.Goog" {
+			t.Fatalf("clientUniverse = %q, want exact sovereign casing %q", gotClientUniverse, "Apis-Tpclp.Goog")
 		}
 		gotOptUniverse, found := explicitUniverseDomainOption(capturedOpts)
-		if !found || gotOptUniverse != "sovereign.example" {
-			t.Fatalf("explicit option.WithUniverseDomain = (%q, %v), want (%q, true)", gotOptUniverse, found, "sovereign.example")
+		if !found || gotOptUniverse != "Apis-Tpclp.Goog" {
+			t.Fatalf("explicit option.WithUniverseDomain = (%q, %v), want (%q, true)", gotOptUniverse, found, "Apis-Tpclp.Goog")
+		}
+		if capturedCreds == nil {
+			t.Fatal("newWriteCredentials did not return credentials")
+		}
+		u, uerr := capturedCreds.UniverseDomain(context.Background())
+		if uerr != nil {
+			t.Fatalf("UniverseDomain: %v", uerr)
+		}
+		if u != gotOptUniverse {
+			t.Fatalf("ADC credentials UniverseDomain = %q != option.WithUniverseDomain = %q (must match for ValidateUniverseDomain)", u, gotOptUniverse)
 		}
 	})
 

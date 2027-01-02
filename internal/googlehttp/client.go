@@ -193,8 +193,8 @@ func CredentialsForUniverse(
 }
 
 func canonicalUniverseDomain(u string) string {
-	if strings.TrimSpace(u) == u {
-		return strings.ToLower(u)
+	if strings.EqualFold(u, "googleapis.com") {
+		return "googleapis.com"
 	}
 	return u
 }

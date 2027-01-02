@@ -317,8 +317,8 @@ type recreateGovernor struct {
 	// was admitted. recreateStreakID advances whenever a fresh streak begins.
 	recreateEpoch    uint64
 	recreateStreakID uint64
-	// recreateLabel is the label of the streak's latest counted failure,
-	// which refused creations report.
+	// recreateLabel is the label of the streak's latest recreate-governed
+	// failure, which refused creations report.
 	recreateLabel string
 	// singleRecreateSpent records that a generic FailedPrecondition has used
 	// the streak's single fresh stream, granted at singleRecreateEpoch, and
@@ -326,8 +326,8 @@ type recreateGovernor struct {
 	singleRecreateSpent     bool
 	singleRecreateEpoch     uint64
 	singleRecreateExhausted bool
-	// recreateLastSingle records that the streak's latest counted failure was
-	// a generic FailedPrecondition (Verdict.SingleRecreate).
+	// recreateLastSingle records that the streak's latest recreate-governed
+	// failure was a generic FailedPrecondition (Verdict.SingleRecreate).
 	recreateLastSingle bool
 	// recreateProbeInFlight records that a slot is creating the streak's
 	// probe, the one creation admitted at a time once the streak is past its
@@ -2316,8 +2316,8 @@ type streamAdmission struct {
 //
 // A refusal is Permanent when retries are disabled and the caller
 // quarantines, when the streak has outlived the retry horizon, or when its
-// latest counted failure found the single fresh stream failing the same
-// precondition and the caller quarantines. Otherwise it is retryable: the
+// latest recreate-governed failure found the single fresh stream failing the
+// same precondition and the caller quarantines. Otherwise it is retryable: the
 // batch waits out the cooldown, or the probe another slot is running.
 func (w *Writer) admitStreamCreation() (streamAdmission, *recreateRefusal) {
 	now := w.now()
@@ -2560,6 +2560,8 @@ func (w *Writer) governRecreateLocked(g *recreateGovernor, v Verdict, genEpoch u
 					g.recreateNotBefore = floor
 				}
 			}
+			g.recreateLabel = v.Label
+			g.recreateLastSingle = true
 			retire = false
 			singleExhausted = true
 			// The stream is kept either way. The batch fails permanently
