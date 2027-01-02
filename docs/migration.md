@@ -948,3 +948,233 @@ If your cluster pre-provisions a Kubernetes ServiceAccount named `<release>-sa`
 `serviceAccount.create: false` and leaving `serviceAccount.name` empty, set
 `serviceAccount.name: "<release>-sa"` explicitly before upgrading so pods keep
 using that ServiceAccount instead of falling back to `"default"`.
+
+### Live upgrade guards for PersistentVolumeClaim and ServiceAccount deletions
+
+Earlier chart revisions evaluated `persistence.enabled` and
+`serviceAccount.create` with raw Go template truthiness, so string values such
+as `--set-string persistence.enabled=false` or YAML `serviceAccount.create: "false"`
+evaluated as truthy and created release-owned `PersistentVolumeClaim/<release>-queue`
+or `ServiceAccount/<name>` resources. The chart now parses boolean flags
+strictly, so `"false"` evaluates as `false` and omits those manifests.
+
+To prevent accidental data loss or broken pod identity during live `helm upgrade`,
+`templates/pvc.yaml` and `templates/serviceaccount.yaml` inspect the cluster via
+Helm `lookup` whenever `.Release.IsUpgrade` is `true` and a release-owned PVC or
+ServiceAccount (`app.kubernetes.io/managed-by: Helm`, matching
+`meta.helm.sh/release-name` and `meta.helm.sh/release-namespace`, and without a
+non-empty `app.kubernetes.io/name` label for another chart) would be omitted or
+replaced (including renaming `serviceAccount.name` away from `<release>-sa`
+while `serviceAccount.create: true`) without an exact
+`helm.sh/resource-policy: keep` annotation (case-sensitive, no surrounding
+whitespace). Same-release objects belonging to umbrella parent charts, sibling
+subcharts, or post-renderers that carry a different non-empty
+`app.kubernetes.io/name` label are ignored. An **unlabelled**, parent-owned
+ServiceAccount or PVC in the same release (as well as any
+`app.kubernetes.io/name: bigquery-otel-collector` object) is still refused by
+the guard, so label parent-owned resources with the parent chart's
+`app.kubernetes.io/name` or annotate them with `helm.sh/resource-policy=keep`.
+
+> **Lookup scope, RBAC, rollback, and offline rendering notes:**
+> - **Targeted `get` lookups only:** `templates/serviceaccount.yaml` looks up
+>   only the incoming `serviceAccount.name` (when non-empty) and `<release>-sa`
+>   so live upgrades do not require namespace-wide `list` RBAC. Because it does
+>   not list all ServiceAccounts in the namespace, a previously release-owned
+>   custom ServiceAccount can still be deleted if its name is removed from values
+>   (set back to `""`) or changed to a different name in the same upgrade
+>   (whether `serviceAccount.create` is `false` or `true`). Always run
+>   `helm get values <release> -n <namespace> --all` before upgrading.
+> - **Restoring a kept resource (`helm upgrade` vs. `helm rollback`):** After
+>   keeping a PVC or ServiceAccount through a cutover with
+>   `helm.sh/resource-policy=keep`, restoring it via another `helm upgrade` with
+>   the restored values works cleanly, whereas `helm rollback` may not cleanly
+>   reconcile a kept resource across revisions.
+> - **Kubernetes RBAC requirements:** During live `helm upgrade` and
+>   `helm upgrade --dry-run=server`, when a guard evaluates `lookup`, the caller
+>   needs RBAC `get` permission in the release namespace (core `""` API group) on
+>   `persistentvolumeclaims` when omitting `<release>-queue`, and on
+>   `serviceaccounts` when `serviceAccount.create: false` **or** when
+>   `serviceAccount.create: true` with a custom `serviceAccount.name` different
+>   from `<release>-sa`. Helm treats `404 NotFound` as an empty map, whereas an
+>   RBAC `403 Forbidden` or other API error fails the template render closed
+>   rather than silently bypassing the guard.
+> - **Offline rendering:** Helm's `lookup` function only queries the cluster
+>   during live `helm upgrade` and `helm upgrade --dry-run=server`. Offline
+>   `helm template` and client-side `helm upgrade --dry-run` (or
+>   `--dry-run=client`) receive an empty map from `lookup`, so these guards do
+>   not run in offline GitOps rendering pipelines. Inspect live values and
+>   cluster resources before syncing rendered manifests.
+
+When a guard blocks an upgrade, **never retry `helm upgrade` with a bare single
+`--set` flag**: Helm resets every omitted value back to chart defaults unless
+you pass your complete values file (`-f <values.yaml>` with the normalized
+boolean) or `--reuse-values` alongside `--set`. For example, retrying a legacy
+release that had `serviceAccount.create: "false"` and
+`serviceAccount.name: gke-identity` with only `--set serviceAccount.create=true`
+drops `serviceAccount.name`, switches pods to `<release>-sa`, and deletes
+`gke-identity`.
+
+- **Keep a release-owned PVC (`<release>-queue`)**:
+  - Reapply your complete values file (`-f <values.yaml>` with boolean
+    `persistence.enabled: true`) or run
+    `helm upgrade <release> <chart> -n <namespace> --reuse-values --set persistence.enabled=true`
+    to keep Helm managing the PVC, **or** annotate the PVC so Helm leaves it
+    intact before retrying with your complete target values file (or
+    `--reuse-values` plus your target cutover overrides):
+    ```bash
+    kubectl annotate pvc <release>-queue -n <namespace> helm.sh/resource-policy=keep
+    ```
+  - Annotating `helm.sh/resource-policy=keep` while leaving `persistence.enabled`
+    `false` keeps `<release>-queue` intact on disk *unmounted* and disables
+    `file_storage`, which strands any buffered bbolt batches. To keep pods
+    actively mounting an unmanaged `<release>-queue`, also set
+    `persistence.enabled: true` and `persistence.existingClaim: "<release>-queue"`.
+  - When cutting over to `persistentQueue.enabled=true` (StatefulSet), annotate
+    `helm.sh/resource-policy=keep` first and drain `<release>-queue` before the
+    switch because the StatefulSet mounts new
+    `file-storage-<release>-<ordinal>` PVCs rather than `<release>-queue`.
+- **Intentionally remove a release-owned PVC (`<release>-queue`)**:
+  - Kubernetes adds the `kubernetes.io/pvc-protection` finalizer to mounted
+    PVCs, so `kubectl delete pvc` on a PVC still mounted by a running collector
+    pod leaves it stuck in `Terminating` (and Helm's `lookup` still sees the
+    PVC until deletion completes).
+  - Never run step (1)'s retry with bare `--reuse-values` alone when the saved
+    release has `persistence.enabled: true`: because the rejected upgrade never
+    saved your changes, bare `--reuse-values` restores `persistence.enabled: true`
+    and keeps `<release>-queue` mounted.
+  - Drain any buffered queue records first, then choose one of two clean paths:
+    1. **Zero-downtime cutover:** annotate `helm.sh/resource-policy=keep`, run
+       `helm upgrade` with your complete target values file
+       (`-f <target-values.yaml>`) or
+       `--reuse-values --set persistence.enabled=false` so the upgraded
+       workload unmounts `<release>-queue`, verify running pods have rolled out
+       without mounting `<release>-queue`, and only then delete the unmounted
+       PVC:
+       ```bash
+       kubectl annotate pvc <release>-queue -n <namespace> helm.sh/resource-policy=keep
+       helm upgrade <release> <chart> -n <namespace> --reuse-values --set persistence.enabled=false
+       # Or use -f <target-values.yaml> containing persistence.enabled: false
+       # Verify running pods have rolled out without mounting <release>-queue
+       kubectl delete pvc <release>-queue -n <namespace>
+       ```
+    2. **Scale-down cutover:** scale down or stop the collector workload, wait
+       for `<release>-queue` to unmount, run
+       `kubectl delete pvc <release>-queue -n <namespace>` and wait for it to
+       disappear, and then retry `helm upgrade` with your complete target
+       values file (`-f <target-values.yaml>`) or
+       `--reuse-values --set persistence.enabled=false`.
+- **Keep a release-owned ServiceAccount (`<release>-sa` or custom `serviceAccount.name`)**:
+  - Reapply your complete values file (`-f <values.yaml>` with boolean
+    `serviceAccount.create: true` and the existing `serviceAccount.name`) or run
+    `helm upgrade <release> <chart> -n <namespace> --reuse-values --set serviceAccount.create=true`
+    to keep Helm managing the existing ServiceAccount, **or** annotate it so
+    Helm leaves it in place before retrying with your complete target values
+    file (or `--reuse-values` plus your target cutover overrides):
+    ```bash
+    kubectl annotate serviceaccount <sa-name> -n <namespace> helm.sh/resource-policy=keep
+    ```
+  - If you preserve `<release>-sa` with `serviceAccount.create: false` and
+    `serviceAccount.name` was previously empty, also pass
+    `serviceAccount.name: "<release>-sa"` in your complete target values file
+    (or `--reuse-values --set serviceAccount.create=false --set serviceAccount.name=<release>-sa`)
+    so pods keep Workload Identity and RBAC continuity instead of falling back
+    to `"default"`.
+  - If the upgrade is switching `serviceAccount.name` to a different custom
+    ServiceAccount while `<release>-sa` is still release-owned (whether
+    `serviceAccount.create` is `false` or `true`), setting
+    `serviceAccount.create=true` alone while keeping the different custom
+    `serviceAccount.name` still deletes `<release>-sa` (even with
+    `--reuse-values`), and the live guard blocks that rename as well. To keep
+    `<release>-sa`, either restore `serviceAccount.name=""` (or
+    `serviceAccount.name=<release>-sa`) alongside `serviceAccount.create=true`
+    and your complete values file (or
+    `--reuse-values --set serviceAccount.create=true --set serviceAccount.name=`),
+    **or** annotate `<release>-sa` with `helm.sh/resource-policy=keep` so Helm
+    leaves `<release>-sa` intact while switching pods to the custom
+    ServiceAccount.
+- **Intentionally remove a release-owned ServiceAccount or switch pods to `"default"`**:
+  - Do **not** run `kubectl delete serviceaccount` before `helm upgrade` rolls
+    out: deleting an active ServiceAccount while pods still reference it
+    disrupts Workload Identity token refresh and breaks pod admission/startup.
+  - Never run step (3) with bare `--reuse-values` alone: because the rejected
+    upgrade never saved your changes, bare `--reuse-values` restores the saved
+    `serviceAccount.create: true` and old `serviceAccount.name`, causing step
+    (4) to delete the ServiceAccount that pods are still using.
+  - Follow this zero-downtime cutover order instead:
+    1. Confirm or provision the replacement ServiceAccount (if removing a custom
+       ServiceAccount, update `serviceAccount.name` to the replacement
+       ServiceAccount or `""` for `"default"`).
+    2. Annotate the old ServiceAccount so Helm does not delete it mid-rollout:
+       ```bash
+       kubectl annotate serviceaccount <old-sa> -n <namespace> helm.sh/resource-policy=keep
+       ```
+    3. Run `helm upgrade` with your complete target values file
+       (`-f <target-values.yaml>`) **or** `--reuse-values` together with every
+       cutover override, and wait for the collector workload rollout to finish:
+       - Switch to Kubernetes `"default"` ServiceAccount *(clearing only a
+         managed custom account's `serviceAccount.name` while
+         `serviceAccount.create=true` selects `<release>-sa`, not `"default"`)*:
+         ```bash
+         helm upgrade <release> <chart> -n <namespace> --reuse-values \
+           --set serviceAccount.create=false --set serviceAccount.name=
+         ```
+       - Switch to an existing replacement ServiceAccount:
+         ```bash
+         helm upgrade <release> <chart> -n <namespace> --reuse-values \
+           --set serviceAccount.create=false --set serviceAccount.name=<replacement-sa>
+         ```
+       - Rename while keeping `serviceAccount.create=true`:
+         ```bash
+         helm upgrade <release> <chart> -n <namespace> --reuse-values \
+           --set serviceAccount.create=true --set serviceAccount.name=<new-sa>
+         ```
+    4. Verify that **both** the Deployment (or StatefulSet) **and** its running
+       pods now reference the new `serviceAccountName`, and only then delete
+       the old ServiceAccount:
+       ```bash
+       kubectl delete serviceaccount <old-sa> -n <namespace>
+       ```
+
+### Audit string-encoded booleans before Helm upgrades
+
+Before running `helm upgrade` (especially with `--reuse-values`), inspect live
+release values to verify no boolean flags were stored as quoted strings
+(`"false"` or `"true"`):
+
+```bash
+helm get values <release> -n <namespace> --all
+```
+
+Normalize any string-encoded boolean values to real YAML booleans before
+upgrading. In addition to `persistence.enabled` and `serviceAccount.create`,
+the remaining 18 keys migrated from raw Go template truthiness to strict
+`boolFlag` parsing (where string `"false"` previously evaluated as truthy),
+plus `bigquery.autoCreateDataset` (migrated to `boolFlag` for strict parsing
+and to prevent `<no value>` rendering rather than raw truthiness), are:
+
+- **`persistentQueue.enabled`** *(workload kind cutover)*: string `"false"`
+  previously rendered a `StatefulSet`, headless `Service`, and per-pod
+  `volumeClaimTemplates`; it now renders a `Deployment`, which deletes the
+  `StatefulSet` and headless `Service` on upgrade. Set boolean
+  `persistentQueue.enabled: true` to stay on the `StatefulSet`, or drain
+  per-pod queues before cutting over to boolean `false`.
+- **Autoscaling flags**: `autoscaling.enabled`,
+  `autoscaling.admittedRateMetric.enabled`, `autoscaling.queueDepthMetric.enabled`,
+  and `autoscaling.queueAgeMetric.enabled`.
+- **ConfigMap exporter and queue toggles**: `bigquery.autoCreateDataset`
+  *(strict parsing / `<no value>` guard)*,
+  `bigquery.autoCreateCompanionViews`, `bigquery.autoCreateAllowUnprunableViews`,
+  `bigquery.autoCreateSearchIndexes`,
+  `bigquery.{traces,logs,metrics}.requirePartitionFilter`, `quarantine.enabled`,
+  `quarantine.metadataOnly`, `quarantine.requirePartitionFilter`,
+  `redaction.enabled`, `redaction.disableDefaultKeys`,
+  `redaction.redactLogBody`, and `sendingQueue.batch.enabled`.
+
+The remaining `boolFlag`-validated chart keys (including
+`bigquery.autoCreateTables`, `offload.enabled`, `write.backpressure.enabled`,
+`networkPolicy.enabled`, `podDisruptionBudget.enabled`,
+`pipelines.<signal>.enabled`, `telemetry.metrics.enabled`, and
+`healthCheck.enabled`) already parsed string `"false"` as false and also
+reject non-boolean values strictly (`bigquery.logs.synthesizeInsertID` and
+`securityContext.*` do not use `boolFlag`), so normalize any string-encoded
+booleans across the entire values file.
